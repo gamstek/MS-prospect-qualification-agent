@@ -1,0 +1,68 @@
+{
+  "event_id": "PE-CNINFO-2026-04-21-WANHUA",
+  "annotated_at": "2026-11-25",
+  "annotation_method": "offline_replay_reading",
+  "note": "候选事实由离线回放阅读步骤标注；核验器仍会逐项检查原文、主体、时间窗与独立性。",
+  "claims": [
+    {
+      "judgment_key": "PUR-GROUP-REVENUE",
+      "dimension": "purchasing_power",
+      "fact": "万华化学 2025 年合并口径销售收入 2032.35 亿元（人民币，集团口径，财年 2025），满足产业客户营收资格门槛。",
+      "quote": "2025 年公司实现销售收入 2,032.35 亿元，同比增加 11.62%",
+      "locator": "p1",
+      "proposed_anchor": null,
+      "applicable_unit": "万华化学集团股份有限公司",
+      "claim_scope": "group",
+      "fact_class": "purchase.group_revenue",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "集团口径仅用于资格门槛，不能计入基地购买力。"
+    },
+    {
+      "judgment_key": "PUR-PROJECT-FUND",
+      "dimension": "purchasing_power",
+      "fact": "集团全年研发投入 48.65 亿元、占营业收入 2.39%，属集团披露口径；未分配到具体基地或仪器预算。",
+      "quote": "2025 年,公司全年研发投入 48.65 亿元",
+      "locator": "p1",
+      "proposed_anchor": null,
+      "applicable_unit": "万华化学集团股份有限公司",
+      "claim_scope": "group",
+      "fact_class": "purchase.project_fund_general",
+      "support": "background",
+      "device_row": null,
+      "device_version": null,
+      "notes": "背景事实，不计分；基地预算须另证。"
+    },
+    {
+      "judgment_key": "WIL-PARTIAL",
+      "dimension": "willingness",
+      "fact": "年报披露公司实现两大高通量自动化平台上线，作用域首先是集团披露；未说明哪个基地、哪类材料或是否新建。",
+      "quote": "实现两大高通量自动化平台上线",
+      "locator": "p1",
+      "proposed_anchor": 2,
+      "applicable_unit": "万华化学集团股份有限公司",
+      "claim_scope": "group",
+      "fact_class": "willingness.partial_intent",
+      "support": "background",
+      "device_row": null,
+      "device_version": null,
+      "notes": "背景事实，不计分；须派 Q08 定位执行单元，再按 Q16 查独立改造任务。"
+    },
+    {
+      "judgment_key": "AUT-TRACE-HINT",
+      "dimension": "automation",
+      "fact": "年报称上线高通量自动化平台、强化数字化与智能化研发能力；未披露样品 ID、仪器接口或数据回传责任。",
+      "quote": "上线高通量自动化平台，强化数字化与智能化研发能力",
+      "locator": "p1",
+      "proposed_anchor": 4,
+      "applicable_unit": "万华化学集团股份有限公司",
+      "claim_scope": "group",
+      "fact_class": "automation.trace_hint",
+      "support": "background",
+      "device_row": null,
+      "device_version": null,
+      "notes": "背景事实，不计分；不能据集团称号给基地数字化分。"
+    }
+  ]
+}

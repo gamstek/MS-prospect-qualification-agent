@@ -1,0 +1,21 @@
+{
+  "event_id": "PE-MOCK-CCGP-2026-06-24",
+  "annotated_at": "2026-11-25",
+  "claims": [
+    {
+      "judgment_key": "WIL-WINDOW-CLOSED",
+      "dimension": "willingness",
+      "fact": "项目编号 OITC-G260571611 为第二次招标的中标公告，原采购窗口关闭。",
+      "quote": "项目编号：OITC-G260571611。",
+      "locator": "p2",
+      "proposed_anchor": 1,
+      "applicable_unit": "中国科学院物理研究所",
+      "claim_scope": "unit",
+      "fact_class": "willingness.window_closed",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "中标≠验收；不得记为可报名新购。"
+    }
+  ]
+}

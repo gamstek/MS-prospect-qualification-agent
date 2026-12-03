@@ -1,0 +1,9 @@
+索引记录：OpenAlex（source S03）
+标题：Autonomous mobile robots for exploratory synthetic chemistry
+DOI：https://doi.org/10.1038/s41586-024-08173-7
+类型：article
+出版日：2024-11-06
+作者数：12
+期刊：Nature
+被引次数：390
+开放获取：True

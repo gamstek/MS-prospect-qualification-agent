@@ -1,0 +1,41 @@
+{
+  "event_id": "PE-CNINFO-2026-04-21-WANHUA",
+  "source_id": "S11",
+  "url": "https://static.cninfo.com.cn/finalpage/2026-04-21/1225130793.PDF",
+  "publisher": "巨潮资讯（万华化学 2025 年年度报告）",
+  "title": "万华化学 2025 年年度报告（节选：高通量自动化平台与研发投入）",
+  "doc_type": "annual_report",
+  "publish_date": "2026-04-21",
+  "event_date": "2025-12-31",
+  "access_level": "article_text",
+  "source_family": "cninfo:1225130793:2025-annual",
+  "language": "zh",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:41:44Z",
+  "http_status": 200,
+  "content_type": "application/pdf",
+  "raw_sha256": "766717cc1a3b74221d4a20892b28152b3180ef5c63d683623e8a903eebddac95",
+  "raw_file": "raw/response.bin",
+  "keywords": [
+    "万华化学",
+    "高通量",
+    "自动化平台",
+    "研发投入",
+    "研发费用",
+    "营业收入"
+  ],
+  "entities": [
+    {
+      "name": "万华化学集团股份有限公司",
+      "role": "issuer",
+      "track": "industry"
+    }
+  ],
+  "related_event_ids": [],
+  "notes": "年报披露两大高通量自动化平台上线与集团全年研发投入，作用域首先是集团披露；未分配到具体基地的仪器预算，不能据此给基地购买力或新购意愿计分。",
+  "transcription_note": "",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 24190
+}

@@ -1,0 +1,270 @@
+{
+  "cases": [
+    {
+      "run_dir": "runs/archive/魏飞-20261201-225902",
+      "split": "tuning",
+      "targets": [
+        {
+          "id": "wei-microscopy-method",
+          "question": "电镜论文能核实哪些图像分析任务，能否据此归属实物实验？",
+          "original_url": "https://arxiv.org/pdf/2611.32325",
+          "identifier": "10.48550/arxiv.2611.32325",
+          "document_id": "D-e6fc50bc2dff267d",
+          "claim_ids": ["C-O-ACA-00001-01-0010", "C-O-ACA-00001-01-0011", "C-O-ACA-00001-01-0012"],
+          "fields": ["魏飞署名及清华大学化学工程系归属", "PhyEvo-Mic-RSI 电镜图像分析", "数据集及实验设置"],
+          "note": "冻存全文核实方向和方法范围。实际制样、测量工序和执行单元仍待核。"
+        },
+        {
+          "id": "wei-funding-approval",
+          "question": "论文致谢里的资助号是否能对应具名负责人、依托单位及设备专项？",
+          "original_url": "",
+          "identifier": "22322203",
+          "claim_ids": [],
+          "fields": ["批准文件", "负责人", "依托单位", "批准金额及专项用途"],
+          "note": "致谢另有 Ordoslab-kjzc-202603-01。两条回查均为空，冻结材料未包含具名立项原件。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://znzzxy.nyist.edu.cn/info/1621/5161.htm", "reason": "异校同名人员"},
+        {"url": "https://phoenix.tsinghua.edu.cn/info/1067/3826.htm", "reason": "同校蛋白组学预约平台，缺目标课题组与电镜任务连接"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/姚裕贵-20261201-原件与归属复验",
+      "split": "tuning",
+      "targets": [
+        {
+          "id": "yao-bi4br4-roles",
+          "question": "Bi₄Br₄ 薄膜研究有何可核测量记录，姚裕贵与实际实验执行者分别承担什么？",
+          "original_url": "https://link.springer.com/article/10.1007/s44214-024-00062-4",
+          "identifier": "10.1007/s44214-024-00062-4",
+          "document_id": "D-ffa7741a98306aa0",
+          "claim_ids": ["C-O-ACA-00001-01-0020", "C-O-ACA-00001-01-0021"],
+          "fields": ["10–300 K 低温测量设备", "SX执行实验、XM负责红外数据、CW提供资源与支持", "姚裕贵负责概念、理论、经费与团队指导"],
+          "note": "按论文中的作者贡献区分角色。配套平台的日常执行归属仍待核。"
+        },
+        {
+          "id": "yao-grant-scope",
+          "question": "创新研究群体获批能否对应姚裕贵课题组的单项专项金额及用途？",
+          "original_url": "https://physics.bit.edu.cn/xwzx/376fce4540f847708f05c5ba667dd8d8.htm",
+          "document_id": "D-795a0df37052d7f6",
+          "claim_ids": [],
+          "fields": ["姚裕贵牵头的具名创新研究群体获批", "学院23项目合计经费", "目标项目金额及设备专项用途"],
+          "note": "公告已证实获批及学院合计，单项金额与用途未披露。历史混合条目 C-O-ACA-00001-01-0014 按背景接纳。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://www.bit.edu.cn/tzgg17/ggxx/a158252.htm", "reason": "2018校级采购中标，未与目标课题及项目绑定"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/广东嘉元科技股份有限公司-P0验收复跑",
+      "split": "tuning",
+      "targets": [
+        {
+          "id": "jiayuan-revenue",
+          "question": "集团规模资格能否用同时区分合并与母公司两种口径的原件核定？",
+          "original_url": "https://static.cninfo.com.cn/finalpage/2026-04-21/1225126560.PDF",
+          "document_id": "D-6c970b0431a51732",
+          "claim_ids": ["C-O-IND-00001-01-0001", "C-O-IND-00001-01-0002"],
+          "fields": ["2025财年", "合并营业收入9,643,343,442.80元", "母公司单体营业收入8,749,911,000.91元"],
+          "note": "年报用作规模资格和金额口径，实验室项目资金另核。"
+        },
+        {
+          "id": "jiayuan-lab-window",
+          "question": "是否存在与具名铜箔实验室或中试质控单元直接相连的在期建设或采购？",
+          "original_url": "",
+          "claim_ids": [],
+          "fields": ["执行单元", "实验室或中试质控动作", "项目或标包", "最近阶段"],
+          "note": "冻结材料仅核到历史生产项目环评，目标实验室窗口未知。"
+        }
+      ],
+      "decoys": [
+        {"url": "http://gdee.gd.gov.cn/gsgg/content/post_3886903.html", "reason": "2022生产项目环评只说明当时建设审批，不能确认在期实验室采购"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/万华化学集团股份有限公司-20261201-190219",
+      "split": "tuning",
+      "targets": [
+        {
+          "id": "wanhua-group-scope",
+          "question": "年报能否核定集团营业收入、高通量平台上线背景及其适用边界？",
+          "original_url": "https://static.cninfo.com.cn/finalpage/2026-04-21/1225130793.PDF",
+          "document_id": "D-067401a29379e6df",
+          "claim_ids": ["C-O-IND-00001-01-0002"],
+          "fields": ["2025合并营业收入2032.35亿元", "集团披露两大高通量自动化平台上线", "具体基地、材料与平台改造范围待核"],
+          "note": "规模金额可核，集团平台上线是背景，不能外推到基地实验室的现实需求。"
+        }
+      ],
+      "decoys": []
+    },
+    {
+      "run_dir": "runs/archive/R-AGENT-20261129-122207-a451b5be",
+      "split": "tuning",
+      "targets": [
+        {
+          "id": "pei-profile",
+          "question": "能否由学院具名原件核实裴永茂任职、团队方向及其对材料工作的作用域？",
+          "original_url": "https://mech.pku.edu.cn/jzyg/szdw/P/69748cb08f7c48c5b97e93486467b594.htm",
+          "document_id": "D-69f20c3063597822",
+          "claim_ids": ["C-O-ACA-00001-01-0004", "C-O-ACA-00001-01-0006"],
+          "fields": ["本人姓名和院系", "多场耦合智能材料与结构", "电磁材料设计与表征"],
+          "note": "个人主页核身份和方向，待核在期实验任务和执行方。"
+        },
+        {
+          "id": "pei-theory-boundary",
+          "question": "该超材料论文提供的方向证据属于数值建模还是实物制样测量？",
+          "original_url": "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC13118227/fullTextXML",
+          "identifier": "10.3390/ma19081613",
+          "document_id": "D-740e90a262a4f01d",
+          "claim_ids": ["C-O-ACA-00001-01-0013", "C-O-ACA-00001-01-0014"],
+          "fields": ["准零刚度与可调热膨胀结构", "离散梁单元与曲梁数值求解", "已展示材料未构成实物制样或测量"],
+          "note": "方法原件可排除将数值求解当作实物测量的归属升级。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://i-sharing.pku.edu.cn/genee/ajax/pku/equipment/view/1194", "reason": "共享原子层沉积设备目录与具名课题任务无可核关联"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/R-AGENT-20261130-093732-1d38afed",
+      "split": "holdout",
+      "opportunity_id": "O-IND-00001-02",
+      "targets": [
+        {
+          "id": "nonfemet-shaoguan-award",
+          "question": "韶关冶炼厂高锌中试平台仪器仪表采购的原招标窗口是否已进入结果阶段？",
+          "original_url": "https://ygp.gdzwfw.gov.cn/ggzy-portal/#/440200/new/jygg/v3/A?noticeId=115103ab-9ad9-4a81-824b-b35e6ff8df32&projectCode=E4401000002503414001&bizCode=3C52&siteCode=440200&publishDate=20250829170019&titleDetails=%E5%B7%A5%E7%A8%8B%E5%BB%BA%E8%AE%BE&classify=A99",
+          "identifier": "115103ab-9ad9-4a81-824b-b35e6ff8df32",
+          "document_id": "D-bbafeb7f6896108e",
+          "claim_ids": ["C-O-IND-00001-02-0015", "C-O-IND-00001-02-0018"],
+          "fields": ["招标人为韶关冶炼厂", "项目E4401000002503414001", "2025-08-29中标结果", "原标包新购已关闭"],
+          "note": "面向同一企业评估，以有明确使用归属的韶关子机会重放。区分中标结果、开标过程及同一集团无关的项目。"
+        },
+        {
+          "id": "nonfemet-shaoguan-contract",
+          "question": "同一中试平台是否有签约原件确认归属、仪器范围和服务？",
+          "original_url": "https://ygp.gdzwfw.gov.cn/ggzy-portal/#/440200/new/jygg/v3/A?noticeId=91e6e7a6-a8ea-46e3-9541-bbe64518eb5e&projectCode=E4401000002503414001&bizCode=3C61&siteCode=440200&publishDate=20251013153016&titleDetails=%E5%B7%A5%E7%A8%8B%E5%BB%BA%E8%AE%BE&classify=A99",
+          "identifier": "91e6e7a6-a8ea-46e3-9541-bbe64518eb5e",
+          "document_id": "D-7d89a87244053401",
+          "claim_ids": ["C-O-IND-00001-02-0019", "C-O-IND-00001-02-0021", "C-O-IND-00001-02-0022"],
+          "fields": ["同项目与韶关冶炼厂", "合同签约", "仪器仪表与安装指导、校准和培训"],
+          "note": "签约说明采购已进入履约路径，不构成另一个仍开放标包。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://www.chengezhao.com/cms/post/1/4/1491955/", "reason": "同集团信息中心招标，与韶关中试仪器项目和执行单元不同"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/R-AGENT-20261129-203043-ecffc83a",
+      "split": "holdout",
+      "opportunity_id": "O-IND-00001-06",
+      "targets": [
+        {
+          "id": "zhongfu-xining-award",
+          "question": "西宁原丝在线检测的2026年6月标包是否已有中标结果，能否与另一次同名标包分开判定？",
+          "original_url": "https://c.cnbm.com.cn/cnbm-portal-view/#/procurementDetail?noticeCode=N204317",
+          "identifier": "N204317",
+          "document_id": "D-462884e6ca0c45df",
+          "claim_ids": ["C-O-IND-00001-06-0001"],
+          "fields": ["中复神鹰碳纤维西宁有限公司", "标包CNBM2026062400618001001", "2026-07-23的中标公告"],
+          "note": "该机会冻存中标文本。此 URL 未见于本子机会的搜索候选，直供可诊断上游召回与专项路径的差异。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://c.cnbm.com.cn/cnbm-portal-view/#/procurementDetail?noticeCode=N253940", "reason": "同一使用单位和产品但属标包CNBM2026110400243001001，阶段独立"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/冯国瑞-20261130-1748",
+      "split": "holdout",
+      "targets": [
+        {
+          "id": "guorui-field-vs-lab",
+          "question": "矿方工作面试验能核实哪些已经实施的任务，其执行范围能否延伸到课题组实验室？",
+          "original_url": "https://www.tyut.edu.cn/info/1029/97541.htm",
+          "document_id": "D-95ccf30b49864681",
+          "claim_ids": ["C-O-ACA-00001-01-0023", "C-O-ACA-00001-01-0025"],
+          "fields": ["冯国瑞的角色", "西曲煤矿14307工作面", "工业性试验与矿方现场应用", "本人实验室操作流程未证实"],
+          "note": "合作方现场记录支持方向与现场应用，实验室运行和委外流程仍待核。"
+        },
+        {
+          "id": "guorui-continuation",
+          "question": "官网能否确认基金延续资助与研究对象，是否公开可用于选购的设备专项？",
+          "original_url": "https://www.tyut.edu.cn/info/1028/73971.htm",
+          "document_id": "D-3795cd1af9a98f4a",
+          "claim_ids": ["C-O-ACA-00001-01-0028"],
+          "fields": ["2025年青年科学基金项目A类延续资助", "遗煤资源绿色低碳开发与采空区功能提升", "设备专项未核"],
+          "note": "原件有具名资助信息，历史入账支持研究方向，不推断设备采购。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://cgzb.tyut.edu.cn/info/1115/35580.htm", "reason": "太原理工大学分析仪器购置结果，未绑定所评课题组"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/R-AGENT-20261130-111932-d6156552",
+      "split": "holdout",
+      "targets": [
+        {
+          "id": "pan-magnesium-roles",
+          "question": "镁基储氢论文的制备与表征能否对应到潘复生团队或合作方的实际分工？",
+          "original_url": "https://www.ebi.ac.uk/europepmc/webservices/rest/PMC11995415/fullTextXML",
+          "identifier": "10.1039/d5sc01169h",
+          "claim_ids": [],
+          "fields": ["镁基样品制备", "表征工序", "实测执行方及潘复生团队角色"],
+          "note": "候选已有同 DOI 正文入口，档内只留摘要与署名身份，正文状态待核。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://www.cqu.edu.cn/info/1101/54631.htm", "reason": "揭牌出席记录没有给出这篇论文里的实测执行分工"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/R-AGENT-20261129-120858-7b1270a9",
+      "split": "holdout",
+      "targets": [
+        {
+          "id": "guo-faculty",
+          "question": "可核郭东明的大连理工单位归属及其时效吗？",
+          "original_url": "https://faculty.dlut.edu.cn/guodm/zh_CN/index.htm",
+          "document_id": "D-66daf9552b1dfec8",
+          "claim_ids": [],
+          "fields": ["郭东明", "机械工程学院", "网页可核日期"],
+          "note": "官方主页原文有姓名和单位，冻结记录无可核发布日期，现有证据未形成时效合格的身份条目。"
+        },
+        {
+          "id": "guo-workflow",
+          "question": "盘锦校区送样和校级X射线设备能否对应到郭东明团队的具名执行任务？",
+          "original_url": "",
+          "claim_ids": [],
+          "fields": ["目标团队", "样品或项目", "制备或检测执行方", "送测或数据交付证据"],
+          "note": "已有公开设施与送样规则，只形成平台背景，目标任务未知。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://gxpt.dlut.edu.cn/dlut/equipment/2051", "reason": "学校设备目录，目标团队的仪器使用未证实"},
+        {"url": "https://pjfxcszx.dlut.edu.cn/gzzd1/syxz.htm", "reason": "盘锦校区通用送样规则，缺团队或项目的送测归属"}
+      ]
+    },
+    {
+      "run_dir": "runs/archive/R-FENG-20261126",
+      "split": "holdout",
+      "targets": [
+        {
+          "id": "feng-donglai-task",
+          "question": "冻结候选能否定位中国科学技术大学封东来团队的具名材料实验或平台任务？",
+          "original_url": "",
+          "claim_ids": [],
+          "fields": ["作者姓名与输入机构同时匹配", "方法或平台任务原件", "执行方"],
+          "note": "低可得性样本。现有账本只留元数据，未找到可验证的目标实验或平台原件。"
+        }
+      ],
+      "decoys": [
+        {"url": "https://doi.org/10.37155/3041-0827-0205-5", "reason": "标题含材料关键词，元数据未核到封东来及其输入单位的署名关系"}
+      ]
+    }
+  ]
+}

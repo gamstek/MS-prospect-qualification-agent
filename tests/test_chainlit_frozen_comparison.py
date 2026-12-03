@@ -1,0 +1,234 @@
+import asyncio
+import importlib.util
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+from mca_harness.errors import InputError
+
+
+def message(content, elements=()):
+    return SimpleNamespace(content=content, elements=elements)
+
+
+@unittest.skipUnless(importlib.util.find_spec("chainlit"), "requires the Chainlit environment")
+class FrozenComparisonChatTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(folder) / "runs"
+        self.enterContext(patch.dict(os.environ, {"CHAINLIT_AUTH_SECRET": "test-only-signing-key"}))
+        from mca_harness import chainlit_app
+
+        self.ui = chainlit_app
+        self.archive = self.root / "archive" / "frozen"
+        self.archive.mkdir(parents=True)
+        (self.archive / "ledger.sqlite").touch()
+        self.enterContext(patch.object(self.ui.app, "runs_root", return_value=self.root))
+
+    def test_frozen_command_accepts_only_existing_runs_inside_configured_root(self):
+        for path in ("runs/archive/frozen", "archive/frozen", str(self.archive)):
+            with self.subTest(path=path):
+                self.assertEqual(self.ui._frozen_input(message(f"冻结对照 ｜ {path}")), self.archive)
+
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "ledger.sqlite").touch()
+        for content in ("冻结对照", "冻结对照 | .", "冻结对照 | archive/missing",
+                        "冻结对照 | ../outside", f"冻结对照 | {outside}"):
+            with self.subTest(content=content), self.assertRaises(InputError):
+                self.ui._frozen_input(message(content))
+
+    async def test_normal_research_still_uses_selected_chat_profile(self):
+        self._replace_chat(profile="offline")
+        with patch.object(self.ui, "_show_run", new_callable=AsyncMock) as show_run:
+            await self.ui.research(message("苏良碧、中国科学院上海硅酸盐研究所"))
+        show_run.assert_awaited_once()
+        request, offline, _ = show_run.await_args.args
+        self.assertEqual((request.name, request.track), ("苏良碧", "academic"))
+        self.assertEqual(request.text.splitlines()[1].split("\t")[:2],
+                         ["苏良碧", "中国科学院上海硅酸盐研究所"])
+        self.assertTrue(offline)
+
+    async def test_concurrent_turn_is_rejected_before_first_browser_announcement_finishes(self):
+        _, messages = self._replace_chat(profile="offline")
+        announcing, release_announcement = asyncio.Event(), asyncio.Event()
+
+        async def announce(_data):
+            announcing.set()
+            await release_announcement.wait()
+
+        with (patch.object(self.ui.cl, "send_window_message", new=announce),
+              patch.object(self.ui, "_show_run", new_callable=AsyncMock) as show_run):
+            first = asyncio.create_task(self.ui.research(message("甲学者 | 甲大学")))
+            try:
+                await asyncio.wait_for(announcing.wait(), timeout=5)
+                await asyncio.wait_for(self.ui.research(message("产业 | 乙科技有限公司")), timeout=5)
+                self.assertIn("请等本次任务结束后再提交", messages[-1].content)
+                self.assertEqual(show_run.await_count, 0)
+            finally:
+                release_announcement.set()
+                await first
+            show_run.assert_awaited_once()
+            self.assertEqual(show_run.await_args.args[0].name, "甲学者")
+            await self.ui.research(message("产业 | 乙科技有限公司"))
+            self.assertEqual(show_run.await_count, 2)
+            self.assertEqual(show_run.await_args.args[0].name, "乙科技有限公司")
+
+    async def test_mixed_turn_creates_independent_offline_ledgers_and_answers_from_them(self):
+        _, messages = self._replace_chat(profile="offline")
+        session = self.ui.context.session
+        history_path = self.root.parent / "chat.sqlite"
+        history = self.ui.LocalHistoryDataLayer(history_path)
+        session.user = await history.create_user(self.ui.LOCAL_USER)
+        self.enterContext(patch.dict(os.environ, {
+            "BOCHA_API_KEY": "", "MCA_LLM_API_KEY": "", "MCA_LLM_BASE_URL": "", "MCA_LLM_MODEL": "",
+        }))
+
+        from mca_harness.store import Store
+
+        scholar = "A. Cooper"
+        company = "万华化学集团股份有限公司"
+        published = {}
+
+        def publish_fixture_reports(run_dir, *, cancel_token):
+            cancel_token.check()
+            with Store(Path(run_dir) / "ledger.sqlite", frozen_read_only=True) as ledger:
+                run, = ledger.list_runs()
+                entity, = ledger.list_entities(run.run_id)
+                self.assertTrue(ledger.list_scores(run.run_id))
+            reports = Path(run_dir) / "reports"
+            reports.mkdir()
+            files = {}
+            for kind, filename in (("summary", "summary.md"), ("report", "report.md")):
+                files[kind] = reports / filename
+                files[kind].write_text(f"# {entity.canonical_name}\n", encoding="utf-8")
+            published[run.run_id] = (entity.canonical_name, entity.track.value, files)
+            return {"files": files}
+
+        with (patch.object(self.ui, "get_data_layer", return_value=history),
+              patch.object(self.ui.app, "generate_reports", side_effect=publish_fixture_reports)):
+            await self.ui.research(message(
+                f"学术 | {scholar} | University of Liverpool | 自主合成\n产业 | {company} | 聚氨酯 | 600309",
+            ))
+            run_ids = await history.list_thread_research_run_ids(session.thread_id, session.user.id)
+            self.assertEqual(len(run_ids), 2)
+            self.assertEqual(set(run_ids), set(published))
+            self.assertEqual([item[1] for item in published.values()], ["academic", "industry"])
+            self.assertEqual(len({item[2]["report"].parent for item in published.values()}), 2)
+            self.assertTrue(all(item[2]["report"].exists() for item in published.values()))
+            self.assertEqual(len(messages), 4)
+            labels = await history.get_thread_labels(session.user.id, [session.thread_id])
+            label = labels[session.thread_id]
+            self.assertEqual(label["title"], f"{scholar}、{company}（2 个对象）")
+            self.assertEqual(label["subtitle"], "学术 1 · 产业 1")
+            title_updates = [call.args[0] for call in self.ui.cl.send_window_message.await_args_list
+                             if call.args[0]["type"] == "mca:thread-title-updated"]
+            self.assertEqual(title_updates, [{"type": "mca:thread-title-updated", "threadId": session.thread_id}] * 2)
+
+        # Reopen the conversation index, as after a fresh browser session or service restart.
+        with patch.object(self.ui, "get_data_layer", return_value=self.ui.LocalHistoryDataLayer(history_path)):
+            await self.ui.research(message(f"追问 | {scholar} | 有哪些自动化合成证据？"))
+            self.assertIn(scholar, messages[-1].content)
+            self.assertNotIn(company, messages[-1].content)
+            await self.ui.research(message(f"对比 | {scholar} | {company}"))
+            self.assertIn(scholar, messages[-1].content)
+            self.assertIn(company, messages[-1].content)
+            self.assertIn("覆盖", messages[-1].content)
+
+    async def test_chat_streams_engine_steps_then_publishes_real_artifacts(self):
+        first_step_sent = threading.Event()
+        stages = [("锁定冻结输入", "账本与原件"), ("A 组｜证据核验", "原文引证"),
+                  ("B 组｜七维评分", "维度覆盖"), ("对照结果", "关键缺口变化")]
+        steps, messages = self._replace_chat(
+            on_step=lambda step: first_step_sent.set() if step.name == stages[0][0] else None,
+        )
+        report = self.root / "report.md"
+        report.write_text("# 实际对照报告", encoding="utf-8")
+        analysis = self.root / "analysis.json"
+        analysis.write_text("{}", encoding="utf-8")
+
+        def engine(archive_dir, *, progress, cancel_token):
+            self.assertEqual(archive_dir, self.archive)
+            self.assertFalse(cancel_token.cancelled)
+            progress(*stages[0])
+            self.assertTrue(first_step_sent.wait(5), "the chat must show progress before the engine returns")
+            for stage in stages[1:]:
+                progress(*stage)
+            return {"report_md": str(report), "analysis_json": analysis}
+
+        self._replace_engine(engine)
+        await self.ui.research(message("冻结对照 | runs/archive/frozen"))
+        parent, *children = steps
+        self.assertEqual(parent.name, "冻结原件对照过程")
+        self.assertTrue(parent.default_open)
+        self.assertEqual([(child.name, child.output) for child in children], stages)
+        self.assertTrue(all(child.parent_id == parent.id for child in children))
+        published, = messages
+        preview, markdown, data = published.elements
+        self.assertEqual(preview.content, "# 实际对照报告")
+        self.assertEqual((Path(markdown.path), Path(data.path)), (report, analysis))
+
+    async def test_stop_cancels_same_engine_token_without_publishing(self):
+        first_step_sent = asyncio.Event()
+        steps, messages = self._replace_chat(
+            on_step=lambda step: first_step_sent.set() if step.name == "读取中" else None,
+        )
+
+        def engine(archive_dir, *, progress, cancel_token):
+            progress("读取中", "已交给智谱阅读器")
+            self.assertTrue(cancel_token.wait(5))
+            cancel_token.check()
+
+        self._replace_engine(engine)
+        task = asyncio.create_task(self.ui.research(message("冻结对照 | archive/frozen")))
+        await asyncio.wait_for(first_step_sent.wait(), timeout=5)
+        await self.ui.stop()
+        await task
+        self.assertIn("已停止冻结对照", steps[0].output)
+        self.assertFalse(messages)
+
+    def _replace_engine(self, engine):
+        entry = {"mca_harness.frozen_read_comparison": SimpleNamespace(run_frozen_read_comparison=engine)}
+        self.enterContext(patch.dict(sys.modules, entry))
+
+    def _replace_chat(self, *, profile="live", on_step=None):
+        steps, messages = [], []
+        session = {"chat_profile": profile}
+
+        class Step(SimpleNamespace):
+            def __init__(self, **kwargs):
+                super().__init__(id=str(id(self)), end=None, output="", **kwargs)
+
+            async def send(self):
+                steps.append(self)
+                if on_step:
+                    on_step(self)
+                return self
+
+            async def update(self):
+                pass
+
+            async def __aenter__(self):
+                return await self.send()
+
+            async def __aexit__(self, *exc):
+                pass
+
+        class Message(SimpleNamespace):
+            async def send(self):
+                messages.append(self)
+
+        self.enterContext(patch.multiple(
+            self.ui.cl, Step=Step, Message=Message, Text=SimpleNamespace, File=SimpleNamespace,
+            send_window_message=AsyncMock(),
+            user_session=SimpleNamespace(get=session.get, set=session.__setitem__),
+        ))
+        self.enterContext(patch.object(self.ui, "context", SimpleNamespace(
+            session=SimpleNamespace(thread_id=self.id()),
+        )))
+        return steps, messages

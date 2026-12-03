@@ -1,0 +1,38 @@
+{
+  "event_id": "PE-NATURE-2024-11-06",
+  "annotated_at": "2026-11-25",
+  "annotation_method": "offline_replay_reading",
+  "note": "候选事实由离线回放阅读步骤标注；核验器仍会逐项检查原文、主体、时间窗与独立性。",
+  "claims": [
+    {
+      "judgment_key": "INT-CUSTOMER-EVIDENCE",
+      "dimension": "integration",
+      "fact": "论文披露利物浦团队以移动机器人操作 Chemspeed ISynth 合成平台、UPLC-MS 与台式 NMR，并按测量反馈推进实验；可据此核对样品 ID、仪器状态与数据关联，但不构成采购意向。",
+      "quote": "It uses mobile robots to operate a Chemspeed ISynth synthesis platform",
+      "locator": "p1",
+      "proposed_anchor": 3,
+      "applicable_unit": "University of Liverpool",
+      "claim_scope": "unit",
+      "fact_class": "integration.customer_side_evidence",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "仅作接口核对标杆；论文与大学新闻属同一研究事件。"
+    },
+    {
+      "judgment_key": "DIR-PARTIAL",
+      "dimension": "direction",
+      "fact": "论文主题为探索性合成化学的自主移动机器人平台，属材料/化学实验方法；未披露独立样品量口径。",
+      "quote": "Autonomous mobile robots for exploratory synthetic chemistry",
+      "locator": "p1",
+      "proposed_anchor": 2,
+      "applicable_unit": "University of Liverpool",
+      "claim_scope": "unit",
+      "fact_class": "direction.partial",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": ""
+    }
+  ]
+}

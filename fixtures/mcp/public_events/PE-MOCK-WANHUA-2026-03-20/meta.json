@@ -1,0 +1,23 @@
+{
+  "event_id": "PE-MOCK-WANHUA-2026-03-20",
+  "source_id": "S11",
+  "url": "https://static.cninfo.com.cn/mock/wanhua-annual-2025.pdf",
+  "publisher": "巨潮资讯（万华化学 2025 年年度报告）",
+  "title": "万华化学 2025 年年度报告（节选：高通量自动化平台与研发投入）",
+  "doc_type": "annual_report",
+  "publish_date": "2026-03-20",
+  "event_date": "2025-12-31",
+  "access_level": "article_text",
+  "source_family": "cninfo:mock-wanhua:2025-annual",
+  "language": "zh",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T07:00:01Z",
+  "http_status": 200,
+  "keywords": ["万华化学", "高通量", "自动化平台", "研发投入", "研发费用"],
+  "entities": [{"name": "万华化学集团股份有限公司", "role": "issuer", "track": "industry"}],
+  "related_event_ids": ["PE-MOCK-WANHUA-FOLLOWUP"],
+  "notes": "测试夹具：集团披露口径，不能直接分配到某个基地。",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 180
+}

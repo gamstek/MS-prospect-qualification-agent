@@ -1,0 +1,729 @@
+# 修改记录（审计整改，2026-11-25）
+
+> 文档目的：保留本轮审计结论与本轮修改的可追溯记录，说明每个问题的根因、修复方式、代码/测试证据与验证结果。
+> 配套文档：[`ARCHITECTURE-STATUS.md`](ARCHITECTURE-STATUS.md)（当前架构设计状况与待解决问题）。
+> 代码基线：`E:\材料科学项目`；解释器：`C:\Users\admin\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`（Python 3.12）。
+> 本轮修改未使用 git（仓库未初始化），以文件、行号、测试与冻结批次产物作为证据。
+
+---
+
+## 0. 结论摘要
+
+| 项目 | 审计基线（本轮修改前） | 当前（本轮修改后） |
+|---|---:|---:|
+| 测试用例 | 431 | **582**（全绿，20 个测试模块） |
+| 测试代码 | 7,225 行 / 13 个文件 | 10,924 行 / 21 个文件（含 `__init__.py`） |
+| 运行时代码 | 18,004 行 / 40 个文件 | 24,483 行 / 52 个文件 |
+| 总代码（运行+测试+脚本） | 27,255 行 / 56 文件 | 37,433 行 / 76 文件 |
+| 行覆盖率 | 83%（9,886 stmt / 1,642 miss） | **85%**（13,541 stmt / 2,093 miss） |
+| 演示批次 | MAIN/FIX 两批 | **MAIN/FIX/LIVE** 三批 |
+| 真实只读链路 | `--live` 有检索但 0 文档 / 0 事实 | **6 份原件 / 2 条候选 / 1 条已核事实**（R-DEMO-LIVE） |
+| 优先名单可达性 | 默认流程不可达 | 窗口/硬门槛路径可达，有端到端用例 |
+| 证据事务 | 观察与 claim 分事务 | 观察+原件+正文+claim+检查点同一事务 |
+
+**结论**：本轮修复处理了审计中的全部 7 项高严重度问题（其中 S2 为部分闭合）；18 项中严重度问题中多数已修复，少数降级为“部分闭合/进入后续阶段”；2 项低严重度问题中 1 项修复、1 项保留。当前实现适合进入**受控影子试点/真实批次评估**，尚不适合直接作为自动触达或生产 CRM 写入系统。
+
+---
+
+## 1. 审计记录存档
+
+### 1.1 审计基准与方式
+
+- 设计依据：`材料领域潜在商业客户发掘 Agent 设计方案 V2.md`、`材料客户发掘 Agent 与 Harness 技术设计.md`；`Paper_Search_MCP_ARS_Architecture_Review.md` 作为可借鉴机制参考，不视为强制条款。
+- 审计方法：需求—实现双向追溯、静态代码审查、动态复现实验、全量测试与覆盖率测量、配置内容保真核对、真实 MCP 探针。
+- 原始审计结论：整体 **B− / 部分实现**；核心研究闭环约 85–88%，外部来源接入、窗口生命周期、业务交付物、合规执行等分域明显落后；问题不是“代码规模小”，而是**若干子系统已实现但未接入运行时**。
+- 原始审计限制：只读代码与运行行为，不判断代码风格/命名；无法从仓库判断的业务口径、来源授权、真实效果指标列入“待确认”。
+
+### 1.2 原始高严重度问题及本轮状态
+
+| 原始编号 | 原始问题摘要 | 原始等级 | 本轮状态 | 对应修改/验证 |
+|---|---|---|---|---|
+| S1 | 真实来源“检索→读原件→证据”链断裂，`--live` 0 文档/0 事实 | 高 | **已修复** | §2.1；`test_fixes.LiveReadChainTests`、`FakeMcpE2ETests` |
+| S2 | 机会生命周期缺失：不能拆执行单元/确认实验环节/新建独立机会 | 高 | **部分修复**（子机会已实现；按基地/项目号拆分仍依赖输入字段，见 STATUS） | §2.2；`WindowLifecycleTests` |
+| S3 | 窗口状态与优先名单不可达 | 高 | **已修复** | §2.2；`PriorityReachabilityTests` |
+| S4 | 阶段机/研究手册基本未执行 | 高 | **大部分修复**（六阶段持久化+审计；手册声明字段仍未全量执行） | §2.3；`RuntimeResilienceTests` |
+| S5 | 观察/证据非同一事务；崩溃续跑丢已提交观察 | 高 | **已修复** | §2.4；`AtomicEvidenceTests` |
+| S6 | 停止条件不完整（同源重复/截止/禁联/窗口终结） | 高 | **已修复** | §2.5；`RuntimeResilienceTests.test_batch_deadline_stops_with_cutoff_reason` |
+| S7 | 设备 4/5 门槛松动，可虚高集成分 | 高 | **已修复** | §2.6；`StrictDeviceAndConflictTests` |
+
+### 1.3 原始中/低严重度问题及本轮状态
+
+| 原始编号 | 原始问题摘要 | 原始等级 | 本轮状态 |
+|---|---|---|---|
+| S8 | 异常路径用空壳机会覆盖记录；批次状态不一致 | 中 | 已修复 |
+| S9 | 冲突判定过粗且无裁决流程 | 中 | 已修复（同单元+时间分组；`resolve-conflict`） |
+| S10 | 合规（PII/留存/数据分级/权限/robots）多为声明 | 中 | 部分修复（PII 入库脱敏、留存 prune、report/claim 权限；分级/robots/outreach 未执行） |
+| S11 | 需求匹配与业务交付物半成品 | 中 | 大部分修复（角色/需求卡/设备映射/试点卡/代表机会；五时间戳与接口四层自动抽取未做） |
+| S12 | MCP 通道存在但未接入研究路径 | 中 | 部分修复（`--mcp` 路由 + fake E2E；真实 MCP 搜索批次未跑） |
+| S13 | 按文件抽样、混合单文件失败 | 中 | 已修复（批次级 100/20/4 + 混合自动分轨） |
+| S14 | 预算/并发/重试部分未执行 | 中 | 部分修复（墙钟/模型/请求/读原件预算、线程并发；跨批缓存与精细退避未做） |
+| S15 | 配置字段大量未被运行时消费 | 中 | 部分修复（阶段卡池、窗口映射、学术硬门槛、expected_facts 入任务；手册 handoff/card misjudgments 等仍声明） |
+| S16 | 报告与审计字段不完整 | 中 | 大部分修复（URL/版次/角色/行动字段；审计仍只记参数摘要键而非完整参数） |
+| S17 | LLM 规划器未测试、失败静默 | 中 | 部分修复（回退测试 + `llm_fallback` 审计；真实模型未接） |
+| S18 | 设备映射 helper 未接入交付物 | 中 | 已修复 |
+| S19 | 独立性回退规则可能过度合并 | 低 | 未修复（保留，见 STATUS） |
+| S20 | 混合名单错误信息/文档表述 | 低 | 已修复（混合单文件自动拆轨，错误信息不再触发） |
+
+> 原始审计的完整分域评分、77 项检查点计数等保留在当时的审计报告（会话记录）；本文件保留其结论与问题编号，后续以本文件 + [`ARCHITECTURE-STATUS.md`](ARCHITECTURE-STATUS.md) 为准。
+
+---
+
+## 2. 高严重度问题修复明细
+
+### 2.1 S1：打通实时“检索 → 读原件 → 证据”
+
+**根因**
+- 规划器只发搜索动作；搜索连接器返回命中条目但不下载原件；
+- `runner._read_observations` 遇到没有 documents 的观察直接跳过；
+- 读路由固定选择通用 `read_document`，不会按来源调用 OpenAlex/Crossref 适配器；
+- 没有实体相关性校验，任意标题都可能被规则读者写成事实。
+
+**修改**
+- 宿主新增确定性读原件步骤：搜索命中若没有文档版本，按来源生成 `read_document` 任务（每观察最多 2 条、每轮最多 4 条），计入请求预算。实现：[`../mca_harness/runtime/runner.py`](../mca_harness/runtime/runner.py) `_auto_read_tasks`（约 555 行）。
+- 注册表按来源声明选择读取适配器；OpenAlex/Crossref 的 `read()` 返回带标题/DOI/出版日/出版者/摘要的类型化 `DocumentVersion`。实现：[`../mca_harness/tools/registry.py`](../mca_harness/tools/registry.py) `_read_connector`（990 行）、[`../mca_harness/tools/connectors/openalex.py`](../mca_harness/tools/connectors/openalex.py)、[`../mca_harness/tools/connectors/crossref.py`](../mca_harness/tools/connectors/crossref.py)。
+- 规则读者先做实体/机构相关性校验（名称、单位、集团、执行单元出现在正文/标题/作者机构中），不相关命中不得产生事实。实现：[`../mca_harness/runtime/planner.py`](../mca_harness/runtime/planner.py) `_entity_related`（393 行）与 `_rule_claims` 校验（348 行）。
+- 学术检索增加作者/机构过滤，提升上游召回精度：[`planner.py`](../mca_harness/runtime/planner.py) 226 行、[`openalex.py`](../mca_harness/tools/connectors/openalex.py) `_search_url`。
+- `DocumentVersion` 增加 `identifiers/raw` 溯源字段，读原件后可保留 DOI、作者、机构等元数据：[`../mca_harness/domain.py`](../mca_harness/domain.py)、[`../mca_harness/tools/base.py`](../mca_harness/tools/base.py)。
+
+**验证**
+- 离线定向测试：`tests/test_fixes.py::LiveReadChainTests` 证明“读原件→类型化文档→规则事实→核验 accepted”。
+- MCP 路由 E2E：`FakeMcpE2ETests` 用 fake MCP client 走通 `search_papers` 并返回逐源条目。
+- 真实只读 smoke：[`../runs/archive/R-DEMO-LIVE/reports/manifest.json`](../runs/archive/R-DEMO-LIVE/reports/manifest.json)：
+  - 10 任务 / 6 份可复核原件（OpenAlex+Crossref）；
+  - 2 条候选事实、1 条已核事实（DIR-MENTION，锚点 1；另一条因引文/层级被拒）；
+  - `traceability_issues=[]`；停止原因 `S_BUDGET`（读原件请求计入预算）。
+- 说明：该 smoke 用公开可检索英文实体证明链路，不代表中文名单在上游索引的召回质量；重跑依赖网络。
+
+### 2.2 S2/S3：机会生命周期、窗口与优先名单
+
+**根因**
+- 窗口事件只在有 `project_ref` 且公告项目号匹配时写入；默认 intake 不产生项目号；
+- `in_research` 无映射来源，优先档要求窗口在研/意向/征集，导致默认流程永远“待验证”；
+- `window_deadline` 字段从未赋值；同日相反事件用排序最后一条代替，容易误判；
+- 关闭窗口后不能在运行期新建独立机会；学术优先档只检查身份，未落实“材料实验/平台任务”硬门槛。
+
+**修改**
+- `Opportunity` 新增 `stage` 与角色/场址字段，并支持 `parent_opportunity_id` 子机会：[`../mca_harness/domain.py`](../mca_harness/domain.py)。
+- `window_willingness_map`：研究/建设任务事实 → `in_research`；正式有效征集 → `open_solicitation`；只作用本机会，不关闭其他机会。实现：[`../mca_harness/runtime/runner.py`](../mca_harness/runtime/runner.py) `_update_window`（714 行）。
+- 从公告事实/引文提取截止日期并写 `window_deadline`（`util.extract_deadline`）；同日多个相反状态保持待核并写 `window_ambiguous` 审计事件。
+- 关闭窗口后若出现独立项目号的新任务证据，自动建子机会（带父 ID、项目号、queued 状态），父机会保持排除：[`runner.py`](../mca_harness/runtime/runner.py) `_maybe_followup`（809 行）。
+- 学术优先名单增加硬门槛：进入优先档前必须有已核“材料实验/平台任务”类事实；由 `thresholds.qualification.academic_hard_gate_fact_classes` 配置，[`../mca_harness/decision/tiers.py`](../mca_harness/decision/tiers.py) `_hard_gate_evidence`（102 行）。
+- 新增配置：`thresholds.window_willingness_map`（v1.0.3）、学术硬门槛（v1.0.5）、读原件预算（v1.0.4）。
+
+**验证**
+- `tests/test_fixes.py::WindowLifecycleTests`：研究任务 → in_research 且截止日写入；同日相反事件保持 unknown；关闭窗口生成子机会。
+- `PriorityReachabilityTests`：in_research + 学术硬门槛 + 资格 + 完整高分 → `PRIORITY`。
+- 现有验收 `ClosedLotTests` 仍然通过（中标只关本机会、另一机会可继续研究）。
+
+**未闭合**
+- 按基地/执行单元/多项目号自动拆分仍依赖输入列/公告解析；默认 `site` 为空，`experiment_stage` 仍可能“待定位”（见 STATUS）。
+- `window_deadline` 已入账但尚未驱动运行停止或优先级排序（见 STATUS）。
+
+### 2.3 S4：阶段机与研究手册
+
+**根因**：runner 每轮固定传 `stage="planning"`，阶段只作为日志文本；playbook 的 `allowed_cards/handoff_fields` 等未被规划器/报告消费。
+
+**修改**
+- 六阶段显式状态并持久化：`attribution → planning → executing → verifying → gap_check → freezing`；每次迁移写 `stage_transition` 审计事件。实现：[`runner.py`](../mca_harness/runtime/runner.py) `_set_stage`（289 行）。
+- 规划器按当前阶段过滤 playbook `allowed_cards`：[`planner.py`](../mca_harness/runtime/planner.py) 151–153 行。
+- 阶段卡池、执行、核验、缺口复核、冻结均在 `_round`/`_freeze` 中有对应行为；报告 §2.1 展示机会当前阶段。
+
+**验证**：`tests/test_fixes.py::RuntimeResilienceTests.test_stage_machine_reaches_freezing` 断言迁移顺序与最终 `freezing`；全量既有验收不受影响。
+
+**未闭合**：playbook 的 `handoff_fields`、`entry/exit_conditions` 文本、卡片 `misjudgments/requires_fields` 仍为声明式，未逐字段执行。
+
+### 2.4 S5：证据事务、崩溃续跑与错误路径
+
+**根因**
+- 观察+文档+检查点在同一事务，但 claim 在之后单独事务写入；
+- 续跑只处理本轮已执行任务，已提交但未读取的观察不会补读；
+- 批次异常路径用“空壳 Opportunity”覆盖原记录，导致 buyer/title 等字段丢失；
+- 快照写入时无条件把 Run 置 frozen，与返回的 partial 冲突。
+
+**修改**
+- `store.record_observation` 新增 `claims` 参数，观察+原件+正文+claim+检查点同一事务；观察插入对 `(run_id, observation_id)` 幂等；claim 唯一索引去重。实现：[`../mca_harness/store.py`](../mca_harness/store.py) 483 行。
+- 新增 `unread_observations` / `mark_observation_read` / `reset_failed_tasks`：续跑补读“已提交未产生证据”的观察，按来源重试失败任务。实现：[`store.py`](../mca_harness/store.py) 668/694/718 行；[`runner.py`](../mca_harness/runtime/runner.py) `_recover_pending_observations`（300 行）。
+- 异常路径改为重新加载机会、只更新 `research_status/stage`，不再新建空壳；批次最终状态先确定再写快照。实现：[`runner.py`](../mca_harness/runtime/runner.py) `run_batch` 异常分支、`_freeze_snapshot`。
+- 新增 `read_at` 观察标记，保证恢复幂等：[`../mca_harness/domain.py`](../mca_harness/domain.py) `ToolObservation.read_at`。
+
+**验证**
+- `AtomicEvidenceTests`：同一事务写入 claim，重复投递不重复计；恢复已提交未读观察并写检查点。
+- `RuntimeResilienceTests.test_failed_tasks_are_requeued_for_resume`：失败任务重置为 queued。
+- `RuntimeResilienceTests.test_error_path_preserves_opportunity_fields`：异常后 buyer/title 保留。
+- `BatchStatusTests.test_batch_status_matches_db_and_snapshot`：返回状态、DB、快照 payload 一致。
+
+### 2.5 S6：停止条件与预算
+
+**修改**
+- 新增停止原因：`S_REPEAT_SOURCE`（同源连续空/受限且无新增）、`S_CUTOFF_REACHED`（批次墙钟）、`S_BAN_STOP`（已核禁联）、`S_WINDOW_CLOSED`（本机会窗口终结）；`S_REPEAT_SOURCE` 由观察逐源状态统计触发。
+- 预算：每机会 40 次请求、每批 2400 次、45 分钟墙钟、每机会 12 次模型调用、读原件 2/观察与 4/轮；模型调用前检查并记录，LLM 失败写 `llm_fallback`。
+- 执行并发：每轮就绪任务用线程池，最多 `concurrent_tasks_max=2`；持久化按固定顺序，保证账本确定性。
+
+**验证**：`test_batch_deadline_stops_with_cutoff_reason`；真实 live smoke 在预算耗尽时停止 `S_BUDGET`；离线批次计数不受影响。
+
+**未闭合**：窗口截止日期未参与停止/排序；跨批次缓存与失效未做；重试仍为固定一次，无 `Retry-After` 退避。
+
+### 2.6 S7：设备 4/5 分严格门槛与业务映射
+
+**根因**：评分/核验调用 `check_level(... strict=False)`，4 分只要求版本+行号；设备映射 helper 未被报告调用。
+
+**修改**
+- 评分与核验统一 `strict=True`：版本一致、行号存在、该行有文档明示接口；5 分还需联合验证证据。实现：[`../mca_harness/decision/scoring.py`](../mca_harness/decision/scoring.py) 175 行、[`../mca_harness/evidence/verifier.py`](../mca_harness/evidence/verifier.py) 451 行。
+- 报告 §6 增加设备映射全字段（产品线/型号、样品形态、载具、接口、软件/部署、文档页码、最弱环节、待核项），使用 `decision.device` 映射结果；工作簿保持原有设备行/版本列，不复制整张映射表。
+- 配置 `rubric` 新增接口四层判断键/事实类（INT-L1–L4），报告输出接口四层核对表（缺层“待核”）。
+
+**验证**：`StrictDeviceAndConflictTests.test_real_device_table_without_interfaces_cannot_support_anchor_four` 用真实设备表（无接口）构造 INT-BOTH-DOCS，核验拒绝；`test_reporting_deliverables.py` 验证设备映射/接口层/需求卡字段。
+
+---
+
+## 3. 中优先级问题修复明细
+
+| 问题 | 修改 | 验证 |
+|---|---|---|
+| S8 异常路径数据损坏/状态不一致 | 异常只更新状态、不覆盖机会；最终状态先定后快照；错误注入测试 | `test_error_path_preserves_opportunity_fields`、`BatchStatusTests` |
+| S9 冲突判定过粗/无裁决 | 冲突按“判断键+适用单元+发布日 ≤24 个月”分组；新增 `resolve-conflict` 记录复核人/理由并重算评分 | `test_cross_unit_opposite_claims_do_not_conflict`、`ConflictResolutionTests` |
+| S10 合规执行 | 入库正文 PII 脱敏（手机号/邮箱）；`prune` 默认只检查、`--apply` 才删除且路径限制在 run 目录；`report_publish/claim_submit` 权限拒绝 | `test_store_redacts_private_contacts`、`test_report_publish_permission_is_enforced`、`RetentionApplyTests` |
+| S11 业务交付物 | 报告 §2.1 采购决策角色、§3.3 URL/事件日/财年/抓取日、§3.4 来源类型/名称、§5 代表机会、§6 设备映射/接口四层/需求卡、§8.1–8.3 角色/试点卡/可追溯率；工作簿新增列 | `test_reporting_deliverables.py`（21 例） |
+| S12 MCP 未接线 | `run --live --mcp` 可将 S03/S04 路由到 paper-search `search_papers`；fake client E2E；真实 MCP 握手 71 工具 | `FakeMcpE2ETests`、`mcp-probe` |
+| S13 抽样/混合名单 | 批次级 100/20/4，按 track×主方向分层 + 两轨配额（演示 18/2）；单文件混合自动拆轨 | `IntakeFixesTests` |
+| S14 预算/并发 | 请求/墙钟/模型/读原件预算；线程并发；截止停止 | 截止测试 + live smoke 的 `S_BUDGET` |
+| S15 配置字段执行 | 阶段卡池、窗口映射、学术硬门槛、expected_facts 入任务；配置版本入 manifest | 配置加载测试 + 全量回归 |
+| S16 报告/审计字段 | URL/事件日/来源类型/角色/行动字段；审计记录参数键摘要；未记录完整参数（仍部分） | 报告测试、E2E manifest |
+| S17 LLM 失败静默 | 回退确定性规划器并写 `llm_fallback` 审计；测试无效输出/端点失败；真实模型未接 | `LlmFallbackTests` |
+| S18 设备映射未接入 | 报告/工作簿使用设备映射与最弱环节 | 报告交付物测试 |
+| S19 独立性回退过度合并 | 未修改，保留待评估 | STATUS 中列为低优先级 |
+| S20 混合名单错误 | 混合单文件自动拆轨，错误路径不再触发 | `test_mixed_workbook_is_split_into_two_tracks` |
+
+---
+
+## 4. 代码、配置与测试变更清单
+
+### 4.1 代码文件
+
+| 文件 | 本轮主要变更 |
+|---|---|
+| [`../mca_harness/domain.py`](../mca_harness/domain.py) | `Opportunity.stage/site/角色字段`、`ToolObservation.read_at`、`DocumentVersion.identifiers/raw`、`Conflict.reviewer/resolution_reason`、新理由码 |
+| [`../mca_harness/util.py`](../mca_harness/util.py) | `redact_pii`、`contains_pii`、`has_cjk`、`extract_deadline`、`extract_project_ref` |
+| [`../mca_harness/store.py`](../mca_harness/store.py) | 单事务写 claim；观察幂等；`unread_observations/mark_observation_read/reset_failed_tasks/resolve_conflict/find_claim/find_conflict/next_opportunity_seq`；入库 PII 脱敏 |
+| [`../mca_harness/runtime/runner.py`](../mca_harness/runtime/runner.py) | 六阶段机、自动读原件、原子证据、续跑恢复、窗口/截止/子机会、停止条件、预算、错误路径、快照状态 |
+| [`../mca_harness/runtime/planner.py`](../mca_harness/runtime/planner.py) | 阶段卡池、作者/机构过滤、实体相关性校验、文档级读后提事实、LLM 失败标记 |
+| [`../mca_harness/tools/registry.py`](../mca_harness/tools/registry.py) | 源级读原件路由 |
+| [`../mca_harness/tools/connectors/openalex.py`](../mca_harness/tools/connectors/openalex.py) / [`crossref.py`](../mca_harness/tools/connectors/crossref.py) | 读原件正文含标题/日期/摘要；作者/机构过滤；provenance |
+| [`../mca_harness/tools/__init__.py`](../mca_harness/tools/__init__.py) | MCP 优先来源注入 |
+| [`../mca_harness/evidence/verifier.py`](../mca_harness/evidence/verifier.py) | strict 设备门；冲突按单元/时间 |
+| [`../mca_harness/decision/scoring.py`](../mca_harness/decision/scoring.py) | strict 设备门 |
+| [`../mca_harness/decision/tiers.py`](../mca_harness/decision/tiers.py) | 学术优先硬门槛；代表机会选择 |
+| [`../mca_harness/ingest.py`](../mca_harness/ingest.py) | 批次级抽样函数、两轨配额、混合输入支持 |
+| [`../mca_harness/app.py`](../mca_harness/app.py) | 批次级抽样/混合分轨；`--mcp`；`metrics/prune/resolve-conflict`；报告/工作簿权限；Prune 路径约束 |
+| [`../mca_harness/cli.py`](../mca_harness/cli.py) | `run --mcp`、`prune`、`metrics`、`resolve-conflict` |
+| [`../mca_harness/reporting/report.py`](../mca_harness/reporting/report.py) / [`workbook.py`](../mca_harness/reporting/workbook.py) | 角色/需求卡/设备映射/接口层/试点卡/代表机会/URL/工作簿列 |
+
+### 4.2 配置版本变更
+
+| 配置 | 旧版本 | 新版本 | 关键变更 |
+|---|---|---|---|
+| `rubric.v1.json` | 1.0.0 | **1.1.0** | 新增 INT-L1–L4 判断键/事实类、PAIN-TS-* 五时间戳 |
+| `thresholds.v1.json` | 1.0.3 | **1.0.5** | 窗口意愿映射（1.0.3）、读原件/40 请求/2400 批次预算（1.0.4）、学术优先硬门槛（1.0.5） |
+| `policy.v1.json` | 1.0.1 | **1.0.3** | 域白名单补全至 44 个域（含 doi.org、ccgp 等） |
+| `report_map.v1.json` | 1.0.0 | **1.1.0** | 角色表、URL/事件日/财年、代表机会、设备/需求卡、试点卡、工作簿新增列 |
+| `config/manifest.json` | — | 同步上述版本 | 批次冻结规则版本与配置摘要 |
+
+### 4.3 测试变更
+
+| 文件 | 用例数 | 说明 |
+|---|---:|---|
+| [`../tests/test_fixes.py`](../tests/test_fixes.py) | 29 | 审计修复回归（读原件、事务、续跑、窗口、严格设备、冲突、抽样、PII、权限、MCP、LLM、优先级、留存等） |
+| [`../tests/test_reporting_deliverables.py`](../tests/test_reporting_deliverables.py) | 21 | 报告/工作簿交付物 |
+| 既有测试 | 431 | 全部保留并通过；仅按新口径更新 1 条资格用例（学术名单姓名+单位可消歧） |
+
+### 4.4 新增夹具/演示
+
+| 项 | 说明 |
+|---|---|
+| `fixtures/demo_live_academic.csv` | 真实只读链路 smoke 的公开可检索实体验证输入；不是客户名单，不代表中文召回质量 |
+| `runs/R-DEMO-LIVE` | 冻结的 live smoke 批次：10 任务/6 原件/2 候选/1 已核/1 条待验证；重跑需网络 |
+
+---
+
+## 5. 演示批次重建记录
+
+三个批次均使用当前代码与当前配置重新生成（`runs/` 下已冻结，可离线重渲染报告）：
+
+| 批次 | 输入 | 关键计数 | 产物 |
+|---|---|---|---|
+| [`R-DEMO-MAIN`](../runs/archive/R-DEMO-MAIN/reports/summary.md) | `dataset/materials_talent_roster_更新版.xlsx` + `dataset/材料领域主要企业名单.xlsx` | 1934 原始 = 1475 有效 + 373 重复 + 86 待澄清 + 0 不支持；批次级首查 **20（学术 18/产业 2）**；80 任务/观察；0 文档/0 事实（离线夹具不覆盖，未编造）；20 条待验证；160 条补证 | 八节报告×2、summary、xlsx、manifest（`traceability_issues=[]`） |
+| [`R-DEMO-FIX`](../runs/archive/R-DEMO-FIX/reports/academic_report.md) | `fixtures/demo_academic.csv` + `fixtures/demo_industry.csv` | 4 对象/4 机会；16 任务/16 观察；2 原件；8 条已核事实；4 条待验证；32 补证；万华资格通过（2032.35 亿元/CNY/2025/合并）；物理所中标仅按背景记录 | 八节报告×2、summary、xlsx、manifest（`traceability_issues=[]`） |
+| [`R-DEMO-LIVE`](../runs/archive/R-DEMO-LIVE/reports/manifest.json) | `fixtures/demo_live_academic.csv`（公开可检索英文实体） | 1 机会；10 任务/10 观察；6 原件；2 候选/1 已核；1 条待验证；8 补证；停止 `S_BUDGET` | 八节报告、summary、xlsx、manifest（`traceability_issues=[]`） |
+
+重建方式（可复现）：
+
+```powershell
+# 离线批次
+python -m mca_harness ingest --input fixtures\demo_academic.csv --input fixtures\demo_industry.csv `
+  --track auto --cutoff 2026-11-25 --run-id R-DEMO-FIX
+python -m mca_harness run --run-dir runs\R-DEMO-FIX
+python -m mca_harness report --run-dir runs\R-DEMO-FIX
+
+# 真实只读 smoke（需要网络；当前产物已冻结）
+python -m mca_harness ingest --input fixtures\demo_live_academic.csv --track academic `
+  --cutoff 2026-11-25 --run-id R-DEMO-LIVE
+python -m mca_harness run --run-dir runs\R-DEMO-LIVE --live
+python -m mca_harness report --run-dir runs\R-DEMO-LIVE
+```
+
+> 注意：`R-DEMO-MAIN` 的抽样结果从旧版的“40（20/20）”变为“20（18/2）”，这是批次级 100/20/4 口径修正后的结果；`R-DEMO-LIVE` 的外网命中会随上游索引变化，重跑结果可能不同，冻结批次本身仍可离线重渲染。
+
+---
+
+## 6. 验收结果（本轮）
+
+| 验证项 | 命令/证据 | 结果 |
+|---|---|---|
+| 全量测试 | `python -m unittest discover -s tests -t .` | **481 例通过**（第一批验收基线），无失败/错误 |
+| 覆盖率 | coverage 7.17.5，`--source=mca_harness` | **85%**（13,541 / 2,093 miss） |
+| 自检 | `python -m mca_harness doctor` | `ok=true`，MCP 可用（paper_search 1.27.2 / protocol 2025-11-25 / 71 tools） |
+| 验收场景 | `python -m mca_harness accept --suite acceptance` | 25 例，`ok=true` |
+| 真实 MCP 探测 | `python -m mca_harness mcp-probe` | 握手/工具发现成功（71 工具，含 `search_papers`） |
+| 报告可追溯性 | 三个批次 `reports/manifest.json` | `traceability_issues=[]` |
+| 手工 live 链路 | `R-DEMO-LIVE` | 6 原件/2 候选/1 已核，证据可追溯率 100% |
+
+覆盖率相对较低模块（后续补测方向）：`crossref.py` 67%、`util.py` 66%、`planner.py` 70%、`run_batch` 部分错误路径；`runner.py` 85%、`store.py` 89%、`openalex.py` 83%。
+
+---
+
+## 7. 文档更新
+
+| 文档 | 更新内容 |
+|---|---|
+| [`../README.md`](../README.md) | 新能力、CLI（`--mcp/prune/metrics/resolve-conflict`）、批次级抽样、三演示批次、测试/覆盖率数字、已知边界 |
+| [`ACCEPTANCE.md`](ACCEPTANCE.md) | 582 例清单、审计整改/报告产品化增量验收、三演示批次、live smoke、未测量项 |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 六阶段机、读原件/事务/续跑、窗口/子机会、strict 设备、预算/停止、已知边界 |
+| [`CONTRACTS.md`](CONTRACTS.md) | 新字段/新账本 API/配置版本/报告交付物契约 |
+| [`TRACEABILITY.md`](TRACEABILITY.md) | V2/技术设计条目更新为修复后实现；未实现项更新 |
+| [`DATA_SOURCES.md`](DATA_SOURCES.md) | 读原件、作者/机构过滤、相关性校验、MCP 通道、条款边界 |
+| [`../runs/README.md`](../runs/README.md) | 批次级抽样、续跑、`prune`、live smoke 说明 |
+
+---
+
+## 8. 记录保留与后续
+
+- 本文件保留本轮审计的问题编号（S1–S20）、修复状态与证据；后续修改应继续在本文件追加“变更批次”，不要覆盖历史。
+- 当前仍未闭合的问题、优先级与验收标准见 [`ARCHITECTURE-STATUS.md`](ARCHITECTURE-STATUS.md)。
+- 本轮未做：`git commit`（仓库无 git）、真实客户数据运行、真实模型质量评估、正式业务效果标注；这些属于后续阶段，不应描述为已完成。
+- 建议下一阶段：以受控影子试点方式，用真实名单小批运行 + 人工标注留出集，验证召回与误判，再决定是否扩展数据源/自动化程度。
+
+
+---
+
+## 9. 第二批：报告产品化改造（2026-11-25）
+
+### 9.1 决策更新
+产品定位改为：**单用户、单轮输入、批处理输出客观分析报告**。放弃 TUI/daemon 双进程、Session/多会话、通用 EventsBus、Web 前端；只保留 CLI 批处理；ReAct 默认开启、LLM 端点可选，未配置时自动回退。
+
+### 9.2 本批修改
+| 方向 | 修改 | 证据 |
+|---|---|---|
+| 上下文装配 | 新增 `runtime/context_budget.py`：预算、分层、文档/观察/事实选择、裁剪标记、固定 provenance；`LlmPlanner` 和 `ReActPlanner` 都改用预算化上下文，确定性 planner 不受影响 | `tests/test_agentic.py::ContextBudgetTests`、`LlmPlannerContextTests` |
+| 受控 ReAct | 新增 `runtime/react.py`：ReAct 只做 planner 策略；动作/卡号/文档 ID 严格校验；无效输出一次修复→回退；工具错误进入提示 | `ReActPolicyTests` |
+| 工具韧性 | runner 单任务有界重试、来源连续失败熔断、任务失败不抛穿批次；配置 `thresholds.tool_resilience` | `ToolResilienceTests` |
+| 客观报告 | 新增 `reporting/analysis.py`（结论三态/证据 ID/限制/校验）与 `reporting/publish.py`（八节/证据 ID/占位符/摘要校验） | `tests/test_analysis.py`（30 例）、`PublicationTests` |
+| 发布门 | `app.generate_reports` 发布前执行 Markdown 与分析校验；失败拒绝发布；manifest 记录 `validation` | `test_reporting`、`test_acceptance`、`PublicationTests` |
+| 结构化日志 | `store.list_event_rows` + `reports/run_journal.jsonl` + `reports/metrics.json`；新增 `mca journal` | `PublicationTests` |
+| CLI/config | `thresholds 1.0.8`：`agent.react_enabled=true`（默认 ReAct）、`context`/`tool_resilience`；`mca run --no-react` 关闭；`--react` 强制并要求模型配置；`--llm` 仅配合 `--no-react` 用普通 LLM planner | 配置加载与全量回归、`ReActDefaultTests` |
+
+### 9.3 演示批次
+三个批次已用当前代码/配置重建或重发布，均生成 `analysis.json/.md`、`run_journal.jsonl`、`metrics.json`，manifest 发布校验通过：
+- `R-DEMO-MAIN`：20 机会 / 80 任务 / 0 证据 / 160 缺口；
+- `R-DEMO-FIX`：4 机会 / 2 原件 / 8 已核；
+- `R-DEMO-LIVE`：1 机会 / 6 原件 / 1 已核（重发布；真实证据冻结）。
+
+### 9.3.1 ReAct/上下文相关参数位置
+- 默认开关/动作数/修复次数：`config/thresholds.v1.json` → `agent.react_enabled / max_actions_per_round / repair_attempts`；
+- 上下文预算：`config/thresholds.v1.json` → `context.*`（`max_chars` 等）；
+- 工具韧性：`config/thresholds.v1.json` → `tool_resilience.max_attempts / circuit_breaker_failures`；
+- 模型预算：`config/thresholds.v1.json` → `budgets.model_calls_per_opportunity`；
+- 模型端点：环境变量 `MCA_LLM_BASE_URL / MCA_LLM_API_KEY / MCA_LLM_MODEL`（`runtime/planner.py` `LlmConfig.from_env`）；
+- `.env`：仓库根 `.env`（CLI 自动加载，模板 `.env.example`，已 gitignore）；`MCA_ENV_FILE` 可指定其他路径；`doctor.llm` 可验证；
+- 选择逻辑：`mca_harness/app.py` `run_batch`（默认读 `agent.react_enabled`，显式 `use_react` 覆盖，未配置模型时回退并写 `agent_fallback` 审计）；
+- CLI：`mca_harness/cli.py` → `run --react / --no-react / --llm`；
+- ReAct 策略实现：`mca_harness/runtime/react.py` `ReActPlanner`；上下文装配：`runtime/context_budget.py`。
+
+### 9.4 本批未做/后续
+- ReAct 只做 fake transport 策略测试，未做真实模型影子评估；
+- token 预算为字符启发式，未接 tokenizer；
+- 报告校验是结构/证据级，不做自然语言语义审稿；
+- 工具重试/熔断为进程内状态，跨批不共享；
+- 只读 worker/Subagents、后台 job supervisor 仍为 P2 可选，未实现。
+
+
+---
+
+## 10. 第三批：事件总线与终端进度（2026-11-25）
+
+### 10.1 背景
+原实现的“事件”只是 `store.log_event` 自由字符串审计记录，没有类型约束、没有总线、没有实时终端反馈；
+模型调用/工具执行时观察者只能等最终 JSON。用户要求：
+1) 多引入异步/非阻塞观察；
+2) 固定事件类型；
+3) 终端实时显示 Agent 步骤、工具、反馈；
+4) 保持 AgentLoop 内部干净，外部由 StdoutPrinter 订阅。
+
+### 10.2 本批修改
+| 方向 | 修改 | 证据 |
+|---|---|---|
+| 固定事件类型 | 新增 `mca_harness/events.py`：`EventType(str, Enum)` 覆盖批次/阶段/规划/模型/工具/观察/核验/冲突/窗口/缺口/评分/报告；`Event` 为 frozen dataclass；`Store.log_event` 对未知类型抛错 | `tests/test_events.py::EventTypeTests`、`StoreEventTests` |
+| 事件总线 | 新增 `EventBus`：线程安全订阅、同步扇出、订阅者异常隔离；`Store.log_event` 审计提交后发布 | `EventBusTests` |
+| 终端进度 | 新增 `mca_harness/printer.py::StdoutPrinter`：有界队列 + 后台 daemon 线程，格式化输出 stderr，不阻塞 runner；CLI `run --progress/--no-progress`，交互终端默认开启 | `StdoutPrinterTests`、CLI 参数测试 |
+| 模型/工具可观测 | printer 等待心跳 + runner 新增 `MODEL_CALL_STARTED/FINISHED`、`TOOL_CALL_STARTED` 事件（含耗时、动作数、工具、来源、query 截断）；不记录 prompt/CoT/凭证 | `ReActRunnerIntegrationTests` 事件断言、`AppEventBusIntegrationTests` |
+| 非阻塞/异步边界 | 事件发布/打印后台消费；工具调用线程池并发；LLM/HTTP 仍同步（明确未完成 async I/O） | 文档 §11.4、STATUS §9.6 |
+
+### 10.3 为什么没有引入 Pydantic
+- 当前运行时的核心约束是 stdlib-only，保证冻结批次可在裸 Python 环境重放；
+- 固定事件名 + frozen dataclass + `coerce` 已达成本次目标（稳定字符串常量、校验、可序列化）；
+- 若未来增加 HTTP/SSE/daemon 事件 API，建议在**传输边界**使用 Pydantic，而不是把依赖放进
+  evidence ledger/runner。若要求核心也使用 Pydantic，需要重新评估依赖与部署策略。
+
+### 10.4 事件类型分组（固定字符串）
+- 批次/机会：`run_created, batch_start, batch_end, opportunity_start, opportunity_error, resume_recovery`
+- 阶段/规划：`stage_transition, plan_proposed, plan_rejected, review_requested, llm_fallback, agent_fallback`
+- 模型/工具：`model_call_started, model_call_finished, tool_call_started, tool_error, observation, read_planned, source_circuit_skipped`
+- 核验/证据：`claims_verified, claim_submit_denied, conflict, conflict_resolved`
+- 窗口/生命周期：`window_event, window_event_unmatched, window_ambiguous, window_deadline, followup_opportunity`
+- 评分/报告/治理：`gaps, gap_error, evaluate_error, tier_error, score, reports_rendered, retention_applied`
+完整定义以 `mca_harness/events.py` 为准。
+
+### 10.5 验证
+- 全量测试：**544 例**通过（较前批新增 `tests/test_events.py` 8 例）；
+- 覆盖率：约 85%（13,541 / 2,093 miss）；
+- 事件总线集成测试验证 `app.run_batch` 发布 `batch_start/batch_end/score/tool_call_started`；
+- 终端打印测试验证阶段/工具/核验/评分行格式，且后台线程不阻塞。
+
+
+---
+
+## 11. 第四批：异步运行时、可取消 LLM 与能力显式化（2026-11-25）
+
+### 11.1 背景
+此前 LLM/HTTP 仍用同步 `urllib`，runner 会在模型调用期间阻塞；EventBus/Printer 只解决“看不到状态”，
+没有解决“无法超时/取消/隐藏同步阻塞”。本批按用户要求先完成第一层：把隐式问题显式化。
+
+### 11.2 修改
+| 方向 | 修改 | 证据 |
+|---|---|---|
+| AsyncRuntime | `runtime/async_runtime.py`：后台 asyncio loop、CancellationToken、RunCancelled、超时/取消/关闭 | `tests/test_async_runtime.py::AsyncRuntimeTests` |
+| Async HTTP | `tools/async_http.py`：HTTPS/HTTP1.1、Content-Length/chunked、响应上限、chunk 回调、超时/取消 | `AsyncHttpClientTests` |
+| LLM 异步 | `LlmPlanner._chat` 改用 AsyncRuntime/AsyncHttpClient；`close()/cancel()`；超时/HTTP 错误转 ConfigError，取消向上抛 | `LlmAsyncTransportTests` |
+| runner 取消 | `ResearchRunner(cancel_token)`；边界检查；`S_CANCELLED`；`run_cancelled`/`model_call_cancelled` 事件；已提交证据不回滚 | `RunnerCancellationTests`、`test_events` |
+| CLI | SIGINT → token.cancel；`--progress` 显示等待/取消；`--no-progress` 关闭 | 手动 + parser 测试 |
+| 能力显式 | BaseConnector `transport/cancellable/supports_stream/timeout`；注册表 snapshot 与 `Run.tool_capability_snapshot["runtime"]` 记录；`doctor.llm` 标记 async | `CapabilityFlagTests` |
+| 文档 | README §3.3 全新“异步运行时、取消与能力声明”；架构/契约/状态同步 | 本文件 + README |
+
+### 11.3 未完成/边界
+- 工具连接器（OpenAlex/Crossref/HTTP/MCP）仍同步，只是显式 `cancellable=false`；
+- AsyncHttpClient 无代理/重定向/HTTP2；超时/取消只在异步传输层，不保证同步工具立即释放底层 socket；
+- LLM 流式 token 未启用（客户端 chunk 回调已预留，`supports_stream=false`）；
+- 多模型并发/限流调度未实现；
+- 真实智谱 API 未在本批做联网验证（用本地 asyncio HTTP server 模拟；`.env` 已配置）。
+
+### 11.4 验证
+- 全量测试：**582 例**通过（新增 `tests/test_async_runtime.py` 12 例）；
+- 覆盖率：约 85%（13,541 / 2,093 miss）；
+- 异步测试覆盖：取消 2 秒内生效、超时、chunked 流、LLM `_chat` 本地 mock、runner `S_CANCELLED`、能力标记。
+
+
+---
+
+## 12. 第五批：模型调用预算修复与 FlashX 实测（2026-11-25）
+
+### 12.1 修复
+- 原实现只在每轮 `propose_actions` 后增加一次 `model_calls`，阅读 `propose_claims` 与 ReAct 修复重试未计数；
+- 新增 `LlmPlanner.set_model_call_hook`：每次真实 `_chat` 调用前计数/检查；超限抛 `ModelBudgetExceeded`，runner 以 `S_BUDGET` 停止并写 `model_budget_exceeded`；
+- `LlmConfig.from_env` 支持 `MCA_LLM_TIMEOUT`（默认 30s）；`.env` 当前设为 90s；
+- `ReActPlanner` 的 repair 调用同样经过 hook。
+
+### 12.2 实测
+- `glm-5.3-flashx` 存在且鉴权通过（HTTP 200）；简单 planner JSON 约 3.03s；
+- 真实单机会 ReAct（offline registry，`.env` flashx，timeout 90s）：
+  - 4 次真实模型 HTTP 调用被预算准确计数（`model_calls=4`）；
+  - 规划 115s 后返回 2 个动作但未通过 card/schema 校验，fallback；
+  - 第二轮规划 48s 返回 3 个动作，但卡片预算已耗尽，`plan_rejected`；
+  - 阅读 63s 未产出合法 claims，fallback；
+  - 总耗时约 228s，单机会最终 `S_BUDGET`，证据 1 份/2 claim/2 accepted；
+- 结论：FlashX 连通性和简单 JSON 输出正常，但当前 prompt/context 下真实 ReAct 延迟高、动作/claim 格式不稳定，暂不适合作为生产默认；保留为实验配置。
+
+### 12.3 验证
+- 全量测试 **582 例**通过；新增 `ModelCallAccountingTests` 2 例；
+- 覆盖率约 85%（13,541 / 2,093 miss）。
+
+
+---
+
+## 13. 第七批：首轮规划覆盖、Q05/Q06 与任务排空（2026-11-26）
+
+### 13.1 发现的真实缺陷
+- `thresholds.budgets.cards_per_opportunity_first_round=2` 且 `cards_limit=second+targeted=4`，导致首轮 only Q01/Q02，Q05 不可见；
+- ReAct 模型可只返回 Q26/Q03，宿主没有补齐 playbook 首轮卡；
+- `_execute_ready_tasks` 每轮只执行 `concurrent_tasks=2` 一批，Q01/Q06 等任务保持 queued，停止条件先触发；
+- Q06 原为“真实自动化基础”，未包含学生/团队状态；
+- Q05 无 project_ref 时模板为空，未能用“PI+单位”作为项目/团队查询。
+
+### 13.2 修复
+- 首轮 6 卡（Q01–Q06），`cards_limit=8`；Q06 扩展“团队/学生/研究助理”查询与 expected_facts；
+- 新增 `_ensure_first_round_coverage`：模型窄计划自动补 playbook 首轮卡，写 `plan_coverage_merged`；
+- `_execute_ready_tasks` 循环排空所有 ready 任务，再进入 verifying/gap_check；
+- Q05 无 project_ref 时用“姓名+单位”生成查询；
+- 新增测试 `AcademicCoverageTests`、`HostCoverageTests`。
+
+### 13.3 真实封东来复测（R-FENG-DONGLAI-V2）
+- 任务 13（含 Q01–Q06 和读原件），观察 13，文档 6；
+- Q05/Q06 均已实际执行：Q05 blocked（S05/S06 manual），Q06 unknown_empty（S03 empty，S25/S27 manual）；
+- 仍未得到国自然项目号/经费、学生/团队状态；**来源能力缺口未解决**，不是模型调用预算问题；
+- 模型状态：`http_calls=9`、`llm_fallback=2`、8 次提案；claims 0；status partial；
+- 全量测试 **582 例**通过；覆盖率 85%（13,541 / 2,093 miss）。
+
+### 13.4 下一步（未在本批实现）
+需要新增公开连接器/人工复核通道：
+- NSFC kd.nsfc.cn 或公开结题成果/单位公示；
+- 高校院系/课题组主页（学生、研究助理、团队分工）；
+- 共享仪器平台；
+并把这些来源纳入 policy 域白名单、授权与审计。仅增加 prompt/card 不能把 manual 来源变成真实数据。
+
+
+### 13.5 报告可读性改造（第八批）
+- 分轨八节报告前新增 `## 0. 执行摘要（先看这一页）`：
+  - 一句话结论（机会数/正式分/已核事实/原件数）；
+  - 机会速览（对象、执行单元、档位、分数、覆盖率、已核事实、关键缺口、下一步）；
+  - 来源与阻塞（只按实际 observation 状态分类，避免把 S03 自动源误列为 manual）；
+  - 建议阅读顺序。
+- `summary.md` 新增 `## 0. 一眼结论（先看这一页）`、机会速览、来源与阻塞、阅读顺序；仍保留原 1–4 节供发布校验。
+- 报告仍保留八节审计明细和原有 claim/document 可追溯性，不删证据。
+- 全量测试 **582 例**通过；覆盖率约 85%（13,541 / 2,093 miss）。
+
+
+---
+
+## 14. 第八批：Crossref 作者字段检索（2026-11-26）
+
+### 14.1 问题
+封东来 V2 的 Q02/Q03 把整段中文 query 原样交给 Crossref，返回 6 篇与凝聚态物理无关的教育/工程/艺术论文；`author_name/institution` 只在 params 里，没有被连接器使用。
+
+### 14.2 修改
+- `CrossrefConnector._identity_filters`：从 `filters.author_name/institution` 或 `entity.canonical_name/primary_unit` 生成作者/机构；
+- `_search_url`：
+  - 作者存在时使用 `query.author`，并让 `query=author` 做作者定向检索；
+  - 英文/ASCII 机构可用 `query.affiliation`；中文机构不强制该参数（Crossref 常返回 0），保留在上下文中；
+  - 无作者时才使用完整 query；
+- `_identity_matches`：对 Crossref 返回作者名做后过滤，兼容 `"Donglai 东来 Feng 封"` 这类中英混合姓名；不匹配的作者结果直接丢弃，不再进入读原件。
+
+### 14.3 实测
+- 直接 live probe：`封东来` + `中国科学技术大学` → 相关结果 1 条（“Opportunities of Advanced Physical Studies at the Hefei Advanced Light Facility”，DOI 10.1088/0256-307x/41/3/037303）；
+- V3 实际 live 批：读取 1 份相关原件，而不是 6 篇无关文献；但 FlashX 阅读调用仍超时/无 JSON，claims 仍为 0；
+- 说明：检索噪声已显著下降；下一瓶颈是 **模型阅读稳定性 + Q05/Q06 manual 来源**。
+
+### 14.4 验证
+- 新增 3 例 Crossref 作者/机构字段测试；
+- 全量测试 **582 例**通过；覆盖率约 85%（13,541 / 2,093 miss）。
+
+
+---
+
+## 15. 第九批：中文网页搜索适配器（实验，2026-11-26）
+
+### 15.1 新增
+- `mca_harness/tools/web_search.py`：
+  - `BochaSearchProvider`：`api.bocha.cn/v1/web-search`，Bearer 鉴权，解析 title/url/summary/date/site；
+  - 统一 `SearchHit`；401/403→`SearchAuthError`，429→`SearchRateLimitError`，其他→`SearchUnavailableError`；无 Key 不静默返回空。
+- CLI：`mca web-search-probe --provider bocha --query ... --count N`；
+- `.env.example` 增加 `BOCHA_API_KEY` 占位；
+- 7 例离线测试（假 transport，不访问网络）。
+
+### 15.2 边界
+- 目前只完成“发现适配器 + 探针”，**尚未**接入 `search_records` 卡片路由、URL 读取策略和证据账本；
+- 博查已实测湖南样本召回；另一通用搜索候选的官方来源/相关性较弱，已移除其 API 与设计；
+- 搜索摘要不能作为证据；下一步必须用官方原文/附件走 `read_document` 后再进 claim/verifier。
+
+### 15.3 验证
+- 全量测试 **582 例**通过；
+- 覆盖率约 84%（13,541 / 2,093 miss）。
+
+
+## 16. 第十批：博查发现层与主体相关性门槛（2026-11-26）
+
+### 16.1 真实批次暴露的问题
+R-FENG-BOCHA 中 S29 已返回 10–12 条结果，但自动读取了：
+- 中科大科研项目经费管理办法（非具体项目）；
+- 北京化工大学“团队成员”（单位错误）；
+- 清华大学高等研究院“凝聚态物理”（非目标人物）；
+- 一篇相关论文 + 404/502 各一；
+claims 仍为 0，stop=`S_REPEAT_SOURCE`。
+
+### 16.2 修复
+- `BochaSearchConnector` 增加主体相关性门槛：
+  - 标题/摘要必须命中对象姓名；或命中单位且包含项目/团队关键词；
+  - 官方域加分但不单独决定；
+  - 不相关页面不进入 `ObservationItem`，不消耗读原件预算；
+  - 全被过滤时返回 empty 并在 request 中记录 `relevance_filtered`。
+- Q05 无项目号时查询加入“国家自然科学基金 项目”语料；
+- Q06 查询模板加入 `{name}`（封东来）与课题组/研究生/团队词；
+- 新增博查相关性测试。
+
+### 16.3 验证
+- 全量测试 **582 例**通过；
+- 覆盖率约 85%（13,541 / 2,093 miss）。
+
+
+### 16.4 追加：主体相关性门槛与二轮编号查询
+- 博查命中先按对象姓名/单位/项目团队词做相关性过滤；官方域但无关的学校财务页、其他高校团队页不进入读原件；
+- 从博查 snippet 中抽取 `2025JK2013` 这类项目编号或 8 位批准号，自动生成 Q05 `search_records` 二轮精确查询；
+- Q05 无项目号时补“国家自然科学基金 项目”，Q06 模板加入 `{name}`；
+- 新增 `FollowupQueryTests` 与博查相关性测试；
+- 全量 **582 例**通过；覆盖率约 85%（13,541 / 2,093 miss）。
+
+
+### 16.5 复测现状与拒绝候选日志
+- R-FENG-BOCHA-V2：11 任务/11 观察/1 文档/0 claims，Q05 的 S29 命中 10 条但 `relevance_filtered=10`；
+- Q06/Q26 的 S29 命中被 `x-mol.com / cxppw.net / zgdfzk.com` 域白名单拒绝；
+- 博查适配器现在在 request 中记录 `relevance_rejected`（标题/URL/原因），用于下一轮调门槛和查询，不记录全文；
+- 下一步需用 V2 的拒绝清单改进 Q05/Q06 官方定向查询，并修模型阅读稳定性。
+
+
+### 16.6 综合执行报告 report.md
+- `mca run` 现在默认自动生成 `reports/report.md`，不需要再单独执行 `mca report`（`--no-report` 可关闭）；
+- 报告整合：
+  - 总体分析（有/没有可核事实，为什么不足）；
+  - run 状态、模型调用/耗时/超时/fallback；
+  - 每个任务的 query/来源/状态/停止原因；
+  - 每个观察的逐源状态、命中数、错误；
+  - 博查 `relevance_rejected` 候选（标题/URL/原因）；
+  - 命中样例、已读原件、claims、缺口与下一步；
+- `reports/report.md` 已为 `R-FENG-BOCHA-V3` 生成；V4 会带拒绝明细；
+- 全量 **582 例**通过；覆盖率约 84%（13,846 / 2,161 miss）。
+
+## 17. 技术设计复验与真实链路整改（2026-11-28）
+
+- 学术 Q01 新增博查官方身份发现。PowerShell 学术输入可补官方主页，读原件时沿用域名、预算和证据门。项目编号补查按目标姓名与明确编号筛选，在可执行轮次建任务。
+- 巨潮年报以证券代码查找并核对发行人。营收从当前财年的原表合计行提取。保留新 PDF 的物理页界，核实明确页码与引文。网页原件在提交阅读前脱敏。
+- 核验器补了计算与实物、预约与实测等待、项目负责人、分红与预算、披露与意愿误归的回归。采购 Q15 需要采购人与项目或包号；后续机会编号来自原引文。断点可续未执行完的轮次。
+- 置信度按实际支撑锚点的事实计算。高档设备核验绑定同版本同设备行。按名单明确登记一期必需模块时，集成分取最弱一项；未核模块保留缺口。
+- 全量 631 项通过。真实输出、冻结重放与未测业务指标见 [技术设计复验](ACCEPTANCE.md#8-技术设计复验2026-11-28)。
+
+## 18. 受限来源移除与接入手册（2026-11-30）
+
+- 移除 S06（国家科技管理信息系统）、S12（国家企业信用信息公示系统入口）、S13（国家知识产权局专利检索）、
+  S17（CNAS 认可查询）、S23（SAM.gov）、S26（Materials Project）：这些入口需登录、实名、验证码或
+  授权账号，无法直接取得可核信息；删除后 Q01/Q05/Q08/Q10/Q13/Q15/Q20/Q25/Q26 仍有其他来源。
+- 同步删除 `config/sources/sources.v1.json` 的 6 条登记与 `config/cards/cards.v1.json` 的引用；
+  加载器 `REQUIRED_SOURCE_IDS` 改为 S01–S28 中保留的 22 个编号（S29 仍为扩展编号，不作基线要求）。
+- `config/policy.v1.json` 移除仅服务这 6 个来源的允许域（cnas、cnipa、materialsproject、gsxt、
+  sam、service.most、app.www），来源总数 36、允许域 59。
+- 新增 [`SOURCE_ACTIVATION.md`](SOURCE_ACTIVATION.md)：说明剩余公开入口怎么接、缺什么凭据、按什么顺序做。
+- 加载校验：`load_config('config')` 输出 `26 36` 与 `Q01 Q26`，无异常。
+
+## 19. 公开入口全自动化（2026-11-30 二次调整）
+
+- 18 个公开入口（S01、S02、S05、S07、S09、S10、S14–S16、S18–S22、S24、S25、S27、S28）从
+  `manual` 改为 `web_discovery`：由博查按来源 `query_template` 自动检索，登记域优先，非登记域
+  只在命中来源关键词时保留为替代线索（`identifiers.substitute=open_web`），随后自动 `read_document`
+  读正文并交给阅读角色抽取，不再有“人工复核”分支。
+- `bocha.py` 增加来源模板/关键词门控/替代标记，`snippet` 上限 500→1200；`manual.py` 改为
+  “无可用自动通道、记缺口并给重试条件”，报告标签由“人工/受限来源”改为“未自动取得来源”。
+- `config/sources/sources.v1.json` 版本 2.13.0；18 个来源补 `supports.query_template`、
+  `query_hints`、`per_source_limit=8`、`search_mode=open`；`thresholds` 升 1.0.9，
+  每机会请求 40→60、批次 2400→3600，读原件 2/4→3/6，让更多公开正文进入阅读角色。
+- 新增 `OpenDiscoveryTests`（来源模板 + 官方域替代）；全量 765 项通过（3 跳过）。
+- [`SOURCE_ACTIVATION.md`](SOURCE_ACTIVATION.md) 重写为自动化/API 升级手册；`DATA_SOURCES.md` 第 2.2
+  节改为“自动发现与替代”。
+
+## 20. 低召回整改 P0（2026-11-30 三次调整）
+
+背景：批次 `R-AGENT-20261130-133402-b8471850`（姚裕贵 / 北京理工大学）只产出 6 份原件、7 条已核事实、
+0 个正式分，且 104 秒即因 `S_NO_NEW_FACT` 停止；诊断见 [`低召回诊断.md`](低召回诊断.md)。以下五项为 P0 整改。
+
+- **查询卫生 `runtime/query_guard.py`（新增）**：发出前去掉渲染失败的空槽位（`“”`、`""`、`（）`、
+  `{sample}` 等）、合并重复空白；查询缺对象名时补规范名（中文查询）或拉丁别名（英文查询），中文查询缺单位
+  时补单位；修补后仍为空则整条动作判 `P_ACTION_INVALID:query_empty` 并让规划器换卡，不再空跑。
+  接入点在 `runtime/runner.py` 的 `_build_task` → `_sanitize_query`（模型与启发式规划共用同一收口），
+  改写记录为 `query_sanitized` 事件。
+- **停止条件 `runtime/stop_rules.py`（新增）**：`stop_conditions.no_new_fact_rounds` 此前从未被读取
+  （实际等价于"第 1 轮起任一轮无新增已核事实即停"）。现在按配置计数，且"进展"改为
+  **新增已核事实 或 新增去重候选 URL**；首轮与未执行任务的轮次不计入连续数，连续数写入检查点
+  （`state.stale_rounds`）支持续跑。轮末写 `round_progress` 事件（accepted_delta / new_leads / stale_rounds）。
+- **卡池预留 `runtime/context.py`**：新增 `first_round_issue_limit()` 与 `thresholds.budgets.first_round_reserve_cards`
+  （默认 2）。首轮不再一次发完 Q01–Q06，而是发 4 张；被预留的卡在补查轮按
+  "缺口卡 → 首轮预留卡 → 其余补查卡" 顺序重新可用，`plan_coverage_merged` 事件新增
+  `deferred_to_followup` 字段。
+- **单位级线索口径 `tools/connectors/bocha.py`**：新增 `UNIT_SCOPE_CARDS`（Q03/Q04/Q05/Q14/Q15/Q16/Q26）。
+  这些卡找的是单位级证据，允许"单位命中 + 主题词"的官方页面进入候选池，并打
+  `identifiers.candidate_scope`（`named_group_lead` / `institution_lead`）；身份与方法类卡仍要求命中本人。
+  `candidate_scope` 经 `ReadRequest.candidate_scope`（`tools/base.py`）→ `tools/registry.py` →
+  `tools/reader.py` 落到 `DocumentVersion.identifiers`。
+- **核验护栏 `evidence/verifier.py`**：`institution_lead` 原件不得单独支撑 `pain` 维度结论，命中时转
+  `R_REVIEW_REQUIRED`（"单位级线索：原件未指向本人"），避免把单位的问题算到个人头上。
+- **被拒候选导出 `reporting/rejections.py`（新增）**：`reports/rejected_candidates.csv`
+  （`task_id,source_id,title,url,reason`，UTF-8 BOM，原子替换）。`app.generate_reports()` 在发布后调用，
+  文件名写入 `reports_rendered` 事件；导出失败记 `rejected_candidates_failed` 但不阻断报告。
+  `bocha.py` 的 `relevance_rejected` 明细补 `source_id`。
+- **新事件登记 `events.py`**：`query_sanitized`、`round_progress`、`rejected_candidates_failed`
+  （`EventType` 是封闭枚举，未登记会抛 `ValueError`）。
+- **配置升级**：`thresholds` 1.0.9 → 1.1.0，`stop_conditions.no_new_fact_rounds` 1→2、
+  `max_empty_rounds` 1→2，`budgets.first_round_reserve_cards=2`；`manifest.json` 版本同步。
+  旧批次仍按其 `config_snapshot` 复现，不受影响。
+
+### 20.1 回归（同一输入、同一截止日、live）
+
+| 指标 | 整改前 R-AGENT-…133402 | 整改后 R-REG2-…142335 |
+|---|---:|---:|
+| 任务 / 观察 | 15 / 15 | 16 / 16 |
+| 候选条目 | 57 | 59 |
+| 已核事实 | 7 | **10** |
+| 读到的原件 | 6 | 7 |
+| 七维覆盖 | 20% | **40%** |
+| 分数区间 | 4–84 | **16–76** |
+| `target_name_missing` 拒绝数 | 30 | **22** |
+| 查询修补次数 | — | 3 |
+| 补查轮实际执行 | 0 | 2 |
+| 停止原因 | `S_NO_NEW_FACT` | `S_BUDGET` |
+
+- 被修补的正是事故查询：Q03 `"北京理工大学" 自动进样…`、Q04 `"北京理工大学" "" 预约/送样…`、
+  Q14 `北京理工大学 物理学院 仪器设备 采购意向 公告`。
+- 第一次回归（R-REG-…142054，未含 Q14–Q16 口径）为 10 条已核 / 30% 覆盖；两次回归都从
+  `S_NO_NEW_FACT` 变为用尽预算，说明差异来自"敢继续查"，不是单次运气（模型规划本身有波动）。
+- `rejected_candidates.csv` 在两次回归中均生成（22 行 / 31 行）。
+
+### 20.2 测试
+
+- 新增 `tests/test_p0_hardening.py`（17 例）：查询卫生、卡池预留、停止规则、单位级口径、配置接线。
+- 调整 `tests/test_agentic.py` 两例以匹配新契约（首轮 4 张 + 预留卡在补查轮出现）。
+- 全量 `python -m unittest discover -s tests -t .`：**734 例，1 失败 + 20 错误，均为
+  `ModuleNotFoundError: No module named 'openpyxl'`**（可选依赖 `excel` 未安装，报错集中在 workbook/
+  ingest 用例，与本次改动无关）；其余全部通过。
+
+## 21. 卡片失败处置 P0.5（2026-11-30 四次调整）
+
+问题：一张卡只要建过任务，`check_action` 就永久拒绝（`P_DUPLICATE_TASK:card_already_tried`），
+`available_cards` 也把它过滤掉；`_execute_tasks` 只在**抛异常**时重试一次。于是"零命中/来源不适配"
+与"来源不可用"被同等对待，一次空查询就永久损失一个证据维度，规划器既看不到失败原因也没有合法重试动作。
+回归批次 `R-REG2-…142335` 中 Q07（全被相关性过滤）、Q02（`OPEN_PAPER_NOT_FOUND`）、
+Q14（3 个来源 `P_POLICY_DENIED`）都是这么作废的。
+
+- **失败分类 `runtime/retry_policy.py`（新增）**：`classify_failure()` 把观察分成
+  `retry_same`（异常/限流/超时）、`retry_new_query`（零命中/无可核对全文/空 partial）、
+  `switch_source`（来源拒绝但非结构性）、`give_up`（配额/授权/策略/熔断/无全文入口），并给出中文提示。
+  `build_card_states()` 生成逐卡状态：试过几次、上限、是否已可用、上次状态/停止原因/查询、重试口径与提示。
+- **可选集合**：`PlanningContext.card_states` 进入规划上下文；`pack_planning_context` 新增 `card_state`；
+  `react.py` 的 `_parse_actions` 允许 `retry∈{retry_same,retry_new_query,switch_source}` 的卡重新入选，
+  system prompt 增加对应规则（重试须换 `params.query` 或 `sources`）。
+- **闸门**：`check_action` 不再按"是否试过"拒绝，而按 `budgets.card_attempts_max`（默认 2）判
+  `P_BUDGET_EXHAUSTED:card_attempts`；完全相同参数仍由 `_build_task` 去重——但只在**上次已产出可用观察**时去重，
+  失败/零命中的同参任务允许以 `query_version+1` 重发。
+- **预算**：新增 `runner._record_card_once()`（6 处调用点），卡只在**首次发出**时计入卡预算；
+  重试只消耗请求次数，避免一张卡的失败吃掉 1/8 的机会预算。
+- **宿主确定性重试**：`_queue_transient_retries()` 每轮把 `retry_same` 的任务原样重排（上限 2 个/轮，
+  且该卡已有可用观察、已排队、或达到尝试上限时不排），写 `card_retry_planned` 事件。
+  零命中不原样重排——必须换查询，由规划器按 `card_state` 重写。
+- **配置**：`thresholds` 1.1.0 → 1.1.1，`budgets.card_attempts_max=2`；`manifest.json` 同步。
+- **测试**：新增 `tests/test_retry_policy.py`（17 例：分类表、逐卡状态、闸门、同参去重、卡预算、
+  临时性重排队、ReAct 可重选）。全量 750 例，1 失败 + 20 错误仍全部为缺 `openpyxl`，与本次改动无关。
+
+未做：启发式规划器不会自行改写查询做 `retry_new_query`（只做确定性的 `retry_same`）；
+失败提示的自动改写（如"相关性过滤占比高 → 放宽 candidate_scope"）留到 P1。

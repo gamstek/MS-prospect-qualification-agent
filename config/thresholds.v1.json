@@ -1,0 +1,177 @@
+{
+  "version": "1.3.7",
+  "note": "所有阈值、时间窗、预算与停止条件集中在此文件；批次启动时随规则摘要冻结。数值来自 V2 方案与技术设计的拟议初始值，可按成本与覆盖试验校准。",
+  "time_windows": {
+    "default_months": 36,
+    "project_months": 60,
+    "confidence_months": 36,
+    "procurement_priority_months": 12,
+    "include_boundary_day": true,
+    "note": "默认看近 36 个月；项目和背景最多回看 60 个月；高置信须在 36 个月内交叉核验。2026-11-25 减去 36 个月为 2023-11-25，两端含当日。"
+  },
+  "tiers": {
+    "priority_min": 70,
+    "verify_min": 40,
+    "note": "正式总分 >=70 且置信高/中且资格成立才可进优先名单；40<=分<70 或缺维/低置信/资格未决进待验证；<40 且证据充分进排除/不建议。"
+  },
+  "confidence": {
+    "high_min_independent_sources": 2,
+    "medium_min_independent_sources": 1,
+    "high_requires_distinct_source_families": true,
+    "note": "高：至少两类原始形成过程独立的公开来源，近 36 个月内交叉支持同一关键业务判断，主体、时间、场景一致。中：至少一类可靠原始来源或局部待核。低：仅有线索、推断或关键反证未解决。"
+  },
+  "access_levels": {
+    "anchor_caps": {
+      "full_text": 5,
+      "article_text": 5,
+      "abstract": 3,
+      "index": 2,
+      "metadata": 2,
+      "manual_transcription": 4
+    },
+    "confidence_caps": {
+      "manual_transcription": "medium"
+    },
+    "note": "读取层级限制证据可支持的档位：只有索引/元数据时不得支持 3 分以上；摘要不得支持 4 分以上；人工转录与原件不同源，置信上限为中。"
+  },
+  "qualification": {
+    "industry_min_revenue_cny_100m": 5.0,
+    "industry_currency": "CNY",
+    "industry_fiscal_year_min": "2025",
+    "industry_revenue_scope": "group_or_entity",
+    "industry_evidence_workflow": true,
+    "academic_requires_identity": true,
+    "academic_evidence_workflow": true,
+    "parallel_evidence_workflow": true,
+    "official_grant_routing": true,
+    "bounded_weak_evidence": true,
+    "bounded_partial_evidence": true,
+    "bounded_joint_paper_digital_workflow": true,
+    "industry_issuer_rd_expense_weak": true,
+    "note": "产业客户原则上核最近完整财年营收 >=5 亿元人民币，注明币种、财年与集团或单体口径；未披露营收先待核，明确例外须留依据。",
+    "academic_hard_gate_fact_classes": [
+      "direction.material_method_task",
+      "direction.in_period_batch_task",
+      "direction.batch_hint"
+    ],
+    "academic_hard_gate_note": "V2 §2 硬门槛：进入优先名单前，除身份可消歧外还必须有材料实验/平台任务类已核事实；仅有机构简介或方向提及只能进待验证。"
+  },
+  "batch": {
+    "large_batch_threshold": 100,
+    "first_check": 20,
+    "low_publicity_quota": 4,
+    "sampling_seed": 20261125,
+    "stratify_by": [
+      "track",
+      "path",
+      "industry"
+    ],
+    "note": "超过 100 个对象可首查 20 个，按路径×行业分配名额，并在其中预留约 4 个低公开度对象；固定种子与对象 ID 抽取，未抽中写未评估。100/20/4 为可调首轮配置。"
+  },
+  "budgets": {
+    "cards_per_opportunity_first_round": 6,
+    "first_round_reserve_cards": 2,
+    "card_attempts_max": 2,
+    "targeted_rounds_max": 4,
+    "evidence_history_ranking": true,
+    "concurrent_tasks_max": 2,
+    "requests_per_opportunity": 100,
+    "requests_per_run": 3600,
+    "model_calls_per_opportunity": 120,
+    "wall_clock_minutes": 45,
+    "note": "学术轨首轮从研究手册的 Q01–Q06 规划，预留 2 张卡供定向补查，补查最多 4 轮。实时检索命中后由宿主安排读原件，再把公开正文交给阅读角色分析。请求按实际上游调用计量，多来源扇出、回读和重试均计入，预算为每机会 100 次和每批次 3600 次。同一张卡最多发 2 次，重试计入请求预算并沿用该卡。",
+    "read_tasks_per_observation": 3,
+    "read_tasks_per_round": 6
+  },
+  "stop_conditions": {
+    "no_new_fact_rounds": 2,
+    "repeat_source_limit": 2,
+    "stop_on_blocked_source": true,
+    "note": "出现同一来源反复转载、连续 no_new_fact_rounds 轮无新增可用线索、触及访问或预算限制、结论已可复核时停止。执行过检索但无命中的补查轮也由 no_new_fact_rounds 判定，不另设空轮阈值。'新增'按本轮新出现的去重候选（含未读）或新增已核事实计。"
+  },
+  "device_table": {
+    "no_table_integration_max": 3,
+    "level4_requires": [
+      "device_table_version",
+      "row_no",
+      "both_interfaces",
+      "documented_basis"
+    ],
+    "level5_requires": [
+      "joint_validation_record"
+    ],
+    "note": "无公司设备表时，凭客户侧实物、载具和接口证据可评至 3 分；4 分与 5 分按上表门槛。标准协议、演示视频和品牌名称不能代替。"
+  },
+  "window_event_map": {
+    "WIL-PROC-INTENT": "intent",
+    "WIL-PROC-OPEN": "open_solicitation",
+    "WIL-PROC-CLOSED-PENDING": "closed_pending_result",
+    "WIL-PROC-AWARDED": "awarded",
+    "WIL-PROC-TERMINATED": "terminated",
+    "WIL-PROC-ACCEPTED": "accepted",
+    "WIL-PROC-OPERATIONAL": "operational",
+    "note": "采购生命周期判断键到机会窗口状态的映射；只关闭该机会，不关闭机构的其他机会。中标/终止/验收/投运为终结态。"
+  },
+  "ordering": [
+    "total_desc",
+    "confidence_desc",
+    "latest_evidence_date_desc",
+    "pain_desc",
+    "compliance_risk_asc",
+    "opportunity_id_asc"
+  ],
+  "report": {
+    "empty_marker": "无／不适用",
+    "min_quote_chars": 8,
+    "max_quote_chars": 400,
+    "require_evidence_ids": true,
+    "section_count": 8
+  },
+  "research_status_aggregation": {
+    "partial_counts_as_complete": false,
+    "frozen_required_for_report": true
+  },
+  "risk": {
+    "compliance_rebuttal_codes": [
+      "compliance.rebuttal_blocked",
+      "purchase.rebuttal_no_fund",
+      "integration.rebuttal_conflict",
+      "direction.excluded",
+      "willingness.rebuttal_cancelled",
+      "pain.rebuttal_capacity",
+      "automation.rebuttal_manual"
+    ],
+    "ban_is_hard_stop": true,
+    "conflict_forces_low_confidence": true,
+    "same_family_not_independent": true
+  },
+  "window_willingness_map": {
+    "willingness.owned_task": "in_research",
+    "willingness.timeline_hint": "in_research",
+    "willingness.formal_active": "open_solicitation",
+    "note": "研究/建设类事实到窗口状态的映射：有归属清楚的实验/建设任务视为在研；仍有效的正式征集视为开放征集。只用于本机会，不关闭其他机会。"
+  },
+  "context": {
+    "max_chars": 24000,
+    "max_documents": 12,
+    "max_document_chars": 4000,
+    "max_observations": 8,
+    "max_observation_chars": 800,
+    "max_known_facts": 20,
+    "max_gap_items": 8,
+    "max_claim_quote_chars": 240,
+    "note": "单轮输入：不做会话历史压缩；只对工具观察/文档证据做预算化装配，保留 document_id/claim_id/quote 可回链。"
+  },
+  "agent": {
+    "react_enabled": true,
+    "max_actions_per_round": 6,
+    "repair_attempts": 1,
+    "max_observation_history": 8,
+    "note": "ReAct 默认开启；由 CLI --no-react 或调用参数 use_react=False 关闭。未配置 MCA_LLM_* 时默认批处理自动降级启发式并写审计，显式 --react 则报错。"
+  },
+  "tool_resilience": {
+    "max_attempts": 2,
+    "circuit_breaker_failures": 2,
+    "note": "单任务最多尝试 2 次；同一来源连续失败达到阈值后本机会跳过该来源，批次继续。"
+  }
+}

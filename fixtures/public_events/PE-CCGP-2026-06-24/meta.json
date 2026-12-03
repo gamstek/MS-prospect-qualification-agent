@@ -1,0 +1,44 @@
+{
+  "event_id": "PE-CCGP-2026-06-24",
+  "source_id": "S10",
+  "url": "https://www.ccgp.gov.cn/cggg/zygg/zbgg/202606/t20260624_26801542.htm",
+  "publisher": "中国政府采购网",
+  "title": "中国科学院物理研究所高通量自动化X射线衍射仪采购项目中标公告",
+  "doc_type": "procurement_notice",
+  "publish_date": "2026-06-24",
+  "event_date": "2026-06-24",
+  "access_level": "manual_transcription",
+  "source_family": "procurement:OITC-G260571611",
+  "language": "zh",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:40:13Z",
+  "http_status": 403,
+  "content_type": "text/html",
+  "raw_sha256": "",
+  "raw_file": "",
+  "keywords": [
+    "中国科学院物理研究所",
+    "高通量",
+    "自动化",
+    "X射线衍射仪",
+    "XRD",
+    "OITC-G260571611",
+    "中标",
+    "采购",
+    "120万"
+  ],
+  "entities": [
+    {
+      "name": "中国科学院物理研究所",
+      "role": "buyer",
+      "track": "academic"
+    }
+  ],
+  "related_event_ids": [],
+  "notes": "2026-11-25 抓取时官方页面返回 HTTP 403（直开不稳定），未取得原文正文。本夹具为人工转录：只记录 V2 设计 §3.5 对同一条公告已记录的事实（项目编号、第二次招标、中标公告日期与金额），不补写公告中未记录的中标人、型号或验收状态。用时须回官网复核同包后续更正与有效状态。",
+  "transcription_note": "来源：材料领域潜在商业客户发掘 Agent 设计方案 V2.md §3.5 公开事件表；URL 与日期同表；未直接读取官方页面。",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 255
+}

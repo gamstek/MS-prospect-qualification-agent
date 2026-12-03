@@ -1,0 +1,68 @@
+{
+  "event_id": "PE-BTBU-2025-02-06",
+  "annotated_at": "2026-11-25",
+  "annotation_method": "offline_replay_reading",
+  "note": "候选事实由离线回放阅读步骤标注；核验器仍会逐项检查原文、主体、时间窗与独立性。",
+  "claims": [
+    {
+      "judgment_key": "PAIN-RULE-ONLY",
+      "dimension": "pain",
+      "fact": "通知规定送样须至少提前 3 天预约；该句是预约规则，只证明规则存在，不能当作实际积压或平均排队时长。",
+      "quote": "送样请至少提前3天预约，并说明测试条件及内容，本设备支持协同测试",
+      "locator": "p2",
+      "proposed_anchor": 1,
+      "applicable_unit": "北京工商大学大型仪器设备共享中心",
+      "claim_scope": "unit",
+      "fact_class": "pain.claim_only",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "预约规则≠积压；实际周转须另取时间戳。"
+    },
+    {
+      "judgment_key": "DIR-PARTIAL",
+      "dimension": "direction",
+      "fact": "校级共享中心提供 X 射线衍射（多晶衍射、材料特性分析）测试服务，方法与服务可定位；具体课题组实物任务未披露。",
+      "quote": "多晶衍射，材料特性分析",
+      "locator": "p2",
+      "proposed_anchor": 2,
+      "applicable_unit": "北京工商大学大型仪器设备共享中心",
+      "claim_scope": "unit",
+      "fact_class": "direction.partial",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": ""
+    },
+    {
+      "judgment_key": "DIR-PARTIAL",
+      "dimension": "direction",
+      "fact": "通知载明仪器型号 X'Pert 3 Powder（帕纳科），可定位到具体设备与服务口径。",
+      "quote": "仪器型号：X’Pert 3 Powder",
+      "locator": "p2",
+      "proposed_anchor": 2,
+      "applicable_unit": "北京工商大学大型仪器设备共享中心",
+      "claim_scope": "unit",
+      "fact_class": "direction.partial",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": ""
+    },
+    {
+      "judgment_key": "AUT-IN-USE",
+      "dimension": "automation",
+      "fact": "校内师生通过学校大型仪器共享平台在线预约测试，说明预约环节已数字化；样品 ID、仪器状态与数据回传未披露。",
+      "quote": "欢迎校内师生通过学校大型仪器共享平台（http://sbgx.btbu.edu.cn）进行预约测试",
+      "locator": "p1",
+      "proposed_anchor": 3,
+      "applicable_unit": "北京工商大学大型仪器设备共享中心",
+      "claim_scope": "unit",
+      "fact_class": "automation.in_use",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": ""
+    }
+  ]
+}

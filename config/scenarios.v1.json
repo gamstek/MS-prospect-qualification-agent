@@ -1,0 +1,101 @@
+{
+  "version": "1.0.0",
+  "_source": "按 V2《材料领域潜在商业客户发掘 Agent 设计方案》§6 材料场景表如实转录；每条按原表分句拆分为独立检查项，未改变含义。",
+  "scenarios": [
+    {
+      "scenario_id": "SC17",
+      "name": "电池正负极与固态电解质",
+      "material_direction": "电池正负极与固态电解质",
+      "first_pass_checks": [
+        "先核实物样品数、制样和测试通道占用",
+        "一个样品的重复循环不等于多种配方"
+      ],
+      "phase1_config": "可评估条码、制样/进样、XRD 物相、性能数据关联，再考虑闭环选点",
+      "change_criteria": [
+        "电化学通道占满或样品需受控环境，增加 XRD 可能无助于周转"
+      ],
+      "cards": ["Q17"]
+    },
+    {
+      "scenario_id": "SC18",
+      "name": "催化剂与多孔材料",
+      "material_direction": "催化剂与多孔材料",
+      "first_pass_checks": [
+        "分清比表面积、孔径分布与单位质量孔容",
+        "用同批唯一 ID 连起吸附与性能数据"
+      ],
+      "phase1_config": "可评估固体分样、脱气和气体吸附自动表征，跨区搬运有收益再接 AGV",
+      "change_criteria": [
+        "若只测少量代表样，或瓶颈是反应评价，先核测序和评价能力"
+      ],
+      "cards": ["Q18"]
+    },
+    {
+      "scenario_id": "SC19",
+      "name": "高分子、涂层与薄膜",
+      "material_direction": "高分子、涂层与薄膜",
+      "first_pass_checks": [
+        "确认黏度、溶剂、洗针、载具和标准方法",
+        "材料性能可能由老化周期决定"
+      ],
+      "phase1_config": "可评估液体工作站、称量/分装、适用 HRMS/NMR、流变或薄膜性能数据导入",
+      "change_criteria": [
+        "黏度、污染或老化时间受限，先验证单步和替代样品"
+      ],
+      "cards": ["Q19"]
+    },
+    {
+      "scenario_id": "SC20",
+      "name": "半导体材料与电子化学品",
+      "material_direction": "半导体材料与电子化学品",
+      "first_pass_checks": [
+        "先区分材料研发、出厂质检与晶圆制造线",
+        "核批次追溯、检测限与客户方法"
+      ],
+      "phase1_config": "可评估封闭送样、适用痕量/颗粒数据和质控报告入库。确有顺磁缺陷任务再评估 EPR",
+      "change_criteria": [
+        "洁净隔离、容器本底或现场权限可能比吞吐更关键"
+      ],
+      "cards": ["Q20"]
+    },
+    {
+      "scenario_id": "SC21",
+      "name": "纳米材料与分散体系",
+      "material_direction": "纳米材料与分散体系",
+      "first_pass_checks": [
+        "区分独立制备样、同一样本的平行测量和理论粒径"
+      ],
+      "phase1_config": "可评估分装、混匀和粒径/分布测量的数据绑定，有孔结构需求再配吸附表征",
+      "change_criteria": [
+        "先排除沉降和取样偏差，不能把读数次数当真实样品量"
+      ],
+      "cards": ["Q21"]
+    },
+    {
+      "scenario_id": "SC22",
+      "name": "金属与合金",
+      "material_direction": "金属与合金",
+      "first_pass_checks": [
+        "核炉次、同一试片多个测点、实际制样时间及数字化映射"
+      ],
+      "phase1_config": "可评估载具编号、XRD 或硬度结果对齐、自动图谱与人工审核",
+      "change_criteria": [
+        "若炉时/抛磨占主导，优先处理相应排程或样品准备"
+      ],
+      "cards": ["Q22"]
+    },
+    {
+      "scenario_id": "SC23",
+      "name": "先进陶瓷与粉体",
+      "material_direction": "先进陶瓷与粉体",
+      "first_pass_checks": [
+        "追踪粉体、坯体、烧结体的 ID 转换，确认实测与重复数"
+      ],
+      "phase1_config": "可评估条码/载具、自动进样、XRD、密度和性能数据贯通",
+      "change_criteria": [
+        "若烧结周期或破坏性制样主导，先压缩交接而非承诺加速该过程"
+      ],
+      "cards": ["Q23"]
+    }
+  ]
+}

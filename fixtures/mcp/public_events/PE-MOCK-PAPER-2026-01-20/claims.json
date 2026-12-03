@@ -1,0 +1,21 @@
+{
+  "event_id": "PE-MOCK-PAPER-2026-01-20",
+  "annotated_at": "2026-11-25",
+  "claims": [
+    {
+      "judgment_key": "DIR-PARTIAL",
+      "dimension": "direction",
+      "fact": "论文描述模块化机器人衔接合成、制样与表征，构成实物实验闭环。",
+      "quote": "A mobile robot couples synthesis, sample preparation and characterization",
+      "locator": "p1",
+      "proposed_anchor": 2,
+      "applicable_unit": "University of Liverpool",
+      "claim_scope": "unit",
+      "fact_class": "direction.partial",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "论文索引不等于购买意愿。"
+    }
+  ]
+}

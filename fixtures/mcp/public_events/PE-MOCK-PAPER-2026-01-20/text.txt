@@ -1,0 +1,3 @@
+Modular robotic workflow for autonomous materials screening
+Abstract: A mobile robot couples synthesis, sample preparation and characterization,
+and feeds measurements back into an active-learning scheduler for high-throughput screening.

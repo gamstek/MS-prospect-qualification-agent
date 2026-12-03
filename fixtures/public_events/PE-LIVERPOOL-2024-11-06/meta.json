@@ -1,0 +1,44 @@
+{
+  "event_id": "PE-LIVERPOOL-2024-11-06",
+  "source_id": "S03",
+  "url": "https://news.liverpool.ac.uk/2024/11/06/ai-driven-mobile-robots-team-up-to-tackle-chemical-synthesis/",
+  "publisher": "University of Liverpool News",
+  "title": "AI-driven mobile robots team up to tackle chemical synthesis",
+  "doc_type": "news",
+  "publish_date": "2024-11-06",
+  "event_date": "2024-11-06",
+  "access_level": "full_text",
+  "source_family": "doi:10.1038/s41586-024-08173-7",
+  "language": "en",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:42:00Z",
+  "http_status": 200,
+  "content_type": "text/html; charset=UTF-8",
+  "raw_sha256": "dbef0fcb480d9b434af7f9e04a3675146735fa30398c07db3bf84b6e6a1f70c3",
+  "raw_file": "raw/response.bin",
+  "keywords": [
+    "Liverpool",
+    "mobile robots",
+    "chemical synthesis",
+    "AI",
+    "autonomous",
+    "materials",
+    "robot"
+  ],
+  "entities": [
+    {
+      "name": "University of Liverpool",
+      "role": "publisher",
+      "track": "academic"
+    }
+  ],
+  "related_event_ids": [
+    "PE-NATURE-2024-11-06"
+  ],
+  "notes": "大学发布稿与 Nature 论文指向同一次研究，不构成独立第二来源。",
+  "transcription_note": "",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 6469
+}

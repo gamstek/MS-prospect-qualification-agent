@@ -1,0 +1,187 @@
+{
+  "version": "1.0.15",
+  "note": "本批权限与数据边界。模型只收到能力名与可调用字段；凭证、允许域与预算留在宿主侧。允许域含登记的官方入口、学术索引与公开原件域。默认输出仅有内部研究与草稿。",
+  "permissions": {
+    "public_search": true,
+    "internal_docs_read": false,
+    "claim_submit": true,
+    "report_publish": true,
+    "outreach": false,
+    "quotation": false,
+    "device_control": false,
+    "crm_writeback": false
+  },
+  "tool_allowlist": [
+    "search_papers",
+    "search_records",
+    "read_document",
+    "mcp_paper_search"
+  ],
+  "allowed_domains": [
+    "ac.cn",
+    "api.bocha.cn",
+    "api.crossref.org",
+    "api.openalex.org",
+    "arxiv.org",
+    "btbu.edu.cn",
+    "cae.cn",
+    "cas.cn",
+    "c.cnbm.com.cn",
+    "c-ntm.cnbmbuy.com",
+    "ccgp.gov.cn",
+    "chengezhao.com",
+    "cgyx.ccgp.gov.cn",
+    "cninfo.com.cn",
+    "cordis.europa.eu",
+    "disc.static.szse.cn",
+    "disc.szse.cn",
+    "doi.org",
+    "dx.doi.org",
+    "ebi.ac.uk",
+    "edu.cn",
+    "epo.org",
+    "ggzy.gov.cn",
+    "gdzbcg.com.cn",
+    "ghtech.com",
+    "hgjz.cip.com.cn",
+    "gov.cn",
+    "gxpt.dlut.edu.cn",
+    "journal.hep.com.cn",
+    "link.springer.com",
+    "mdpi-res.com",
+    "mee.gov.cn",
+    "mpi.ecnu.edu.cn",
+    "mtkxjs.com.cn",
+    "mtxb.com.cn",
+    "myllab.cn",
+    "nature.com",
+    "nonfemet.com",
+    "news.liverpool.ac.uk",
+    "nsf.gov",
+    "nsfc.gov.cn",
+    "opcfoundation.org",
+    "openstd.samr.gov.cn",
+    "orcid.org",
+    "patentscope.wipo.int",
+    "ror.org",
+    "proceedings.mlr.press",
+    "pubs.acs.org",
+    "advanced.onlinelibrary.wiley.com",
+    "scholar.google.com",
+    "sec.gov",
+    "sila-standard.com",
+    "single-market-economy.ec.europa.eu",
+    "static.cninfo.com.cn",
+    "static.sse.com.cn",
+    "support.zenodo.org",
+    "talent.catl.com",
+    "ted.europa.eu",
+    "wipo.int",
+    "www.ccgp.gov.cn",
+    "www.cninfo.com.cn",
+    "www.doi.org",
+    "www.ggzy.gov.cn",
+    "ygp.gdzwfw.gov.cn",
+    "zenodo.org"
+  ],
+  "academic_paper_publishers": ["proceedings.mlr.press", "pubs.acs.org", "advanced.onlinelibrary.wiley.com", "www.nature.com", "arxiv.org", "link.springer.com"],
+  "academic_open_article_renderer": true,
+  "first_party_publishers": ["nonfemet.com", "eps.nonfemet.com", "gdzbcg.com.cn", "chengezhao.com", "disc.static.szse.cn", "disc.szse.cn", "ygp.gdzwfw.gov.cn", "static.sse.com.cn", "static.cninfo.com.cn", "dataclouds.cninfo.com.cn", "myllab.cn", "ghtech.com"],
+  "regional_project_indices": {
+    "明月湖实验室": {
+      "aliases": ["重庆新型储能材料与装备研究院"],
+      "approval_domain": "cq.gov.cn",
+      "approval_authority": "重庆",
+      "funding_domain": "ljxq.gov.cn",
+      "funding_authority": "重庆两江新区",
+      "procurement_index": "https://www.myllab.cn/tzgg/tzggww/"
+    }
+  },
+  "regional_authority_documents": {
+    "重庆": {
+      "approval": {
+        "title": "重庆市政府办公厅2026年市级重点项目清单",
+        "url": "https://fzggw.cq.gov.cn/zfxxgk/fdzdgknr/zdxm/xmqd/202607/t20260701_15792001_wap.html"
+      }
+    },
+    "重庆两江新区": {
+      "funding": {
+        "title": "两江新区2025年预算执行情况和2026年预算草案报告",
+        "url": "https://www.ljxq.gov.cn/zwgk/zfxxgk/fdzdgknr/ysjs/ys/qjysgk/202602/P020260211555233718009.pdf"
+      }
+    }
+  },
+  "denied_domains": [
+    "linkedin.com",
+    "facebook.com",
+    "weibo.com",
+    "zhihu.com"
+  ],
+  "pii": {
+    "store_private_phone": false,
+    "store_private_email": false,
+    "store_home_address": false,
+    "store_family_info": false,
+    "allowed": [
+      "公开职务",
+      "公开单位",
+      "公开研究方向",
+      "公开业务联系方式（机构入口）"
+    ],
+    "note": "只存公开职务及业务必需事实，不从研究记录推私人邮箱、手机号、家庭资料。"
+  },
+  "data_classification": {
+    "public_evidence": {
+      "export": "allowed",
+      "retention_days": 365
+    },
+    "customer_authorized_samples": {
+      "export": "restricted",
+      "retention_days": 180
+    },
+    "company_private_device_table": {
+      "export": "restricted",
+      "retention_days": 365
+    },
+    "internal_analysis": {
+      "export": "internal_only",
+      "retention_days": 180
+    }
+  },
+  "retention_days": {
+    "documents": 365,
+    "audit": 730,
+    "reports": 365,
+    "claims": 365
+  },
+  "prohibited_scopes": [
+    "CRM 写回",
+    "外联发送",
+    "报价",
+    "设备控制",
+    "商业机密配方或原始谱图送外部模型"
+  ],
+  "audit": {
+    "exclude_chain_of_thought": true,
+    "exclude_credentials": true,
+    "exclude_unnecessary_pii": true,
+    "fields": [
+      "run_id",
+      "opportunity_id",
+      "task_id",
+      "stage",
+      "tool",
+      "args_summary",
+      "evidence_ids",
+      "reason_codes",
+      "usage",
+      "errors",
+      "stop_reason"
+    ]
+  },
+  "safety": {
+    "dangerous_site_requires_ehs": true,
+    "cross_border_data_requires_owner": true,
+    "conflict_of_interest_requires_independent_reviewer": true
+  }
+}

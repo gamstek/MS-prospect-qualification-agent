@@ -1,0 +1,278 @@
+"""Restore single-object evaluations from local research ledgers."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Collection
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import re
+import sqlite3
+from typing import TYPE_CHECKING
+from uuid import NAMESPACE_URL, uuid5
+
+from mca_harness import util
+from mca_harness.chainlit_history_titles import ResearchSubject
+from mca_harness.domain import Entity, Run, RunStatus
+from mca_harness.store import Store
+
+if TYPE_CHECKING:
+    from mca_harness.chainlit_history_store import LocalHistoryDataLayer
+
+
+REPORT_FILE_LIMIT = 20 * 1024 * 1024
+REPORT_PREVIEW_LIMIT = 256 * 1024
+REPORT_READER = "阅读详细报告正文"
+SHANGHAI_TIME = timezone(timedelta(hours=8))
+BROWSER_REPORT_LINKS = {
+    "report.md": "详细版报告",
+    "summary.md": "简洁版可在对话中查阅。",
+    "analysis.json": "原文定位与评分记录可下载查阅。",
+}
+COMPLETED = {RunStatus.REPORTED, RunStatus.FROZEN}
+ENDED = COMPLETED | {RunStatus.PARTIAL, RunStatus.STOPPED, RunStatus.FAILED}
+
+
+@dataclass(frozen=True)
+class _ArchivedRun:
+    run: Run
+    entity: Entity
+    folder: Path
+    created_at: datetime
+
+
+def browser_report_markdown(markdown: str, *, brief: bool = False) -> str:
+    if brief:
+        markdown = markdown.removesuffix("\n\n## 详细报告\n\n[查看详细版](report.md)\n")
+    return re.sub(
+        r"\[[^\]\n]+\]\((?:\./)?(report\.md|summary\.md|analysis\.json)\)",
+        lambda link: BROWSER_REPORT_LINKS[link[1]],
+        markdown,
+    )
+
+
+def _candidate_ledgers(root: Path, limit: int) -> list[Path]:
+    candidates: dict[Path, int] = {}
+    for container in (root, root / "archive"):
+        try:
+            if container.resolve(strict=True) != container:
+                continue
+            for folder in container.iterdir():
+                try:
+                    ledger = folder / "ledger.sqlite"
+                    if ledger.resolve(strict=True) == ledger and ledger.is_file():
+                        candidates[ledger] = ledger.stat().st_mtime_ns
+                except (OSError, RuntimeError):
+                    continue
+        except (OSError, RuntimeError):
+            continue
+    return sorted(candidates, key=lambda path: (candidates[path], path), reverse=True)[:limit]
+
+
+def _snapshot(ledger: Path) -> tuple[int, int] | None:
+    for suffix in ("-wal", "-journal"):
+        try:
+            if ledger.with_name(ledger.name + suffix).stat().st_size:
+                return None
+        except FileNotFoundError:
+            pass
+    stat = ledger.stat()
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _report(folder: Path, name: str) -> Path | None:
+    try:
+        path = folder / "reports" / name
+        if (path.resolve(strict=True) == path and path.is_file()
+                and 0 < path.stat().st_size <= REPORT_FILE_LIMIT):
+            return path
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _read_archive(ledger: Path, known: Collection[str], *, wanted_run_ids: Collection[str] | None = None,
+                  accept_scored_partial: bool = False) -> _ArchivedRun | None:
+    try:
+        version = _snapshot(ledger)
+        if version is None:
+            return None
+        with Store(ledger, frozen_read_only=True) as store:
+            runs = store.list_runs()
+            if len(runs) != 1:
+                return None
+            run = runs[0]
+            if wanted_run_ids is not None and run.run_id not in wanted_run_ids:
+                return None
+            if run.status not in ENDED or run.run_id in known:
+                return None
+            entities = store.list_entities(run.run_id)
+            if len(entities) != 1 or not store.list_opportunities(run.run_id):
+                return None
+            if run.status not in COMPLETED:
+                observed = store.conn.execute(
+                    "SELECT 1 FROM observations WHERE run_id=? LIMIT 1", (run.run_id,)
+                ).fetchone()
+                scored_partial = (accept_scored_partial and run.status == RunStatus.PARTIAL and
+                                  store.conn.execute("SELECT 1 FROM scores WHERE run_id=? LIMIT 1",
+                                                     (run.run_id,)).fetchone())
+                if not observed and not scored_partial and not any(_report(ledger.parent, name)
+                                                                   for name in BROWSER_REPORT_LINKS):
+                    return None
+        if _snapshot(ledger) != version:
+            return None
+    except (OSError, sqlite3.Error, RuntimeError, TypeError, ValueError, KeyError):
+        return None
+    created = util.parse_datetime(run.created_at)
+    if created is None:
+        created = datetime.fromtimestamp(version[0] / 1_000_000_000, tz=timezone.utc)
+    elif created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return _ArchivedRun(run, entities[0], ledger.parent, created)
+
+
+def _report_contents(folder: Path, name: str) -> bytes | None:
+    if (path := _report(folder, name)) is None:
+        return None
+    try:
+        with path.open("rb") as report:
+            raw = report.read(REPORT_FILE_LIMIT + 1)
+        if 0 < len(raw) <= REPORT_FILE_LIMIT and _report(folder, name) == path:
+            return raw
+    except OSError:
+        pass
+    return None
+
+
+def _preview(raw: bytes, *, brief: bool = False) -> str:
+    if len(raw) > REPORT_PREVIEW_LIMIT:
+        return ""
+    try:
+        return browser_report_markdown(raw.decode("utf-8-sig"), brief=brief)
+    except UnicodeError:
+        return ""
+
+
+def _inline_text(value: str) -> str:
+    safe = util.public_event_text(value)
+    return re.sub(r"([\\`*_\[\]<>])", r"\\\1", safe)
+
+
+def _archive_subject_name(entity: Entity) -> str:
+    name = util.public_event_text(entity.canonical_name, limit=100) or "历史评估"
+    unit = util.public_event_text(entity.primary_unit or entity.group_name, limit=100)
+    if unit and util.norm_text(unit).casefold() != util.norm_text(name).casefold():
+        return util.public_event_text(f"{name}（{unit}）", limit=100)
+    return name
+
+
+def legacy_archive_title(entity: Entity, created_at: datetime) -> str:
+    return f"{created_at.astimezone(SHANGHAI_TIME):%m-%d %H:%M} · {_archive_subject_name(entity)}"
+
+
+def research_subject(entity: Entity) -> ResearchSubject | None:
+    try:
+        return ResearchSubject(entity.canonical_name, entity.track.value, entity.primary_unit or entity.group_name or "")
+    except ValueError:
+        return None
+
+
+def _conversation(record: _ArchivedRun, user_id: str) -> tuple[str, str, list[dict], list[dict]]:
+    run, entity = record.run, record.entity
+    namespace = uuid5(NAMESPACE_URL, f"mca-research:{user_id}:{run.run_id}")
+    thread_id = str(namespace)
+    name = _archive_subject_name(entity)
+    local_time = record.created_at.astimezone(SHANGHAI_TIME)
+    title = legacy_archive_title(entity, record.created_at)
+    created_at = record.created_at.isoformat()
+    steps, elements = [], []
+
+    def write(key: str, output: str) -> str:
+        step_id = str(uuid5(namespace, key))
+        steps.append({
+            "id": step_id,
+            "threadId": thread_id,
+            "type": "assistant_message",
+            "name": "Agent",
+            "output": output,
+            "createdAt": created_at,
+            "start": created_at,
+            "end": created_at,
+        })
+        return step_id
+
+    def attach(key: str, for_id: str, name: str, asset_type: str, display: str,
+               mime: str, content: str | bytes) -> None:
+        elements.append({
+            "id": str(uuid5(namespace, key)),
+            "threadId": thread_id,
+            "forId": for_id,
+            "name": name,
+            "type": asset_type,
+            "display": display,
+            "mime": mime,
+            "content": content,
+        })
+
+    summary, detail, analysis = (
+        _report_contents(record.folder, name) for name in ("summary.md", "report.md", "analysis.json")
+    )
+    context = [
+        "**历史评估**",
+        f"研究对象为 {_inline_text(name)}（{entity.track.value_cn}轨迹）。",
+        f"任务记录时间为 {local_time:%Y-%m-%d %H:%M:%S}（北京时间）。",
+        f"任务状态为 {run.status.value_cn}。",
+    ]
+    if cutoff := util.iso_date(run.cutoff_date):
+        context.append(f"资料截止日为 {cutoff}。")
+    context.append("本条历史会话由本地任务账本恢复。原始提问未保存在账本中。")
+    if not (summary or detail or analysis):
+        context.append("该任务暂无可恢复的报告文件。")
+    intro = write("archive-note", "\n\n".join(context))
+
+    if summary is not None:
+        sid = write("summary", _preview(summary, brief=True) or "**简洁版报告**")
+        attach("summary-file", sid, "简洁版评估.md", "file", "inline", "text/markdown", summary)
+    if detail is not None:
+        preview = _preview(detail)
+        sid = write("detail", f"**详细版报告**\n\n{REPORT_READER}" if preview else "**详细版报告**")
+        if preview:
+            attach("detail-reader", sid, REPORT_READER, "text", "page", "text/markdown", preview)
+        attach("detail-file", sid, "详细评估.md", "file", "inline", "text/markdown", detail)
+    if analysis is not None:
+        attach("analysis-file", intro, "评分与证据记录.json", "file", "inline",
+               "application/json", analysis)
+    return thread_id, title, steps, elements
+
+
+async def import_run_history(layer: LocalHistoryDataLayer, runs_root: Path, user_id: str,
+                             *, limit: int = 200) -> int:
+    """Import bounded recent archives without reopening or rerunning a research task."""
+    if limit <= 0:
+        return 0
+    known = await layer.known_research_run_ids(user_id)
+    root = Path(runs_root).resolve()
+    candidates = await asyncio.to_thread(_candidate_ledgers, root, max(100, limit * 5))
+    imported = 0
+    for ledger in candidates:
+        record = await asyncio.to_thread(_read_archive, ledger, known)
+        if record is None:
+            continue
+        thread_id, title, steps, elements = await asyncio.to_thread(_conversation, record, user_id)
+        did_import = await layer.import_research_thread(
+            user_id=user_id,
+            thread_id=thread_id,
+            run_id=record.run.run_id,
+            title=title,
+            created_at=record.created_at.isoformat(),
+            steps=steps,
+            elements=elements,
+            metadata={"archivedResearchRun": True},
+            subject=research_subject(record.entity),
+        )
+        known.add(record.run.run_id)
+        imported += int(did_import)
+        if imported == limit:
+            break
+    return imported

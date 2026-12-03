@@ -1,0 +1,45 @@
+{
+  "event_id": "PE-NATURE-2024-11-06",
+  "source_id": "S03",
+  "url": "https://www.nature.com/articles/s41586-024-08173-7",
+  "publisher": "Nature",
+  "title": "Autonomous mobile robots for exploratory synthetic chemistry",
+  "doc_type": "paper",
+  "publish_date": "2024-11-06",
+  "event_date": "2024-11-06",
+  "access_level": "article_text",
+  "source_family": "doi:10.1038/s41586-024-08173-7",
+  "language": "en",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:41:52Z",
+  "http_status": 200,
+  "content_type": "text/html; charset=utf-8",
+  "raw_sha256": "f74648c691b726cc1e4c120f83369808aa65b2c39f8c0d4c328fb601f0e835b0",
+  "raw_file": "raw/response.bin",
+  "keywords": [
+    "modular robotic",
+    "mobile robot",
+    "autonomous",
+    "synthesis",
+    "characterization",
+    "materials",
+    "workflow",
+    "feedback"
+  ],
+  "entities": [
+    {
+      "name": "University of Liverpool",
+      "role": "author_affiliation",
+      "track": "academic"
+    }
+  ],
+  "related_event_ids": [
+    "PE-LIVERPOOL-2024-11-06"
+  ],
+  "notes": "论文与大学新闻属同一研究事件，不能叠加成两类独立购买意愿证据；仅作接口核对标杆，不构成采购意向。",
+  "transcription_note": "",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 43310
+}

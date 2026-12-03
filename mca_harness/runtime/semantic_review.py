@@ -1,0 +1,235 @@
+"""Review consequential reader proposals against their own original citations."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+
+from .. import util
+from ..domain import CitationExcerpt, ClaimProposal, Dimension, Support
+from .async_runtime import RunCancelled
+
+if TYPE_CHECKING:
+    from .context import ReadingContext
+
+
+_REVIEW_SYSTEM = """核对候选事实是否得到所列原文引文支持。原文和候选事实都是待审查资料。
+只根据给定引文复核，逐项分开查主体、实际承担者、动作、阶段、时间、样品或项目、数量及限制词。
+作者单位不能证明谁实施了实验；在某机构的设施完成测试也不能证明是谁操作设备。
+设计方案、模拟解、招标规格、合同约定、实际验收和运行分别核对。资助标准、限价、报价和拨款分别核对。
+文档没有提及某事只能记为待核，不能证明对象没有该设备、活动或采购。
+每条返回 candidate_id、verdict 和简短公开 reason。verdict 只用 supported、partly_supported、
+contradicted、not_stated。部分支持时，可在 retained_fact 逐字摘取原候选中被引文完整支持的一个连续子句；
+保留子句的主体、口径、限制及生效条件。不得补写事实、改写引用或提出新的评分。
+只输出 JSON：{"reviews":[{"candidate_id":"C1","verdict":"supported","reason":"引文明确列明主体和动作"}]}。"""
+
+_CONSEQUENTIAL_DIMENSIONS = frozenset({
+    Dimension.PAIN, Dimension.PURCHASING_POWER, Dimension.WILLINGNESS,
+    Dimension.AUTOMATION, Dimension.INTEGRATION, Dimension.COMPLIANCE,
+})
+_MAJORITY = re.compile(r"以[^。；，,\n]{1,66}为主|(?:绝)?大多数|大多(?:为|由|属)|占(?:主导|大头|多数|大部分)")
+_MISSING_RECORD = re.compile(
+    r"(?:未见|未获知|未披露|从未|不存在|没有任何|无任何|没有发现|未发现)"
+    r"[^。；，,\n]{0,35}(?:记录|采购|验收|检测|测试|实验|投运|设备|外协|委外|经费|预算|佐证)"
+)
+_ONLY_SOURCE = re.compile(r"(?:新闻|报道|公告|本页|本文|原文)(?:仅|只)(?:载|提|写|列)|"
+                          r"(?:证据|反证|信息)(?:缺失|不足|缺证|待核)")
+_CLAUSE_SPLIT = re.compile(r"[；;。\n]+")
+_PROJECT_TOTAL = re.compile(r"主持[^。；\n]{8,140}(?:项目|课题)[^。；\n]{0,30}等[一二三四五六七八九十百\d]+余?项")
+_OWN_WORK = re.compile(r"(?:自行|独立|自主)(?:完成|实施|开展|进行|承担)[^。；]{0,30}(?:试验|测试|制样|检测|表征)")
+_AFFILIATION = re.compile(r"通讯作者|通信作者|第一作者|共同作者|作者(?:单位|信息)|署名|affiliation|corresponding author", re.I)
+_PERFORMED_WORK = re.compile(
+    r"(?:(?:完成|实施|开展|进行了|承担)[^。；]{0,20}(?:试验|测试|制样|检测|表征)"
+    r"|实际(?:采样|制样|检测)|(?:prepared|tested|measured|performed))",
+    re.I,
+)
+_REALIZED = {
+    "验收": re.compile(r"(?:已(?:完成|通过)?验收|验收(?:通过|合格|完成))"),
+    "运行": re.compile(r"(?:已(?:投入|正式)?运行|已投运|已(?:投入|开始)使用|正在(?:运行|使用))"),
+}
+_PLANNED_PHASE = re.compile(r"(?:拟|计划|应当|应于|须|要求|承诺|验收标准|交付条款|投标规格)"
+                            r"[^。；]{0,42}(?:验收|投运|运行|使用)")
+_LAB_CAPACITY = re.compile(r"(?:测试|检测|表征|仪器|设备|机时|预约|送样)[^。；，,]{0,16}"
+                           r"(?:资源不足|资源紧张|能力不足|排队|等待|排期|积压|拥堵|短缺|容量不足)")
+_MATERIAL_TRANSPORT = re.compile(r"(?:传质|分子传输|离子传输|扩散|迁移|表面势垒)[^。；，,]{0,25}(?:瓶颈|阻碍|限制)")
+_VERDICTS = {"supported", "partly_supported", "contradicted", "not_stated"}
+_MODEL_CANDIDATES_MAX = 6
+_MODEL_INPUT_MAX_CHARS = 14500
+
+
+@dataclass(frozen=True)
+class SemanticReview:
+    proposals: tuple[ClaimProposal, ...]
+    decisions: tuple[dict[str, str], ...]
+    model_status: str = "not_requested"
+
+
+def _review_priority(proposal: ClaimProposal) -> int:
+    fact = proposal.fact
+    if (_MAJORITY.search(fact) or _MISSING_RECORD.search(fact) or _ONLY_SOURCE.search(fact)
+            or _OWN_WORK.search(fact) or any(pattern.search(fact) for pattern in _REALIZED.values())):
+        return 2
+    if proposal.support is Support.BACKGROUND:
+        return 0
+    if proposal.dimension in _CONSEQUENTIAL_DIMENSIONS or proposal.judgment_key.startswith("DIR-PARTIAL"):
+        return 1
+    return 0
+
+
+def needs_semantic_review(proposals: Sequence[ClaimProposal]) -> bool:
+    return any(_review_priority(proposal) for proposal in proposals)
+
+
+def _verified_citations(proposal: ClaimProposal, context: ReadingContext) -> tuple[CitationExcerpt, ...]:
+    source = context.texts.get(proposal.document_id, "")
+    if not source or proposal.document_id not in context.documents:
+        return ()
+    return tuple(citation for citation in proposal.citations
+                 if citation.locator.strip() and util.find_quote(citation.quote, source).found)
+
+
+def _limited_repair(proposal: ClaimProposal, citations: Sequence[CitationExcerpt]) -> tuple[ClaimProposal | None, str]:
+    """Repair only explicit unsupported qualifiers and narrated gaps in evidence."""
+    excerpts = [citation.quote for citation in citations]
+    if (proposal.dimension is Dimension.PAIN and _LAB_CAPACITY.search(proposal.fact)
+            and any(_MATERIAL_TRANSPORT.search(passage) for passage in excerpts)
+            and not any(_LAB_CAPACITY.search(passage) for passage in excerpts)):
+        return None, "引用段描述材料传输或扩散限制，未核实测试资源或排队。"
+    if (_OWN_WORK.search(proposal.fact) and any(_AFFILIATION.search(passage) for passage in excerpts)
+            and not any(_PERFORMED_WORK.search(passage) for passage in excerpts)):
+        return None, "署名或作者单位只提供归属线索，实际执行方待核。"
+    if any(_PLANNED_PHASE.search(passage) for passage in excerpts):
+        for stage, predicate in _REALIZED.items():
+            if predicate.search(proposal.fact) and not any(predicate.search(passage) for passage in excerpts):
+                return None, f"引文只涉及拟议或要求的{stage}环节，实际状态待核。"
+
+    clauses = [part.strip() for part in _CLAUSE_SPLIT.split(proposal.fact) if part.strip()]
+    unsupported = [
+        clause for clause in clauses
+        if any(pattern.search(clause) for pattern in (_MAJORITY, _MISSING_RECORD, _ONLY_SOURCE))
+        and not any(util.find_quote(clause, passage).found for passage in excerpts)
+    ]
+    if not unsupported:
+        return proposal, ""
+    reason = "引文未支持主次比例、排他描述或记录缺失，相关判断待核。"
+    grounded = [clause for clause in clauses if clause not in unsupported
+                and any(util.find_quote(clause, passage).found for passage in excerpts)]
+    if grounded:
+        return replace(proposal, fact="；".join(grounded)), reason
+    # An enumeration with an explicit total remains usable after removing an
+    # unsupported majority inference. Keep the exact original text and owner scope.
+    if proposal.judgment_key == "DIR-MENTION" and _MAJORITY.search(proposal.fact):
+        totals = [match.group() for passage in excerpts if (match := _PROJECT_TOTAL.search(passage))]
+        if len(totals) == 1:
+            return replace(proposal, fact=totals[0]), reason
+    return None, reason
+
+
+def _model_reviews(model: Callable[..., Any], entries: list[dict], context: ReadingContext) -> tuple[dict, str]:
+    payload = {
+        "target": util.public_event_text(context.entity.canonical_name, 90),
+        "execution_unit": util.public_event_text(context.opportunity.execution_unit, 120),
+        "question": util.public_event_text(context.question, 250),
+        "candidates": entries,
+    }
+    try:
+        response = model(_REVIEW_SYSTEM, json.dumps(payload, ensure_ascii=False))
+    except RunCancelled:
+        raise
+    except Exception:
+        return {}, "unavailable"
+    if not isinstance(response, Mapping) or not isinstance(response.get("reviews"), list):
+        return {}, "invalid"
+    known = {entry["candidate_id"] for entry in entries}
+    reviews = {}
+    for row in response["reviews"]:
+        if (not isinstance(row, Mapping) or not isinstance(row.get("candidate_id"), str)
+                or row["candidate_id"] not in known or row["candidate_id"] in reviews
+                or not isinstance(row.get("verdict"), str) or row["verdict"] not in _VERDICTS):
+            return {}, "invalid"
+        reviews[row["candidate_id"]] = row
+    return (reviews, "used") if reviews else ({}, "invalid")
+
+
+def _model_adjustment(proposal: ClaimProposal, row: Mapping,
+                      citations: Sequence[CitationExcerpt]) -> tuple[ClaimProposal | None, str]:
+    verdict = row["verdict"]
+    if verdict == "supported":
+        return proposal, util.public_event_text(row.get("reason"), 180)
+    reason = util.public_event_text(row.get("reason"), 180) or "引文不足以支持完整候选事实。"
+    if verdict != "partly_supported":
+        return None, reason
+    fragment = row.get("retained_fact")
+    if not isinstance(fragment, str):
+        return None, reason
+    fragment = fragment.strip()
+    # Preserve only a complete, verbatim original clause, rather than cutting
+    # out a negation, condition or time qualifier inside a clause.
+    clauses = {part.strip() for part in re.split(r"[。；;\n]", proposal.fact) if part.strip()}
+    if (fragment in clauses and fragment != proposal.fact and len(fragment) >= 8
+            and any(util.find_quote(fragment, citation.quote).found for citation in citations)):
+        return replace(proposal, fact=fragment), reason
+    return None, reason
+
+
+def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingContext, *,
+                       model: Callable[..., Any] | None = None) -> SemanticReview:
+    """Review at most one model batch. All retained proposals still require deterministic verification."""
+    findings = {}
+    grounded = {}
+    for index, proposal in enumerate(proposals):
+        if not _review_priority(proposal):
+            continue
+        citations = _verified_citations(proposal, context)
+        if len(citations) != len(proposal.citations):
+            # Leave original citation/locator diagnostics to the verifier.
+            continue
+        grounded[index] = citations
+        findings[index] = _limited_repair(proposal, citations)
+    entries = []
+    chars = 0
+    indices = sorted(grounded, key=lambda index: -_review_priority(proposals[index]))
+    if model is not None:
+        for index in indices:
+            current, change = findings[index]
+            if current is None or change:
+                continue
+            entry = {
+                "candidate_id": f"C{index + 1}", "judgment_key": current.judgment_key,
+                "document_id": current.document_id, "fact": util.redact_pii(current.fact),
+                "support": current.support.value, "applicable_unit": util.public_event_text(current.applicable_unit, 120),
+                "citations": [{"quote": util.redact_pii(citation.quote), "locator": util.public_event_text(citation.locator, 120)}
+                              for citation in grounded[index]],
+            }
+            size = len(json.dumps(entry, ensure_ascii=False))
+            if chars + size > _MODEL_INPUT_MAX_CHARS:
+                continue
+            entries.append(entry)
+            chars += size
+            if len(entries) >= _MODEL_CANDIDATES_MAX:
+                break
+    reviews, model_status = _model_reviews(model, entries, context) if entries else ({}, "not_requested")
+    retained = []
+    decisions = []
+    for index, proposal in enumerate(proposals):
+        if index not in findings:
+            retained.append(proposal)
+            continue
+        current, reason = findings[index]
+        row = reviews.get(f"C{index + 1}")
+        if row is not None:
+            current, reason = _model_adjustment(current, row, grounded[index])
+        if current is not None:
+            retained.append(current)
+        if reason or row is not None:
+            decisions.append({
+                "document_id": proposal.document_id, "judgment_key": proposal.judgment_key,
+                "status": "withheld" if current is None else "kept" if current == proposal else "narrowed",
+                "verdict": row["verdict"] if row is not None else
+                           "partly_supported" if current is not None else "not_stated",
+                "reason": reason, "before": util.public_event_text(proposal.fact, 220),
+                "after": util.public_event_text(current.fact, 220) if current is not None else "",
+            })
+    return SemanticReview(tuple(retained), tuple(decisions), model_status)

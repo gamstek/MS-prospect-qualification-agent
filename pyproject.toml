@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mca-harness"
+version = "1.0.0"
+description = "材料领域潜在商业客户发掘 Agent/Harness：单进程 + SQLite 证据账本 + 确定性评分与中文研究报告"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+dependencies = []
+
+[project.optional-dependencies]
+excel = ["openpyxl>=3.1"]
+pdf = ["pypdf>=5"]
+dev = ["openpyxl>=3.1", "pypdf>=5"]
+web = ["chainlit==2.12.0", "openpyxl>=3.1", "pypdf>=5"]
+
+[project.scripts]
+mca = "mca_harness.cli:main"
+mca-paper-mcp = "mca_harness.tools.paper_mcp_server:main"
+
+[tool.setuptools.packages.find]
+include = ["mca_harness*"]
+exclude = ["tests*", "fixtures*", "scripts*"]
+
+[tool.setuptools.package-data]
+mca_harness = ["py.typed"]

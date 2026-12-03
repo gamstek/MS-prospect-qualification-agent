@@ -1,0 +1,21 @@
+{
+  "event_id": "PE-MOCK-WANHUA-2026-03-20",
+  "annotated_at": "2026-11-25",
+  "claims": [
+    {
+      "judgment_key": "AUT-IN-USE",
+      "dimension": "automation",
+      "fact": "年报披露两大高通量自动化平台上线运行，覆盖配方筛选与催化评价。",
+      "quote": "报告期内，公司两大高通量自动化平台上线运行",
+      "locator": "p3",
+      "proposed_anchor": 3,
+      "applicable_unit": "万华化学集团股份有限公司",
+      "claim_scope": "group",
+      "fact_class": "automation.in_use",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "集团口径，不能直接证明某基地预算。"
+    }
+  ]
+}

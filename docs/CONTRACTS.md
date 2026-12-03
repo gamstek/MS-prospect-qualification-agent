@@ -1,0 +1,651 @@
+# 实现契约与分工（CONTRACTS）
+
+本文件是并行实现的唯一接口契约。核心层（`mca_harness/{util,errors,domain,config,store}.py` 与
+`config/{rubric,thresholds,policy,report_map}.v1.json`、`config/manifest.json`）由 **Lead** 维护，
+其他模块只按本文件声明的签名实现，**不要修改核心层文件**。若确实需要新增字段，先给 Lead 发消息。
+
+## 0. 工作方式
+
+- 解释器：`C:\Users\admin\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`
+  （已装 openpyxl；`pandas` 版本行为特殊，尽量不用）。
+- 仓库根：`E:\材料科学项目`。包：`mca_harness/`。测试：`tests/`，用**标准库 unittest**，不装 pytest。
+- 测试不访问网络。所有外部响应通过 fixture 或依赖注入。运行测试示例：
+  `python -m unittest tests.test_scoring -v`（在仓库根执行）。
+- 除 `openpyxl`（可选）与构建期 `pypdf`（只允许出现在 `scripts/`）外，**只允许标准库**。
+- 编码为 UTF-8；中文注释与中文报告标签正常使用；不要格式化或重写他人文件。
+- 禁止编造证据：任何 `Claim` 必须能回到 `DocumentVersion` 中可定位的原文；没有原文时只能返回缺口。
+- 写文件只写自己任务的范围；`config/manifest.json` 的版本号由 Lead 统一更新。
+
+## 1. 数据模型（`mca_harness/domain.py`，只读使用）
+
+关键记录与不变量：
+
+| 记录 | 关键字段 | 不变量 |
+| - | - | - |
+| `Run` | `run_id, cutoff_date, cutoff_tz, tracks, material_scope, roster_version, config_digest, config_versions, policy_digest, prompt_version, tool_capability_snapshot, seed, budget, input_digest, status, device_table_version` | 一个批次一份；重放沿用冻结输入 |
+| `Entity` | `entity_id, track, canonical_name, aliases, primary_unit, group_name, raw_row_no, identity_status(verified/pending/ambiguous), material_direction, title_label, attrs` | 学术=人；产业=法人/集团；多单位保留别名 |
+| `Opportunity` | `opportunity_id, entity_id, execution_unit, experiment_stage, opportunity_type, buyer, project_ref, parent_opportunity_id, stage, site, usage_department, instrument_manager, budget_owner, security_reviewer, research_status, window_status, window_deadline, window_tz` | 一个集团多基地/多标包分别建机会；关闭只关本机会；`stage` 为六阶段机当前阶段；角色字段可空（报告写“待核”）；关闭窗口后的独立项目号证据可建子机会 |
+| `QueryTask` | `task_id, card_id, target_gap, tool, sources, params, depends_on, budget_requests, query_version, idempotency_key, status, attempts` | 幂等键含批次+机会+卡号+规范参数+查询版本 |
+| `ToolObservation` | `observation_id, task_id, tool, actual_params, status(ObsStatus), per_source, items, document_ids, request_count, latency_ms, retry_count, error, stop_reason` | 观察区分 ok/empty/unknown_empty/partial/degraded/blocked |
+| `DocumentVersion` | `document_id, source_id, url, publisher, title, doc_type, source_family, publish_date, event_date, fiscal_year, fetched_at, content_fingerprint, access_level, locator_kind, snapshot_path, text_chars, parent_document_id, related_document_ids, identifiers, raw` | `document_id = make_id("D", run_id, content_fingerprint or url_key)`（内容定址）；`identifiers/raw` 保留上游 DOI/作者机构等溯源信息 |
+| `ObservationItem` | `item_id, title, url, publisher, source_id, source_family, publish_date, event_date, doc_type, access_level, snippet, rank, identifiers, raw` | `raw["claims"]` 可携带回放夹具的候选事实 |
+| `ClaimProposal` | `judgment_key, dimension, fact, quote, locator, document_id, source_id, support, proposed_anchor, applicable_unit, claim_scope(unit/group/institution), fact_class, device_row, device_version` | 一条只表达一个可核判断 |
+| `Claim` | `claim_id, opportunity_id, judgment_key, dimension, fact, quote, locator, document_id, support, claim_scope, applicable_unit, fact_class, confidence, status, reason_code, reasons, proposed_anchor, validated_anchor, device_row, device_version, proposer` | 证据 ID 就是 claim_id；`validated_anchor` 为证据贡献的档位 |
+| `DimensionScore` | `dimension, anchor(0..5\|None), claim_ids, fact_classes, confidence, notes` | 维度分只有绑定同机会同维度证据才成立 |
+| `OpportunityScore` | `dimensions, s, l, u, coverage, confidence, complete, tier, rank, reasons, risk, qualification, window_status, evidence_digest, ordering` | 七维齐全才有正式 `s`；缺项给 `l/u`，`s=None` |
+| `Conflict` / `Gap` / `Snapshot` / `Checkpoint` / `AuditEvent` | 见 domain.py；`Conflict` 增加 `reviewer/resolution_reason` | 冲突并列原文并支持人工裁决；缺口含建议卡号与优先序 |
+
+`RC` 是理由码常量（`R_*` 驳回/待核、`P_*` 策略、`S_*` 停止）；`REASON_LABELS` 给中文标签。
+新增 `S_REPEAT_SOURCE / S_CUTOFF_REACHED / S_BAN_STOP / S_WINDOW_CLOSED` 停止码，
+`N_PENDING_OBS_RECOVERED / N_FAILED_TASK_RETRIED / N_WINDOW_DEADLINE / N_FOLLOWUP_OPPORTUNITY /
+P_REPORT_PUBLISH_DENIED / P_CLAIM_SUBMIT_DENIED` 叙事码。
+
+## 2. 账本（`mca_harness/store.py`，只读使用）
+
+```python
+store = Store(path).connect()           # 目录 = path.parent，正文目录 = <parent>/documents
+store.create_run(run); store.get_run(run_id); store.update_run(run); store.set_run_status(run_id, status)
+store.save_receipt(run_id, payload); store.get_receipt(run_id)
+store.add_entity(e); store.add_entities(es); store.get_entity(entity_id, run_id=None)
+store.list_entities(run_id, track=None, status=None)
+store.add_opportunity(opp); store.update_opportunity(opp); store.get_opportunity(opp_id, run_id=None)
+store.list_opportunities(run_id, track=None, research_status=None)
+store.add_task(task); store.update_task(task); store.get_task(task_id, run_id=None)
+store.list_tasks(opportunity_id, run_id=None, status=None); store.find_task_by_key(run_id, idem_key)
+store.claim_idempotency(run_id, key, kind, ref="", now=None) -> bool   # True=首次占用
+store.record_observation(obs, documents=[], texts={doc_id: text}, checkpoint=checkpoint,
+                         claims=[])      # 观察+原件+正文+证据+检查点单事务；返回新增 claim 数
+store.upsert_document(doc, text=None); store.get_document(doc_id); store.find_document(doc_id)
+store.find_documents_by_url(run_id, url); store.find_document_by_fingerprint(run_id, fp)
+store.list_documents(run_id); store.get_document_text(doc_id); store.list_document_texts(run_id)
+store.add_claim(claim) -> bool; store.add_claims(claims) -> int
+store.update_claim(claim); store.get_claim(claim_id, run_id=None); store.find_claim(claim_id, run_id=None)
+store.list_claims(opportunity_id, run_id=None, status=None); store.list_claims_by_run(run_id, status=None)
+store.add_conflict(c); store.find_conflict(conflict_id, run_id=None)
+store.list_conflicts(opportunity_id, run_id=None, status=None)
+store.resolve_conflict(run_id, conflict_id, keep_claim_ids=..., reviewer=..., reason=..., now=...)
+store.save_score(score); store.get_score(opp_id, run_id=None); store.list_scores(run_id)
+store.save_snapshot(snapshot); store.get_snapshot(snapshot_id); store.latest_snapshot(run_id)
+store.save_gaps(gaps); store.list_gaps(opportunity_id=None, run_id=None, status="open")
+store.save_checkpoint(cp); store.get_last_checkpoint(run_id, opp_id)
+store.log_event(run_id, stage, event_type, payload, opportunity_id=..., task_id=..., now=None)
+store.list_events(run_id, limit=None)
+store.add_budget(run_id, scope_id, counter, amount) -> new_value; store.budget_used(run_id, scope_id=None)
+store.next_seq(run_id, kind, scope) -> int
+store.counts(run_id); store.evidence_digest(run_id); store.integrity_check()
+store.unread_observations(run_id, opp_id)        # 已提交但未产生证据的观察（续跑补读）
+store.mark_observation_read(run_id, obs_id, now=...)
+store.reset_failed_tasks(run_id, opp_id, max_attempts=2)
+store.list_observations(run_id, opportunity_id=None); store.next_opportunity_seq(run_id, entity_id)
+```
+
+`record_observation` 在**同一事务**内写观察、文档、正文、claim 与检查点；`add_claim(s)` 与
+`record_observation(claims=...)` 对 `(run_id, opportunity_id, judgment_key, document_id, quote)`
+幂等；观察插入对 `(run_id, observation_id)` 幂等。入库正文在写盘前会做 PII 脱敏。
+`unread_observations` 只返回没有 `read_at` 且其文档未被任何 claim 引用的观察，供续跑补读。
+
+## 3. 配置（`mca_harness/config.py`）
+
+`config.load_config(root, device_table_path=None, require_device_table=False) -> Config`。
+`Config` 暴露：`cards/sources/rubric/thresholds/policy/playbooks/scenarios/report_map/device_table/digest/versions`；
+`thresholds` 新增 `window_willingness_map`（研究/建设事实→窗口）、`qualification.academic_hard_gate_fact_classes`
+（优先名单学术硬门槛）、`budgets.read_tasks_per_observation/round`；`rubric` 新增 INT-L1–L4 与 PAIN-TS-* 键。
+`card(id)`, `source(id)`, `cards_for(track, stage=None)`, `judgment_key(key)`, `enabled_sources()`,
+`tool_capability_snapshot()`, `device_row(model)`。
+
+加载器会强校验：Q01–Q26 与基线来源编号（S01–S28 中保留的 22 个）齐全；卡号引用的来源/判断键存在；
+两轨权重各和为 100；七维各有 0–5 锚点；锚点/判断键引用的 `fact_class` 已登记且维度一致；playbook
+与场景引用的卡号存在。
+**所以内容作者必须保留全部 26 个卡号与基线来源 ID；S06/S12/S13/S17/S23/S26 已因官方访问限制移除，
+不得再加回卡片引用。**
+
+### 3.1 `config/cards/cards.v1.json`（任务 A1 拥有）
+
+```json
+{"version": "2.0.0", "cards": [{
+  "card_id": "Q02", "task": "机制与实物边界", "track": "academic|industry|both",
+  "source_ids": ["S03","S04"],
+  "query_templates": {"zh": "“{姓名}” {材料词} 高通量／组合材料／材料基因组／主动学习",
+                      "en": "{author} + {material} + (high-throughput screening OR combinatorial library OR active learning)"},
+  "expected_facts": ["实际实验承担方", "独立实物样品数", "仪器归属"],
+  "misjudgments": ["模拟、DFT、虚拟筛选、外部代测"],
+  "judgment_keys": ["DIR-PARTIAL","DIR-MATERIAL-TASK","DIR-BATCH-HINT"],
+  "stages": ["planning","executing"],
+  "priority": 2, "max_results": 10, "target_gap": "方向与实物边界",
+  "stop_conditions": ["连续一轮无新增可用事实","触及访问限制","结论已可复核"],
+  "requires_fields": ["entity.canonical_name"]
+}]}
+```
+
+基线卡 Q01–Q26 对应 V2 §3.6，当前补查卡扩展至 Q30。`query_templates` 使用 `str.format` 模板。可选的 `source_queries` 用已在本卡声明的 S 编号作为键，为该来源提供单独的查询模板。常用占位符包括 `{name} {legal_name} {unit} {site} {material} {direction} {project_ref} {project_title} {buyer} {doi} {instrument} {sample}`。
+`track` 用 `both` 表示两轨共用，`judgment_keys` 取 `config/rubric.v1.json` 已登记的键。
+
+### 3.2 `config/sources/sources.v1.json`（任务 A1 拥有）
+
+```json
+{"version": "2.0.0", "sources": [{
+  "source_id": "S03", "name": "OpenAlex 检索说明", "url": "https://api.openalex.org/works",
+  "connector": "openalex|crossref|paper_mcp|http_json|http_html|web_discovery|bocha|manual|offline",
+  "access": "api|public_web|manual|licensed",
+  "access_level": "full_text|article_text|abstract|index|metadata",
+  "supports": {"entities": ["work","author"], "filters": ["from_publication_date","year"],
+               "pagination": "cursor|page|none", "fields": ["doi","title","abstract","authorships","publication_date"],
+               "per_source_limit": 100},
+  "doc_types": ["paper"], "enabled_by_default": true,
+  "notes": "自动访问需遵守站点条款与速率；只有已适配来源进入可调用集合。"
+}]}
+```
+基线编号（S01–S28 中保留的 22 个）全部保留，名称与 URL 基本沿用 V2 §3.6 索引；其余实现来源使用
+独立编号登记；`connector` 决定工具层用哪个适配器。接入新来源的步骤见 `docs/SOURCE_ACTIVATION.md`。
+
+### 3.3 `config/playbooks/{academic,industry}.v1.json`（任务 A2 拥有）
+
+```json
+{"version": "1.0.0", "track": "academic",
+ "stages": [{"stage_id": "intake", "name": "受理与归属",
+             "entry_conditions": ["合法名单、材料范围与研究截止日已给定"],
+             "outputs": ["批次回执","已确认主体","待澄清项"],
+             "allowed_cards": [], "exit_conditions": ["数量闭合"]}],
+ "first_round": ["Q01","Q02","Q03","Q04","Q05"],
+ "targeted_rounds": ["Q06","Q07"],
+ "handoff_fields": ["对象","执行单元","机会","目标判断","已试卡号","缺口","预期证据","停止原因"],
+ "hard_gates": ["身份可消歧且有材料实验、平台服务或在建实验任务"],
+ "exclusion_rules": ["明确禁联","已证实本机会不属范围","该标包已终结"],
+ "stop_conditions": ["连续一轮无新增可用事实","预算耗尽","结论已可复核"]}
+```
+阶段至少覆盖：`intake, planning, executing, verifying, freezing`（`stage_id` 必须用这些值）。
+`first_round` 建议 ≤ 5 张卡，`targeted_rounds` 为补查候选卡。
+
+### 3.4 `config/scenarios.v1.json`（任务 A2 拥有）
+
+```json
+{"version": "1.0.0", "scenarios": [{
+  "scenario_id": "SC17", "name": "电池正负极与固态电解质", "material_direction": "电池正负极与固态电解质",
+  "first_pass_checks": ["先核实物样品数、制样和测试通道占用"],
+  "phase1_config": "可评估条码、制样/进样、XRD 物相、性能数据关联，再考虑闭环选点",
+  "change_criteria": ["电化学通道占满或样品需受控环境，增加 XRD 可能无助于周转"],
+  "cards": ["Q17"]}]}
+```
+SC17–SC23 对应 V2 §6 七类材料场景原文。
+
+### 3.5 `config/device_table/ciqtek_v2026_04.json`（任务 A2 拥有）
+
+来源：`「国仪量子」产品全册20260424.pdf`（86 页，版本号 V-2026.04）。**只允许写文档明示的能力**；
+接口、SDK、授权、数据部署、已验证联接等未明示项必须留空并记 `待核`，禁止由品牌/标准名补推。
+
+```json
+{"version": "V-2026.04", "vendor": "国仪量子技术（合肥）股份有限公司",
+ "source_document": "「国仪量子」产品全册20260424.pdf", "published_date": "2026-04-24",
+ "documented_only": true, "notes": "…",
+ "rows": [{"row_no": 12, "product_line": "X 射线衍射仪系列", "model": "XRD5000",
+           "product_name": "多晶 X 射线衍射仪",
+           "sample_forms": ["多晶粉末样品"], "carriers": [], "interfaces": [],
+           "software": [], "deployment": [], "limitations": ["界面/接口/数据部署文档未披露，待核"],
+           "capabilities": ["自动化多晶 XRD（文档明示）","自动狭缝、Phi 轴自动旋转台（文档明示）"],
+           "page": "56-58", "source_ref": "产品全册 p56-58", "verified_links": [],
+           "interface_verified": false, "notes": "接口能力未获文档支持，不得按标准名补推"}]}
+```
+至少覆盖：自旋共振（CAN、EPR 系列）、量子传感（NV 系列）、电子显微（SEM/DB/HEM/TH）、
+气体吸附（Climber/SiCOPE/V-Sorb/H-Sorb/F-Sorb/G-DenPyc）、XRD5000、微弱信号（Melab/ASG/TDC/AWG）。
+`row_no` 唯一且连续；每行必须有 `page` 或 `source_ref`。
+
+## 4. 工具层（任务 B 拥有：`mca_harness/tools/**`）
+
+### 4.1 数据结构（`tools/base.py`）
+
+```python
+@dataclass(frozen=True)
+class SourceStatus:
+    source_id: str; status: str; count: int = 0; error: str | None = None
+    limited: bool = False; latency_ms: int = 0
+
+@dataclass
+class SearchRequest:
+    query: str; track: str = "both"; sources: tuple[str, ...] = ()
+    max_results: int = 10; year: str = ""; filters: dict = field(default_factory=dict)
+    entity: dict = field(default_factory=dict); opportunity: dict = field(default_factory=dict)
+    offline_only: bool = False
+
+@dataclass
+class ReadRequest:
+    url: str = ""; document_ref: str = ""; fixture_id: str = ""
+    expected_type: str = "html"; max_chars: int = 20000; source_id: str = ""
+
+@dataclass
+class ToolDocument:
+    document: DocumentVersion; text: str = ""
+
+@dataclass
+class ToolResult:
+    tool: str; status: ObsStatus; items: list[ObservationItem] = field(default_factory=list)
+    per_source: dict[str, SourceStatus] = field(default_factory=dict)
+    documents: list[ToolDocument] = field(default_factory=list)
+    request: dict = field(default_factory=dict); error: str | None = None
+    latency_ms: int = 0; request_count: int = 1; stop_reason: str | None = None
+
+@dataclass
+class ExecutionResult:
+    observation: ToolObservation
+    documents: tuple[DocumentVersion, ...]
+    texts: dict[str, str]      # document_id -> 正文
+```
+
+`ObservationItem.raw["claims"]` 可携带回放夹具的候选事实（list[dict]，字段同 `ClaimProposal`），
+供运行时阅读角色转成 `ClaimProposal`；`raw` 其他键自由。
+
+### 4.2 连接器（`tools/connectors/*.py`）
+
+```python
+class Connector(Protocol):
+    name: str                       # tool 名：search_papers / search_records / read_document
+    source_ids: tuple[str, ...]     # 支持的 S 编号
+    def capability(self) -> dict: ...
+    def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult: ...
+    def read(self, request: ReadRequest, ctx: ConnectorContext) -> ToolResult: ...
+```
+`ConnectorContext` 至少含：`config, policy, store, now, run_id, offline_only`。
+
+必须实现：
+- `offline.py`：读取 `fixtures/public_events/<event_id>/meta.json + text.txt`，按 `keywords/title/entities`
+  匹配 query，返回 `ToolResult(status=ok/empty, items, documents=[ToolDocument])`；`meta.json` 里的
+  `claims` 放进 `item.raw["claims"]`。完全离线，测试主要靠它。匹配顺序：先按 `request.sources` 过滤
+  夹具（`meta.source_id ∈ sources`），再按主体 token（同一机构名/别名、项目号或标包号优先）门控，
+  避免用通用技术词把无关主体的记录带进来；`offline_only=True` 时所有来源都路由到此连接器。
+- `openalex.py`：`GET https://api.openalex.org/works`，`search`/`per_page`/`filter=from_publication_date`；
+  解析 DOI、标题、摘要（`abstract_inverted_index` 重建）、作者、机构、`publication_date`、`type`；
+  `status` 映射：有记录 ok；明确 0 条 empty；HTTP 429/5xx/超时 degraded；403/验证码 blocked。
+- `crossref.py`：`GET https://api.crossref.org/works`，`query`/`rows`/`filter=from-pub-date`。
+- `paper_mcp.py`：包装 `McpStdioClient` 调用内置或显式配置的 MCP `search_papers` 与单源工具；
+  客户端未配置时返回 `blocked` 且 `stop_reason="MCP_NOT_CONFIGURED"`，不得抛未处理异常。
+- `http_html.py`：只读公开页，设置 UA、超时、域白名单；403/挑战 → blocked，200 无正文 → unknown_empty。
+- `manual.py`：无可用自动通道时返回 `blocked` + 缺口与重试条件（`stop_reason="MANUAL_ONLY"` 为兼容
+  既有报告保留），不伪造命中，也不把“等待人工”写成结论。
+- `bocha.py`：公开入口的自动发现适配器；按来源 `query_template`/`query_hints` 检索，登记域优先，
+  非登记域仅作替代线索，命中后交给 `read_document`。
+
+### 4.3 注册表（`tools/registry.py`）
+
+```python
+class ToolRegistry:
+    def __init__(self, config, policy, store, connectors: dict[str, Connector], *,
+                 offline_only: bool = False, sleep=time.sleep)
+    def capability_snapshot(self) -> dict
+    def tool_names(self) -> list[str]
+    def resolve_tool(self, card_id: str, sources: tuple[str, ...]) -> str
+        # 学术类来源(openalex/crossref/paper_mcp) -> "search_papers"，其余 -> "search_records"
+    def execute(self, task: QueryTask, opportunity, entity, *, now: str | None = None) -> ExecutionResult
+```
+`execute` 必须完成：动作白名单/工具白名单/域白名单校验（`PolicyDenied`→记录 blocked 观察）、
+`store.claim_idempotency` 去重（重复任务返回 `TaskStatus.DEDUPED` 的观察）、预算计数
+（`store.add_budget(run_id, opportunity_id, "requests", n)`，超预算返回 `P_BUDGET_EXHAUSTED`）、
+按来源分派连接器、`degraded` 有界重试一次并计数、合并结果与 `per_source`、生成
+`ToolObservation`（`observation_id=make_id("TO", run_id, task.task_id, 序号)`）、返回 `ExecutionResult`。
+不得把连接器异常折叠成空结果：异常必须体现为 `degraded/blocked`。
+
+### 4.4 MCP 客户端（`tools/mcp_client.py`）
+
+```python
+@dataclass
+class McpToolInfo: name: str; description: str = ""; input_schema: dict = field(default_factory=dict)
+@dataclass
+class McpCallResult: ok: bool; payload: dict | None = None; error: str | None = None
+    # error_layer: "jsonrpc" | "tool" | "business" | "transport" | ""
+    error_layer: str = ""
+
+class McpStdioClient:
+    def __init__(self, command: list[str], *, env: dict | None = None, cwd: str | None = None,
+                 timeout: float = 30.0)
+    def __enter__(self); def __exit__(...)
+    def start(self) -> None
+    def initialize(self, protocol_version="2025-11-25") -> dict
+    def list_tools(self) -> list[McpToolInfo]
+    def call_tool(self, name: str, arguments: dict) -> McpCallResult
+    def close(self) -> None
+```
+实现 `initialize → notifications/initialized → tools/list / tools/call` 的 stdio JSON-RPC；
+按 MCP 规范区分三层错误（JSON-RPC error、`result.isError`、业务对象内 `errors`），
+解析 `result.structuredContent.result` 与 `result.content[0].text`；忽略通知与未知 id；超时终止进程。
+在线默认用宿主 Python 启动 `mca_harness.tools.paper_mcp_server`。该服务通过标准库实现 stdio，提供
+OpenAlex、Crossref、arXiv 与 Google Scholar 的单源和聚合检索。默认探针验证项目内置服务。
+离线协议测试使用 `fixtures/mcp/mock_server.py`，内置服务也用真实子进程验证握手、工具发现与错误分层。
+
+### 4.5 文件读取（`tools/reader.py`）
+
+```python
+class DocumentReader:
+    def __init__(self, policy, *, offline_only: bool = False)
+    def read(self, request: ReadRequest, ctx) -> ToolResult
+```
+HTML 用 `html.parser` 抽正文段落（去脚本/样式，保留标题），JSON 直接序列化，
+纯文本原样；返回 `DocumentVersion`（`content_fingerprint=sha256(正文)`，`snapshot_path` 为空，
+`access_level` 按来源声明）。PDF 仅在检测到可选 `pypdf` 时抽文字，否则 `metadata` 层级并注明。
+
+## 5. 证据核验与决策（任务 C 拥有：`mca_harness/evidence/**`、`decision/**`）
+
+### 5.1 独立性（`evidence/independence.py`）
+
+```python
+def source_family_key(doc: DocumentVersion) -> str
+def same_event(a: DocumentVersion, b: DocumentVersion) -> bool
+def independent_source_count(claims, documents) -> int
+```
+规则：同 `source_family`、同 `content_fingerprint`、或标题+发布者高度一致（转载/镜像）视为同一原始事件；
+同一论文的预印本、索引与单位新闻不增加独立来源数；`access_level == manual_transcription`
+不计入高置信所需的两类独立来源（可计入中置信的唯一可靠来源）。
+
+### 5.2 核验器（`evidence/verifier.py`）
+
+```python
+@dataclass
+class VerifyContext:
+    run_id: str; cutoff: date; config: Config; store: Store
+    opportunity: Opportunity; entity: Entity
+    documents: Mapping[str, DocumentVersion]
+    texts: Mapping[str, str]
+
+def claim_id_for(store, run_id, opportunity_id) -> str          # next_seq -> C-...-0001
+def verify_claim(proposal: ClaimProposal, ctx: VerifyContext, *, now: str | None = None) -> ClaimDecision
+def verify_batch(proposals, ctx, *, now=None) -> list[ClaimDecision]
+def detect_conflicts(opportunity_id, claims, documents, *, run_id, now=None) -> list[Conflict]
+def claim_confidence(claim, documents, config) -> Confidence
+def qualification(opportunity, entity, claims, config) -> dict
+```
+四步核验（技术设计 §4.2）：
+1. **原文可定位**：文档存在、正文已保存、`quote` 非空且长度 ≥ `thresholds.report.min_quote_chars`、
+   规范空白后可在正文中精确命中、`locator` 非空。读取层级按 `thresholds.access_levels.anchor_caps`
+   限制可支持的档位（index/metadata≤2、abstract≤3、article_text/full_text≤5、manual_transcription≤4），
+   超出时 `R_ACCESS_LEVEL_INSUFFICIENT`；`manual_transcription` 的置信上限为中（`confidence_caps`）。
+2. **主体/单元/任务对应**：`applicable_unit` 与机会执行单元或主体单位一致；`claim_scope=="group"`
+   且 `support!="background"` 时只允许用于 `purchase.group_revenue` 等资格信息，其他维度一律
+   `R_GROUP_SCOPE_NOT_ALLOWED`；**集团口径的背景事实（`support=="background"`）可登记、不参与计分**，
+   正是技术设计要求的"作用域首先是集团披露"；判断键的 `scope` 与 `claim_scope` 必须相容。
+3. **时间**：`publish_date` 必须存在且 ≤ 截止日；按 `fact_class` 取窗口（项目/背景类 60 个月，
+   其余 36 个月）；区分 `event_date/publish_date`；未来日期拒绝。
+4. **来源与反证**：记录来源家族与独立性键；`support=rebuttal` 仅允许 0 档反证；同键正反两证并存 →
+   `detect_conflicts` 生成 `Conflict` 并把相关 claim 置 `conflict`；`R_REVIEW_REQUIRED` 用于
+   归属/口径无法判断的条目（状态 `gap`，不进评分）。
+
+**窗口事件**：`fact_class == "willingness.procurement_event"` 的判断键（`WIL-PROC-*`）只用于更新机会
+`window_status`，不参与计分；映射见 `thresholds.window_event_map`。有效性由运行时据"同机会、同一项目/标包、
+生效时间不晚于截止日"的最新已接纳事件确定；`awarded/terminated/accepted/operational` 只关闭**本机会**。
+
+窗口截止日以同一项目或标包的已核公告引文为据。较新公告中的日期优先，同日矛盾需复核。
+批次研究截止日超过有效日期时，窗口进入“截止待结果”并记录 `S_WINDOW_DEADLINE`。截止当日优先核对时刻和时区。
+
+`validated_anchor` 以 `rubric.fact_classes[fact_class].level_hint` 为准；`proposed_anchor` 不符时
+不驳回，但在 `reasons` 记 `N_ANCHOR_CLAMPED`。`fact_class` 未登记该维度 → `R_FACT_CLASS_MISMATCH`。
+集成分 4/5 需要 `device_row/device_version` 与 `config.device_table` 匹配（版本一致、行号存在），
+否则 `R_DEVICE_TABLE_REQUIRED` / `R_DEVICE_ROW_MISSING`。
+
+### 5.3 评分（`decision/scoring.py`）
+
+```python
+def aggregate_dimension(dimension, claims, config, *, device_table=None) -> DimensionScore
+def evaluate_opportunity(opportunity, claims, documents, config, *, now=None,
+                         entity=None) -> OpportunityScore
+def evaluate_run(opportunities, claims_by_opp, documents, config, *, now=None,
+                 entities=None) -> dict[str, OpportunityScore]
+def qualification_gate(opportunity, entity, claims, config) -> dict   # {"status": "pass|fail|pending", "reasons": [...], "revenue": ...}
+```
+算法（必须与 V2 §4 一致）：
+- 只使用 `status==accepted`、同机会、同维度的 claim；`conflict` 维度不可评，置信降为低。
+- 维度锚点从 5→0 依次判断，锚点 `a` 成立需：`a>=1` 时 `fact_classes` 全部有证据，
+  `any_of` 至少一个（若有），去重后 claim 数 ≥ `min_claims`；`a==0` 需 `requires_rebuttal` 且存在反证；
+  `device_table_level` 门槛按 5.2。最高成立锚点即维度分；没有任何锚点成立 → `None`（缺证）。
+- 计分：`contribution = weight * anchor / 5`；七维齐全 `s=Σ`，`coverage=1.0`，`complete=True`；
+  否则 `l=Σ已证贡献`，`u=l+Σ缺项权重`，`coverage=1-(u-l)/100`，`s=None`。
+- 机会置信：已评维度置信的最小值；存在缺项时上限为中；有冲突/禁项时低。
+- 资格：学术看 `identity_status` 或 `DIR-IDENTITY` 证据；产业看 `entity.attrs` 的营收（含
+  `revenue_cny_100m/revenue_currency/fiscal_year/revenue_scope`）或 `purchase.group_revenue` 证据，
+  门槛取 `thresholds.qualification`；不足以判断 → `pending`。
+- `evidence_digest` 为该机会 accepted claim 的 content hash；`score_id=make_id("SC", run_id, opportunity_id, evidence_digest)`。
+
+### 5.4 分档与排序（`decision/tiers.py`）
+
+```python
+def tier_for(score, opportunity, claims, config, *, cutoff=None) -> Tier
+def rank_scores(scores, opportunities, config, *, cutoff=None) -> list[OpportunityScore]
+def ordering_keys(score, config, *, opportunity=None, cutoff=None) -> tuple
+```
+顺序：先处理禁联/硬排除（`compliance.rebuttal_blocked`、`policy` 禁项、窗口 `awarded/terminated/
+accepted/operational` → 排除本机会）；资格 fail → 排除；`s is None` → 待验证；
+其余 `s>=70 且置信高/中 且无未决重大风险` → 优先；`40<=s<70` → 待验证；`s<40 且证据充分` → 排除。
+采购窗口已过期、处于截止当日或截止待结果时列待验证，硬排除优先适用。
+顺序依次为总分、置信、最近有效证据发布日、痛点分、合规风险。优先档前五项相同才比较临近截止日，最后用机会 ID 稳定显示顺序。
+无正式分者排本档末尾，`rank=None`。
+
+### 5.5 缺口（`evidence/gap.py`）
+
+```python
+def build_gaps(opportunity, score, claims, config, *, run_id) -> list[Gap]
+# score 允许为 None（首轮/部分完成时）；priority 使用本轨权重计算
+def suggested_cards(gap, config, track) -> list[str]
+def priority_for(gap, config) -> float
+```
+缺口来源：缺维度（按权重降序）、低置信、资格未决、窗口未核、未解决冲突、设备表缺失（集成 ≥4 时）、
+人工复核项。`priority` 建议 `weight * 10 + 固定维度顺序` 的确定性数值；`suggested_cards` 从
+playbook/targeted_rounds 与卡的 `judgment_keys` 里取，最多 2 张。
+
+## 6. 导入与报告（任务 D 拥有：`mca_harness/ingest.py`、`reporting/**`）
+
+### 6.1 导入（`ingest.py`）
+
+```python
+@dataclass
+class SamplingConfig:
+    enabled: bool = True; threshold: int = 100; first_check: int = 20
+    low_publicity_quota: int = 4; seed: int = 20261125
+
+@dataclass
+class IngestResult:
+    receipt: dict
+    entities: list[Entity]
+    opportunities: list[Opportunity]
+    clarify_rows: list[dict]
+    unsupported_rows: list[dict]
+    duplicate_rows: list[dict]
+    not_sampled: list[str]
+    warnings: list[str]
+
+def ingest_workbook(path, *, run: Run, config, track: str,
+                    sampling: SamplingConfig | None = None) -> IngestResult
+def ingest_text(text: str, *, run: Run, config, track: str,
+                sampling: SamplingConfig | None = None) -> IngestResult
+def detect_track(path) -> str | None   # 学术表 / 企业表 / 混合
+```
+规则：
+- 学术表识别 `材料领域院士/大杰青/大长江/大千人` 工作表（表头行含“姓名”，列含单位/研究领域/称号/来源；
+  也接受 `materials_talent_roster*.xlsx` 的单表），每人 `Entity(track=academic)`；
+  `entity_id=E-ACA-00001` 顺序号；`attrs` 保留年龄、出生年、入选年、研究方向、单位口径、主/补充来源、核验状态。
+- 企业表识别含“企业全称”表头的工作表，每行 `Entity(track=industry)`；`entity_id=E-IND-00001`；
+  `attrs` 保留主方向、细分方向、代表产品、关联方向、所在地、证券代码、
+  `revenue_cny_100m`、`revenue_currency`、`fiscal_year`、`revenue_scope`（“合并”=group，“单体”=entity）、
+  规模依据、材料进展依据。
+- 去重：学术按（规范姓名+单位）完全相同合并；产业按规范企业全称合并；
+  去重行写入 `duplicate_rows`（记录原行号）。
+- 同名不同单位且无消歧字段 → `clarify_rows`（不进有效对象，不建机会）；
+  含“供应商/合作客户/对标”等字样的工作表 → `unsupported_rows`。
+- 回执闭合：`raw_rows == valid_entities + len(duplicate_rows) + len(clarify_rows) + len(unsupported_rows)`
+  （`receipt["closure_ok"]`）。`raw_rows` 只数数据行（跳过标题/说明行）。
+- 抽样：有效对象 > `threshold` 时按 `track × 主方向` 分层、固定种子与对象 ID 排序抽取 `first_check` 个，
+  其中至少 `low_publicity_quota` 个来自“公开度低”（输入缺来源/营收/依据）的对象；
+  未抽中写 `not_sampled`（未评估）。`receipt` 记录各层总数、抽检数、未覆盖原因。
+- 机会：每个被抽中的对象建 1 条初始机会（`execution_unit` 取单位/集团名，`experiment_stage="待定位"`，
+  `opportunity_type="research_task"`，`window_status="unknown"`，
+  `opportunity_id=O-ACA-00001-01`）。待澄清对象不建机会。
+
+### 6.2 报告（`reporting/report.py`）
+
+默认发布两份 Markdown。`summary.md` 说明评估意见、主要依据、业务含义与后续推进条件。`report.md` 展开评估范围、
+执行归属、建设与采购条件、实验室需求及试点可行性。两版均以业务语言说明证据适用范围，审批和实证条件随判断列出。
+相关原文由正文链接访问，已定位的 PDF 可跳至对应页。
+发布前通过 `traceability_check` 与归档原文校验核对结论及原件，完整引文和评分依据可从 `analysis.json`、工作簿及账本回查。
+重出旧批次时，原分轨 Markdown 和 `analysis.md` 转入批次的 `.mca-report-history/`。
+
+下列技术报告函数仍按 `config/report_map.v1.json` 渲染供调用方复核的八节视图。
+
+```python
+def render_track_report(*, run: Run, receipt: dict, entities, opportunities, claims, documents,
+                        scores: dict[str, OpportunityScore], gaps, conflicts, observations, tasks,
+                        config, track: str, generated_at: str) -> str
+def render_summary(*, run, receipt, scores, config) -> str
+def traceability_check(*, scores, claims, documents, config) -> list[str]   # 返回问题列表，空=通过
+```
+输出中文 Markdown，严格八节（标题与 `config/report_map.v1.json` 一致）；每节只读传入的冻结视图；
+某节无数据时写“无／不适用”及原因；所有分数/结论必须带 `claim_id`/`document_id`；推断写“假设/待验证”；
+不得输出模型逐步推理。`traceability_check` 在渲染前运行，发现无法回溯的分数/结论要报错（`ContractError`）。
+
+### 6.3 工作簿（`reporting/workbook.py`）
+
+```python
+def export_workbook(path, *, run, receipt, entities, opportunities, claims, documents, scores,
+                    gaps, observations, tasks, config) -> str   # 返回生成的文件路径
+def export_csv_dir(dir_path, ...) -> list[str]
+```
+优先 openpyxl；缺失时退回 CSV 目录（每个工作表一个 CSV）并在返回/日志中说明。
+工作表与列按 `config/report_map.v1.json` 的 `workbook.sheets`；数值列用数字类型，
+日期用 `YYYY-MM-DD` 文本，空值留空；不得写入公式（防外部内容当公式执行）。
+
+## 7. 运行时与 CLI（Lead 拥有，供参考）
+
+- `runtime/planner.py`：`Planner` 协议 + `HeuristicPlanner`（确定性，读 `item.raw["claims"]` 与关键词规则）
+  + `LlmPlanner`（可选，OpenAI 兼容端点，环境变量 `MCA_LLM_BASE_URL/MCA_LLM_API_KEY/MCA_LLM_MODEL`）。
+- `runtime/policy.py`：权限、预算、阶段门、动作校验。
+- `runtime/runner.py`：外层阶段机（受理→归属→编排→执行→核验→缺口→冻结→报告），
+  每机会检查点、幂等、预算、停止条件、审计事件。
+- `cli.py`：`doctor / ingest / run / resume / report / export / accept / mcp-probe / fixtures`。
+
+## 8. Fixture 格式（Lead 创建公共记录；各任务自建测试夹具）
+
+`fixtures/public_events/<event_id>/`：
+
+```json
+// meta.json
+{"event_id": "PE-BTBU-2025-02-06", "source_id": "S08",
+ "url": "https://www.btbu.edu.cn/...", "publisher": "北京工商大学",
+ "title": "大型仪器设备共享中心 XRD 试运行通知", "doc_type": "facility_notice",
+ "publish_date": "2025-02-06", "event_date": "2025-02-10",
+ "access_level": "full_text", "source_family": "btbu:facility-center:xrd",
+ "language": "zh", "locator_kind": "paragraph", "fetched_at": "2026-11-25T06:00:00Z",
+ "http_status": 200, "keywords": ["北京工商大学","XRD","共享中心","试运行"],
+ "entities": [{"name": "北京工商大学", "role": "publisher"}],
+ "related_event_ids": [], "notes": "...", "claims_file": "claims.json", "text_file": "text.txt"}
+```
+`claims.json`：`[{"judgment_key":"WIL-TASK","dimension":"willingness","fact":"…","quote":"…（必须在 text.txt 中）",
+"locator":"p3","proposed_anchor":3,"applicable_unit":"北京工商大学大型仪器设备共享中心","claim_scope":"unit",
+"fact_class":"willingness.owned_task","support":"support","device_row":null,"device_version":null}]`
+
+验收场景夹具放 `fixtures/acceptance/<case>/`（任务 B/C/D 各自需要时自建，不得改动 Lead 的公共记录）。
+
+## 9. 测试要求
+
+- 每个任务提供 `tests/test_<module>.py`（unittest），覆盖：正常路径、边界、失败状态、幂等/重放（适用时）。
+- 测试必须完全离线、确定性、可重复；不得依赖时钟或随机（需要时注入固定 `now/seed`）。
+- 运行：`python -m unittest discover -s tests -v`。交付时报告各测试文件用例数。
+- 不要修改其他任务的测试文件；不要为了让测试通过而放宽契约。
+
+## 10. 完成标准
+
+- 自己范围内代码通过 `python -m compileall` 与全部相关 unittest。
+- 对外接口签名与本文件一致；异常用 `mca_harness.errors` 中的类型。
+- 在最终消息中列明：修改/新增文件、用例数、发现的契约歧义与处理、未完成项。
+
+## 11. 实现状态（交付时）
+
+本契约在实现中被完整执行，以下为交付时的偏差记录与补充约定：
+
+- **规则快照**：`app.create_run` 会把 `config/` 的 JSON 复制到 `runs/<run_id>/config_snapshot/`，
+  `_open_run` 优先加载该快照并核对 `config_digest`；后续修改 `config/` 不会改变已冻结批次的评分与报告。
+- **采购机会优先**：`HeuristicPlanner` 对 `project_ref` 非空或 `opportunity_type="procurement"`
+  的机会优先使用 Q15/Q14/Q16；窗口事件必须与 `project_ref` 匹配才关闭本机会，同机构其他标包的事件
+  记为 `background`（`N_WINDOW_UNMATCHED_SCOPE`）。
+- **预算**：`thresholds.budgets` 定为每机会 24 次请求、批次 1200 次；预算预检在执行与占用幂等键之前，
+  不足时返回 `blocked` + `P_BUDGET_EXHAUSTED`，不产生部分请求。
+- **读取层级上限**：`thresholds.access_levels.anchor_caps`（index/metadata≤2、abstract≤3、
+  article_text/full_text≤5、manual_transcription≤4）与 `confidence_caps` 已由 verifier 执行。
+- **缺口权重**：`build_gaps` 按机会所在轨道的七维权重排序补证，同权重按维度表顺序。
+- **报告**：§3.4 增加“支持/反证/背景”列；§6 按材料方向关键词映射 SC17–SC23；空节统一“无／不适用”。
+- **测试**：全仓 `python -m unittest discover -s tests -t .`，验收映射见
+  `docs/ACCEPTANCE.md`，设计条目追溯见 `docs/TRACEABILITY.md`。
+
+
+---
+
+## 10. 第二批报告产品化契约（2026-11-25）
+
+### 10.1 新增模块与接口
+| 模块 | 接口 |
+|---|---|
+| `runtime/context_budget.py` | `ContextBudget.from_config(config)`；`pack_planning_context(ctx, budget)`；`pack_reading_context(ctx, budget)`；`clip_text` / `estimate_tokens` |
+| `runtime/react.py` | `ReActPlanner(config, llm, fallback=...)`；复用 `PlanningContext/ReadingContext`；输出仍为 `ActionProposal[]` / `ClaimProposal[]`；失败回退 `HeuristicPlanner` |
+| `reporting/analysis.py` | `build_analysis(...)`、`validate_analysis(...)`、`render_analysis_markdown(analysis)`；只读视图，不访问网络/时钟 |
+| `reporting/publish.py` | `validate_report_text(...)`、`validate_summary_text(...)`、`build_journal(rows)`、`journal_jsonl(...)` |
+
+### 10.2 新增配置
+`thresholds.context`：`max_chars/max_documents/max_document_chars/max_observations/max_observation_chars/max_known_facts/max_gap_items`；
+`thresholds.agent`：`react_enabled=true（默认）/ max_actions_per_round / repair_attempts`；
+`thresholds.tool_resilience`：`max_attempts / circuit_breaker_failures`。
+
+### 10.3 新增 CLI 与报告产物
+- `mca run --react`：强制 ReAct；默认由 `thresholds.agent.react_enabled=true` 开启；`--no-react` 关闭并回退启发式；未配置模型时默认批处理自动回退，显式 `--react` 报错；
+- `mca journal --run-dir <dir> [--out path]`：导出 `run_journal.jsonl`；
+- `generate_reports` 新增：`reports/analysis.json`、`reports/analysis.md`、`reports/run_journal.jsonl`、`reports/metrics.json`；manifest 增加 `validation`（八节/证据/分析状态）。
+- `analysis.json` 的 `evidence_ids` 只能引用 accepted claims；发布前由 `validate_analysis` + `validate_report_text` 双重校验。
+
+### 10.4 失败语义
+模型输出非法 → 修复一次 → 确定性 planner；模型异常 → 直接回退；
+工具异常 → 有界重试 → 来源熔断 → 任务 failed，机会 partial；
+报告校验失败 → `ContractError`，禁止发布；日志/分析文件保留以便排查。
+
+
+### 10.5 `.env` 与 LLM 凭证
+- `mca_harness/env.py`：`parse_dotenv(text)`、`load_dotenv(path=None, override=False)`、`llm_credentials()`；
+- CLI `main()` 启动时自动加载 cwd 或仓库根 `.env`（`MCA_ENV_FILE` 可指定路径）；已存在的系统环境变量优先；
+- 仅 CLI 入口加载，测试/嵌入宿主不会自动读取本地凭证；
+- 托管 base URL 且 `MCA_LLM_API_KEY` 为空时视为不可用（默认批处理回退并审计；`MCA_LLM_ALLOW_NO_KEY=1` 或 localhost 例外）；
+- `.env` 已加入 `.gitignore`；模板 `.env.example`；`doctor.llm` 只报告 base/model/key 是否设置，不回显 Key。
+
+
+### 11. 事件与终端进度契约（第三批）
+
+- `mca_harness/events.py`
+  - `EventType(str, Enum)`：固定事件名；`EventType.coerce(value)` 未知名称抛 `ValueError`；
+  - `Event`：frozen dataclass，字段 `event_id/run_id/stage/event_type/payload/created_at/opportunity_id/task_id`；
+  - `EventBus.subscribe(handler)->unsubscribe`、`publish(Event|Mapping)->Event`、`close()`；消费者异常隔离。
+- `mca_harness/printer.py`
+  - `StdoutPrinter(bus, stream=None, include_all=False)`；后台线程 + 有界队列；
+  - `format_event(event)->str` 为纯格式化，便于单测/复用；不输出 prompt/CoT/凭证。
+- `Store.log_event(run_id, stage, event_type, payload, ...)`
+  - `event_type` 必须是 `EventType` 或其字符串值；先写 audit 表，再发布到 `store.event_bus`；
+  - 外部观察者失败不得影响持久化/研究循环。
+- `app.run_batch(..., event_bus=None)`：可注入事件总线；CLI 的 `--progress` 创建/挂载 Printer。
+- 新增事件：`MODEL_CALL_STARTED/FINISHED`、`TOOL_CALL_STARTED`。
+- 依赖取舍：核心运行时仍 stdlib-only；不引入 Pydantic 作为事件总线依赖；如后续增加 HTTP/SSE
+  接口，可在传输层用 Pydantic 校验同一 `EventType`/Event payload。
+
+
+### 12. 异步运行时/取消/能力声明契约（第四批）
+
+- `runtime/async_runtime.py`
+  - `CancellationToken.cancel(reason)` / `.cancelled` / `.check()`；
+  - `RunCancelled(reason)`：宿主取消，区别于工具错误；
+  - `AsyncRuntime.start/close/submit(coro,timeout,token)/run(...)`：后台 loop，同步调用方轮询取消。
+- `tools/async_http.py`
+  - `AsyncHttpClient.post_json/get/request`；超时、token、`on_chunk` 回调、响应大小上限；
+  - 错误：`AsyncHttpError(status/url/body)`、`TimeoutError`、`RunCancelled`；
+  - 不支持代理/重定向/HTTP2，调用方不得假设。
+- `runtime/planner.py`
+  - `LlmConfig` 从环境变量读取 `MCA_LLM_TIMEOUT / MAX_TOKENS / TEMPERATURE / TOP_P / MAX_RESPONSE_BYTES`；
+  - `_chat` payload 固定 `stream=false`，带 `max_tokens/temperature` 与可选 `top_p`；
+  - `llm-benchmark`：`probe_models(config, models, runs)` 按合法 JSON 的中位延迟推荐最快模型；
+  - `LlmPlanner.set_model_call_hook(hook)`：每次真实 `_chat` 前调用；hook 抛 `ModelBudgetExceeded` 时不回退；
+  - 模型调用预算必须按真实 HTTP 调用计，不得按轮次估算；`LlmPlanner._chat` 使用 AsyncRuntime，保留同步签名便于测试；
+  - `close()` 关闭后台 loop；`cancel(reason)` 取消当前调用；
+  - `RunCancelled` 必须向上传播，禁止被 fallback 吞掉。
+- `runtime/runner.py`
+  - `ResearchRunner(cancel_token=...)`；批次/机会/任务/读取边界检查；停止码 `S_CANCELLED`；
+  - 已提交观察/证据/事务不回滚；取消事件 `run_cancelled/model_call_cancelled`。
+- `tools/connectors/base.py`
+  - 能力字段：`transport`（sync/async）、`cancellable`、`supports_stream`、`timeout`；
+  - 注册表 `capability_snapshot()` 与 `Run.tool_capability_snapshot["runtime"]` 必须真实反映。
+- `app.doctor().llm`：`transport=async_stdlib`、`cancellable=true`、`supports_stream=false`、timeout。

@@ -1,0 +1,23 @@
+{
+  "event_id": "PE-MOCK-BTBU-XRD-2025-01-10",
+  "source_id": "S08",
+  "url": "https://www.btbu.edu.cn/mock/xrd-notice.html",
+  "publisher": "北京工商大学",
+  "title": "大型仪器设备共享中心XRD试运行通知",
+  "doc_type": "facility_notice",
+  "publish_date": "2025-01-10",
+  "event_date": "2025-01-15",
+  "access_level": "full_text",
+  "source_family": "btbu:facility-center:xrd-trial",
+  "language": "zh",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T07:00:00Z",
+  "http_status": 200,
+  "keywords": ["北京工商大学", "XRD", "X射线衍射", "共享中心", "试运行", "送样", "预约"],
+  "entities": [{"name": "北京工商大学", "role": "publisher", "track": "academic"}],
+  "related_event_ids": [],
+  "notes": "测试夹具：预约规则只证明规则存在，不能证明实际积压。",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 220
+}

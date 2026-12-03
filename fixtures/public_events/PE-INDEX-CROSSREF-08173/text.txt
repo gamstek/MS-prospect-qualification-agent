@@ -1,0 +1,8 @@
+索引记录：Crossref（source S04）
+标题：Autonomous mobile robots for exploratory synthetic chemistry
+DOI：10.1038/s41586-024-08173-7
+类型：journal-article
+出版日：[[2024, 11, 6]]
+作者数：12
+期刊：Nature
+出版社：Springer Science and Business Media LLC

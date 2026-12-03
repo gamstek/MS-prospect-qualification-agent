@@ -1,0 +1,38 @@
+{
+  "event_id": "PE-CCGP-2026-06-24",
+  "annotated_at": "2026-11-25",
+  "annotation_method": "offline_replay_reading",
+  "note": "候选事实由离线回放阅读步骤标注；核验器仍会逐项检查原文、主体、时间窗与独立性。",
+  "claims": [
+    {
+      "judgment_key": "WIL-PROC-AWARDED",
+      "dimension": "willingness",
+      "fact": "项目编号 OITC-G260571611 的高通量自动化 X 射线衍射仪采购项目为第二次招标，已发布中标公告，金额 120 万元；该机会的原新购窗口由此关闭，公告未载明验收状态。",
+      "quote": "项目编号：OITC-G260571611。\n采购阶段：第二次招标的中标结果公告。\n金额：120 万元。",
+      "locator": "p1",
+      "proposed_anchor": null,
+      "applicable_unit": "中国科学院物理研究所",
+      "claim_scope": "unit",
+      "fact_class": "willingness.procurement_event",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "只关闭该标包的原新购机会；独立改造或服务公告须另建机会。转录夹具，置信上限为中。"
+    },
+    {
+      "judgment_key": "WIL-PROC-AWARDED",
+      "dimension": "willingness",
+      "fact": "公告类型为中标公告，发布日期 2026-06-24。",
+      "quote": "公告类型：中标公告。",
+      "locator": "p1",
+      "proposed_anchor": null,
+      "applicable_unit": "中国科学院物理研究所",
+      "claim_scope": "unit",
+      "fact_class": "willingness.procurement_event",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "与上一条同源，仅作事件类型补证。"
+    }
+  ]
+}

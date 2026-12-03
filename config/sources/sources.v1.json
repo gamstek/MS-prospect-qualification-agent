@@ -1,0 +1,1271 @@
+{
+  "version": "2.14.2",
+  "sources": [
+    {
+      "source_id": "S01",
+      "name": "ORCID",
+      "url": "https://orcid.org/",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "person",
+          "orcid"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "ORCID"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} {unit} ORCID"
+      },
+      "doc_types": [
+        "other"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S02",
+      "name": "ROR 机构注册表",
+      "url": "https://ror.org/registry",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "institution",
+          "ror"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "ROR"
+        ],
+        "search_mode": "open",
+        "query_template": "{unit} ROR 机构"
+      },
+      "doc_types": [
+        "other"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S03",
+      "name": "OpenAlex 检索说明",
+      "url": "https://api.openalex.org/works",
+      "connector": "openalex",
+      "access": "api",
+      "access_level": "abstract",
+      "supports": {
+        "entities": [
+          "work",
+          "author",
+          "institution"
+        ],
+        "filters": [
+          "from_publication_date",
+          "publication_year",
+          "type",
+          "open_access.is_oa"
+        ],
+        "pagination": "cursor",
+        "fields": [
+          "doi",
+          "title",
+          "abstract",
+          "authorships",
+          "publication_date",
+          "type",
+          "primary_location"
+        ],
+        "per_source_limit": 100
+      },
+      "doc_types": [
+        "paper"
+      ],
+      "enabled_by_default": true,
+      "notes": "已适配且默认启用；自动访问须遵守 OpenAlex 条款与速率（建议带 mailto 进入 polite pool），摘要由 abstract_inverted_index 重建，全文链接与许可需另核，单源每批上限 100。"
+    },
+    {
+      "source_id": "S04",
+      "name": "Crossref REST 元数据",
+      "url": "https://api.crossref.org/works",
+      "connector": "crossref",
+      "access": "api",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "work",
+          "doi"
+        ],
+        "filters": [
+          "from-pub-date",
+          "until-pub-date",
+          "type",
+          "has-abstract"
+        ],
+        "pagination": "page",
+        "fields": [
+          "doi",
+          "title",
+          "author",
+          "abstract",
+          "published",
+          "container-title",
+          "type"
+        ],
+        "per_source_limit": 100
+      },
+      "doc_types": [
+        "paper"
+      ],
+      "enabled_by_default": true,
+      "notes": "已适配且默认启用；自动访问须设置可识别 UA 与 mailto，rows 上限 1000 而本批每源不超过 100；摘要仅在登记时存在，日期过滤用 from-pub-date。"
+    },
+    {
+      "source_id": "S05",
+      "name": "国家自然科学基金委公开项目查询说明",
+      "url": "https://www.nsfc.gov.cn/p1/2961/2962/3648/cx.html",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "grant_review_paths": {"hgjz.cip.com.cn": ["/CN/abstract/abstract", "/CN/article/"]},
+        "grant_review_doi_prefixes": {"hgjz.cip.com.cn": ["10.16085/j.issn.1000-6613."]},
+        "entities": [
+          "project",
+          "person",
+          "institution"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "国家自然科学基金"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} {unit} 国家自然科学基金 项目"
+      },
+      "doc_types": [
+        "project_record"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S07",
+      "name": "大型科研仪器国家网络管理平台使用指南",
+      "url": "https://mpi.ecnu.edu.cn/26/85/c18919a599685/page.htm",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "facility",
+          "equipment",
+          "institution"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "大型科研仪器"
+        ],
+        "search_mode": "open",
+        "query_template": "{unit} 大型科研仪器 共享 预约"
+      },
+      "doc_types": [
+        "facility_notice",
+        "other"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S08",
+      "name": "高校公共共享仪器设备目录",
+      "url": "https://api.bocha.cn/v1/web-search",
+      "connector": "shared_instrument",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "facility",
+          "equipment",
+          "institution"
+        ],
+        "filters": [
+          "instrument_terms"
+        ],
+        "pagination": "none",
+        "fields": [
+          "instrument_name",
+          "instrument_model",
+          "catalog_institution",
+          "facility_scope"
+        ],
+        "per_source_limit": 8,
+        "discover_official": true
+      },
+      "doc_types": [
+        "facility_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "按高校和设备检索公开共享平台，从官网页面确认发布单位并沿可见链接查仪器详情。目录项证明设备登记，运行、排队和采购分别回原件核查。"
+    },
+    {
+      "source_id": "S09",
+      "name": "中国政府采购网采购意向",
+      "url": "https://cgyx.ccgp.gov.cn/cgyx/pub/projSearch",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "buyer",
+          "project"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "采购意向"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} 采购意向"
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S10",
+      "name": "全国公共资源交易平台",
+      "url": "https://www.ggzy.gov.cn/deal/dealList.html",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "buyer",
+          "project",
+          "lot"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "中标",
+          "采购公告"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} {project_ref} 中标 采购公告"
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S11",
+      "name": "巨潮资讯上市公司公告",
+      "url": "https://www.cninfo.com.cn/",
+      "connector": "cninfo",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "issuer",
+          "legal_entity",
+          "subsidiary"
+        ],
+        "filters": [
+          "stock_code",
+          "cutoff_date"
+        ],
+        "pagination": "first_page",
+        "fields": [
+          "title",
+          "adjunctUrl",
+          "secCode"
+        ],
+        "per_source_limit": 20
+      },
+      "doc_types": [
+        "annual_report",
+        "news"
+      ],
+      "enabled_by_default": true,
+      "notes": "使用巨潮公开披露检索定位年报与公告 PDF，读取原件核财年、币种与合并口径。"
+    },
+    {
+      "source_id": "S14",
+      "name": "WIPO PATENTSCOPE",
+      "url": "https://www.wipo.int/en/web/patentscope",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "assignee",
+          "patent"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "专利",
+          "实施例"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} 专利 实施例"
+      },
+      "doc_types": [
+        "patent"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S15",
+      "name": "欧洲专利局专利族定义",
+      "url": "https://www.epo.org/en/searching-for-patents/helpful-resources/first-time-here/patent-families",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "patent_family",
+          "patent"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "专利族"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} 专利族 同族"
+      },
+      "doc_types": [
+        "patent"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S16",
+      "name": "企业官方招聘（宁德时代入口示例）",
+      "url": "https://talent.catl.com/social-recruitment/catlhr/96144/",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "job",
+          "site",
+          "company"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "招聘",
+          "实验室自动化"
+        ],
+        "search_mode": "open",
+        "query_template": "{unit} 招聘 实验室自动化 LIMS"
+      },
+      "doc_types": [
+        "job_post"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S18",
+      "name": "国家标准全文公开系统",
+      "url": "https://openstd.samr.gov.cn/bzgk/gb/",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "standard"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "国家标准"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} 国家标准"
+      },
+      "doc_types": [
+        "standard"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S19",
+      "name": "生态环境部环境影响评价公众参与办法",
+      "url": "https://www.mee.gov.cn/gzk/gz/202112/t20211211_963803.shtml",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "project",
+          "site"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "环境影响评价"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} 环境影响评价 公示"
+      },
+      "doc_types": [
+        "other",
+        "project_record"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S20",
+      "name": "欧委会 CORDIS Projects & results",
+      "url": "https://cordis.europa.eu/projects",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "project",
+          "participant",
+          "organisation"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "CORDIS"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} CORDIS project"
+      },
+      "doc_types": [
+        "project_record"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S21",
+      "name": "欧委会 TED 采购公告说明",
+      "url": "https://single-market-economy.ec.europa.eu/single-market/public-procurement/digital-procurement/tenders-electronic-daily_en",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "buyer",
+          "lot",
+          "contract"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "TED"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} TED tender"
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S22",
+      "name": "NSF Award Search",
+      "url": "https://www.nsf.gov/funding/award-search",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "project",
+          "award",
+          "institution"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "NSF"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} NSF award"
+      },
+      "doc_types": [
+        "project_record"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S24",
+      "name": "美国 SEC EDGAR",
+      "url": "https://www.sec.gov/search-filings",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "issuer",
+          "filing",
+          "subsidiary"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "10-K"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} 10-K annual report"
+      },
+      "doc_types": [
+        "annual_report"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S25",
+      "name": "Zenodo DOI 版本说明",
+      "url": "https://support.zenodo.org/help/en-gb/1-upload-deposit/97-what-is-doi-versioning",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "dataset",
+          "software",
+          "work",
+          "doi"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "Zenodo"
+        ],
+        "search_mode": "open",
+        "query_template": "{name} Zenodo dataset"
+      },
+      "doc_types": [
+        "paper",
+        "other"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S27",
+      "name": "SiLA 官方标准",
+      "url": "https://sila-standard.com/standards/",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "interface",
+          "standard"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "SiLA"
+        ],
+        "search_mode": "open"
+      },
+      "doc_types": [
+        "standard"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S28",
+      "name": "OPC Foundation 的 OPC UA LADS",
+      "url": "https://opcfoundation.org/markets-collaboration/lads/",
+      "connector": "web_discovery",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "interface",
+          "standard"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 8,
+        "query_hints": [
+          "OPC UA"
+        ],
+        "search_mode": "open"
+      },
+      "doc_types": [
+        "standard"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查全网发现（原文域优先）：按对象名/单位与来源词检索，宿主自动读取命中页正文并由阅读角色抽取候选事实；命中的登记域优先排序，非登记域只作替代线索。缺少 BOCHA_API_KEY 时记为 blocked，不转人工。"
+    },
+    {
+      "source_id": "S29",
+      "name": "博查中文网页搜索",
+      "url": "https://api.bocha.cn/v1/web-search",
+      "connector": "bocha",
+      "access": "api",
+      "access_level": "metadata",
+      "supports": {
+        "grant_regional_publishers": {
+          "ordos": "ordos.gov.cn",
+          "inner_mongolia": "nmg.gov.cn"
+        },
+        "entities": [
+          "web_page"
+        ],
+        "filters": [
+          "freshness",
+          "count"
+        ],
+        "pagination": "none",
+        "fields": [
+          "title",
+          "url",
+          "snippet",
+          "published_at",
+          "site"
+        ],
+        "per_source_limit": 50
+      },
+      "doc_types": [
+        "other"
+      ],
+      "enabled_by_default": true,
+      "notes": "博查中文网页/公告发现；摘要仅作线索，证据必须回到原文或附件；无 BOCHA_API_KEY 时 blocked，不伪造结果。"
+    },
+    {
+      "source_id": "S33",
+      "name": "高校院系官方师资与项目目录",
+      "url": "https://api.bocha.cn/v1/web-search",
+      "connector": "institution_directory",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "author"
+        ],
+        "fields": [
+          "title",
+          "url",
+          "snippet"
+        ],
+        "per_source_limit": 8,
+        "discover_official": true
+      },
+      "doc_types": [
+        "news",
+        "facility_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "按姓名与单位自动发现官网师资、项目和实验室页面，从官网原件确认发布单位，以姓名或同项目负责人记录定位。目录和搜索结果的日期不转给候选原件。"
+    },
+    {
+      "source_id": "S31",
+      "name": "Google Scholar（paper-search MCP）",
+      "url": "https://scholar.google.com/",
+      "connector": "paper_mcp",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "work",
+          "author"
+        ],
+        "fields": [
+          "title",
+          "authors",
+          "doi",
+          "url"
+        ],
+        "per_source_limit": 5
+      },
+      "doc_types": [
+        "paper"
+      ],
+      "enabled_by_default": true,
+      "notes": "通过本机 MCP 的 google_scholar 来源发现论文。检索时标注出处，读原件时检查出版信息和主体归属。"
+    },
+    {
+      "source_id": "S32",
+      "name": "arXiv（paper-search MCP）",
+      "url": "https://arxiv.org/",
+      "connector": "paper_mcp",
+      "access": "api",
+      "access_level": "abstract",
+      "supports": {
+        "entities": [
+          "work",
+          "author"
+        ],
+        "fields": [
+          "title",
+          "authors",
+          "abstract",
+          "doi",
+          "url",
+          "published_date"
+        ],
+        "per_source_limit": 8
+      },
+      "doc_types": [
+        "paper"
+      ],
+      "enabled_by_default": true,
+      "notes": "通过本机 MCP 查询 arXiv 预印本，原件回读确认摘要、作者、公开日和分析所需的证据等级。"
+    },
+    {
+      "source_id": "S36",
+      "name": "集团公司官网执行单元和项目新闻",
+      "url": "https://www.nonfemet.com/info/search",
+      "connector": "company_site_directory",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "company",
+          "execution_unit"
+        ],
+        "fields": [
+          "title",
+          "url",
+          "execution_unit"
+        ],
+        "per_source_limit": 10,
+        "companies": [
+          {
+            "name": "深圳市中金岭南有色金属股份有限公司",
+            "aliases": [
+              "中金岭南"
+            ],
+            "search_url": "https://www.nonfemet.com/info/search",
+            "article_path": "/info/[0-9]+",
+            "units": [
+              {
+                "name": "韶关冶炼厂",
+                "aliases": [
+                  "韶冶厂"
+                ],
+                "keyword": "中试",
+                "scoped_keyword": "韶关冶炼厂",
+                "title_terms": [
+                  "中试",
+                  "检化验",
+                  "建设",
+                  "验收",
+                  "开工"
+                ],
+                "excluded_title_terms": [
+                  "丹霞冶炼厂",
+                  "丹冶厂"
+                ]
+              },
+              {
+                "name": "凡口铅锌矿",
+                "aliases": [
+                  "凡口矿"
+                ],
+                "keyword": "凡口矿",
+                "scoped_keyword": "凡口矿",
+                "extra_keywords": [
+                  "智能矿山"
+                ],
+                "title_terms": [
+                  "质控",
+                  "首季",
+                  "自动化",
+                  "数字化",
+                  "智能化",
+                  "智能矿山"
+                ],
+                "excluded_title_terms": [
+                  "广西矿业",
+                  "高级研修班",
+                  "会见"
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "doc_types": [
+        "news"
+      ],
+      "enabled_by_default": true,
+      "notes": "公司官网按登记主题和执行单元找实际报道原件，保留站内搜索入口。执行单元是否归属、建设和资质时效以正文为准。"
+    },
+    {
+      "source_id": "S34",
+      "name": "广东招标采购网公开公告",
+      "url": "https://gdzbcg.com.cn/list.php",
+      "connector": "procurement_publisher",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "buyer",
+          "opportunity"
+        ],
+        "filters": [
+          "project_ref"
+        ],
+        "fields": [
+          "title",
+          "url"
+        ],
+        "per_source_limit": 10
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "按采购人和同标的搜索发布方公开列表。列表提示不作为采购窗口；受限正文记人工补证。"
+    },
+    {
+      "source_id": "S35",
+      "name": "诚E招电子采购交易平台公开公告索引",
+      "url": "https://www.chengezhao.com/cms/search.json",
+      "connector": "chengezhao_procurement",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "buyer",
+          "opportunity"
+        ],
+        "filters": [
+          "project_ref"
+        ],
+        "fields": [
+          "title",
+          "url"
+        ],
+        "per_source_limit": 10
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "公开索引只提供标题和链接。采购人、项目编号、金额及窗口以公告正文核实。"
+    },
+    {
+      "source_id": "S37",
+      "name": "广东省公共资源交易平台公开工程建设公告",
+      "url": "https://ygp.gdzwfw.gov.cn/ggzy-portal/",
+      "connector": "guangdong_public_trading",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "buyer",
+          "opportunity"
+        ],
+        "filters": [
+          "project_ref",
+          "project_title",
+          "procurement_notice_date",
+          "project_origin_date",
+          "trade_classify",
+          "trade_site_code"
+        ],
+        "fields": [
+          "title",
+          "url",
+          "published_date"
+        ],
+        "per_source_limit": 10
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "按工程题名、交易项目号、执行单位或采购人查询广东交易公开公告。默认检索近期；确切公开日可追同项目招标、结果及合同。"
+    },
+    {
+      "source_id": "S38",
+      "name": "北京市科委公开立项公告检索",
+      "url": "https://kw.beijing.gov.cn/so/seek-app-api/search",
+      "connector": "grant_directory",
+      "access": "public_web",
+      "access_level": "metadata",
+      "supports": {
+        "entities": [
+          "project"
+        ],
+        "filters": [
+          "project_title",
+          "grant_program",
+          "award_year",
+          "author_name",
+          "institution",
+          "origin_document_id"
+        ],
+        "fields": [
+          "title",
+          "url"
+        ],
+        "per_source_limit": 20
+      },
+      "doc_types": [
+        "project_record"
+      ],
+      "enabled_by_default": true,
+      "notes": "以已读原件上的课题题名和资助类别查询公开立项清单，按原件同一表行复核负责人、承担单位、经费和期限。"
+    },
+    {
+      "source_id": "S39",
+      "name": "Europe PMC 开放论文方法与结果原件",
+      "url": "https://www.ebi.ac.uk/europepmc/webservices/rest",
+      "connector": "open_paper_methods",
+      "access": "public_web",
+      "access_level": "full_text",
+      "supports": {
+        "entities": [
+          "paper"
+        ],
+        "filters": [
+          "doi",
+          "pmcid"
+        ],
+        "fields": [
+          "title",
+          "url",
+          "methods",
+          "results"
+        ],
+        "per_source_limit": 1
+      },
+      "doc_types": [
+        "paper"
+      ],
+      "enabled_by_default": true,
+      "notes": "按已发现的 DOI 或 PMCID 查询公开开放 XML。核对标识和原始发表日，保存可定位的方法与结果；无开放正文时保留缺口。"
+    },
+    {
+      "source_id": "S40",
+      "name": "实验室和质检运行公开原件",
+      "url": "https://api.bocha.cn/v1/web-search",
+      "connector": "lab_operations",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "facility",
+          "institution",
+          "opportunity"
+        ],
+        "fields": [
+          "title",
+          "url",
+          "sample_workflow",
+          "instrument_status"
+        ],
+        "per_source_limit": 10
+      },
+      "doc_types": [
+        "facility_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "通过已登记网页发现接口定位官方送样、仪器状态和实验室运行原件。同校共享条件、制度及模板留作背景，需关联同一课题组或执行基地才能评估实际运行。"
+    },
+    {
+      "source_id": "S41",
+      "name": "同一项目验收、运行与披露原件追溯",
+      "url": "https://api.bocha.cn/v1/web-search",
+      "connector": "project_trace",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "project",
+          "execution_unit"
+        ],
+        "fields": [
+          "title",
+          "url",
+          "project_stage"
+        ],
+        "per_source_limit": 10
+      },
+      "doc_types": [
+        "project_record"
+      ],
+      "enabled_by_default": true,
+      "notes": "只从已读预算行或基地项目原件启动精确追证。官方归档索引只作发现，重新核对原文项目和主体，分开制造、环评验收、募资结项、计量和运行。"
+    },
+    {
+      "source_id": "S43",
+      "name": "地方科研项目与校地共建原件",
+      "url": "https://www.gov.cn/",
+      "connector": "regional_projects",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "project",
+          "research_platform"
+        ],
+        "fields": [
+          "approval",
+          "partnership",
+          "funding",
+          "procurement"
+        ],
+        "per_source_limit": 18
+      },
+      "doc_types": [
+        "project_record",
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "分查地方批复或正式重点名单、共建、具名拨款和采购，须回读正式发布方原件。"
+    },
+    {
+      "source_id": "S42",
+      "name": "中国建材集团公开招采公告",
+      "url": "https://c.cnbm.com.cn/cnbm-portal-view/",
+      "connector": "cnbm_procurement",
+      "access": "public_web",
+      "access_level": "article_text",
+      "supports": {
+        "entities": [
+          "buyer",
+          "procurement_lot"
+        ],
+        "fields": [
+          "notice_id",
+          "buyer",
+          "project_ref",
+          "bid_ref",
+          "deadline"
+        ],
+        "per_source_limit": 10
+      },
+      "doc_types": [
+        "procurement_notice"
+      ],
+      "enabled_by_default": true,
+      "notes": "由已核公司或子公司法人查找招采原件，公开列表和公告正文核对编号、法人及时间。法人的独立采购保留为独立标包。"
+    }
+  ]
+}

@@ -1,0 +1,43 @@
+{
+  "event_id": "PE-INDEX-CROSSREF-08173",
+  "source_id": "S04",
+  "url": "https://api.crossref.org/works/10.1038/s41586-024-08173-7",
+  "publisher": "Crossref",
+  "title": "Crossref metadata record for the Liverpool modular robotic workflow paper",
+  "doc_type": "paper",
+  "publish_date": "2024-11-06",
+  "event_date": "2024-11-06",
+  "access_level": "metadata",
+  "source_family": "doi:10.1038/s41586-024-08173-7",
+  "language": "en",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:42:06Z",
+  "http_status": 200,
+  "content_type": "application/json",
+  "raw_sha256": "620b2be1e0c3eed8282e6d1686aa288bf9b8168fe589a2b6b4a5f8f145ce162c",
+  "raw_file": "raw/response.json",
+  "keywords": [
+    "modular robotic",
+    "Liverpool",
+    "crossref",
+    "10.1038/s41586-024-08173-7"
+  ],
+  "entities": [
+    {
+      "name": "University of Liverpool",
+      "role": "indexed_affiliation",
+      "track": "academic"
+    }
+  ],
+  "related_event_ids": [
+    "PE-NATURE-2024-11-06",
+    "PE-LIVERPOOL-2024-11-06",
+    "PE-INDEX-OPENALEX-08173"
+  ],
+  "notes": "同一 DOI 的第二个索引入口：只保留入口与原始事件，不增加独立来源数。",
+  "transcription_note": "",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 220
+}

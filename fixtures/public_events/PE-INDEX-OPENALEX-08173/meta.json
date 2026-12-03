@@ -1,0 +1,43 @@
+{
+  "event_id": "PE-INDEX-OPENALEX-08173",
+  "source_id": "S03",
+  "url": "https://api.openalex.org/works/https://doi.org/10.1038/s41586-024-08173-7",
+  "publisher": "OpenAlex",
+  "title": "OpenAlex index record for the Liverpool modular robotic workflow paper",
+  "doc_type": "paper",
+  "publish_date": "2024-11-06",
+  "event_date": "2024-11-06",
+  "access_level": "index",
+  "source_family": "doi:10.1038/s41586-024-08173-7",
+  "language": "en",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:42:04Z",
+  "http_status": 200,
+  "content_type": "application/json",
+  "raw_sha256": "9217f6e63422debe4cb64316753e2c8b8b95066e65dd9bc28bba70c34f1f1b0f",
+  "raw_file": "raw/response.json",
+  "keywords": [
+    "modular robotic",
+    "Liverpool",
+    "openalex",
+    "10.1038/s41586-024-08173-7"
+  ],
+  "entities": [
+    {
+      "name": "University of Liverpool",
+      "role": "indexed_affiliation",
+      "track": "academic"
+    }
+  ],
+  "related_event_ids": [
+    "PE-NATURE-2024-11-06",
+    "PE-LIVERPOOL-2024-11-06",
+    "PE-INDEX-CROSSREF-08173"
+  ],
+  "notes": "同一 DOI 的第二个索引入口：只保留入口与原始事件，不增加独立来源数。",
+  "transcription_note": "",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 198
+}

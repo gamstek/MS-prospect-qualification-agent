@@ -1,0 +1,36 @@
+{
+  "event_id": "PE-MOCK-BTBU-XRD-2025-01-10",
+  "annotated_at": "2026-11-25",
+  "claims": [
+    {
+      "judgment_key": "PAIN-RULE-ONLY",
+      "dimension": "pain",
+      "fact": "通知规定送样须至少提前3天预约；只证明规则存在，不能当作实际积压。",
+      "quote": "送样请至少提前3天预约，并说明测试条件及内容。",
+      "locator": "p2",
+      "proposed_anchor": 1,
+      "applicable_unit": "北京工商大学大型仪器设备共享中心",
+      "claim_scope": "unit",
+      "fact_class": "pain.claim_only",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "预约规则≠积压。"
+    },
+    {
+      "judgment_key": "DIR-PARTIAL",
+      "dimension": "direction",
+      "fact": "共享中心提供 X 射线衍射测试服务，支持多晶衍射与材料特性分析。",
+      "quote": "支持多晶衍射与材料特性分析",
+      "locator": "p2",
+      "proposed_anchor": 2,
+      "applicable_unit": "北京工商大学大型仪器设备共享中心",
+      "claim_scope": "unit",
+      "fact_class": "direction.partial",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": ""
+    }
+  ]
+}

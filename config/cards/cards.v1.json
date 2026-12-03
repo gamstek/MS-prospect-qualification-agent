@@ -1,0 +1,1410 @@
+{
+  "version": "2.12.0",
+  "cards": [
+    {
+      "card_id": "Q01",
+      "task": "身份与别名",
+      "track": "both",
+      "source_ids": [
+        "S33",
+        "S01",
+        "S02",
+        "S29"
+      ],
+      "query_templates": {
+        "zh": "“{name}” “{legal_name}” “{unit}” 任职／更名／研发中心",
+        "en": "{name} + {legal_name} + {unit} + affiliation"
+      },
+      "expected_facts": [
+        "规范姓名或企业全称",
+        "当前任职单位与兼职单位",
+        "曾用名与工商登记名称",
+        "官方主页或机构登记标识"
+      ],
+      "misjudgments": [
+        "同名不同地",
+        "曾用名",
+        "兼职",
+        "工商主体变动"
+      ],
+      "judgment_keys": [
+        "DIR-IDENTITY",
+        "DIR-MENTION"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 1,
+      "max_results": 10,
+      "target_gap": "确定对象规范身份与别名，绑定可核的任职或法人归属。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.primary_unit"
+      ]
+    },
+    {
+      "card_id": "Q02",
+      "task": "机制与实物边界",
+      "track": "academic",
+      "source_ids": [
+        "S03",
+        "S04",
+        "S31",
+        "S32",
+        "S39"
+      ],
+      "query_templates": {
+        "zh": "“{name}” {material} 高通量／组合材料／材料基因组／主动学习",
+        "en": "{name} + {material} + (high-throughput screening OR combinatorial library OR active learning)"
+      },
+      "expected_facts": [
+        "实际实验承担方",
+        "独立实物样品数与批次",
+        "仪器归属与设备致谢",
+        "模拟、计算与外协测试的边界"
+      ],
+      "misjudgments": [
+        "模拟",
+        "DFT",
+        "虚拟筛选",
+        "外部代测"
+      ],
+      "judgment_keys": [
+        "DIR-PARTIAL",
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 15,
+      "target_gap": "确认论文所述工作是实测还是模拟，以及实物样品与仪器归属。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q03",
+      "task": "高通量合成到表征",
+      "track": "academic",
+      "source_ids": [
+        "S03",
+        "S04",
+        "S08",
+        "S29"
+      ],
+      "source_queries": {
+        "S29": "“{name}” {unit} {material} 样品制备 表征 测试记录"
+      },
+      "query_templates": {
+        "zh": "“{unit}” {sample} 自动进样／制样／批次／表征／谱图",
+        "en": "{unit} + {sample} + (sample preparation OR autosampler OR characterization)"
+      },
+      "expected_facts": [
+        "样品制备与进样方式",
+        "表征通道与谱图归属",
+        "批次规模与样品编号",
+        "从合成到表征的衔接环节及各环节实际承担方",
+        "课题组或共享平台原件记载的样品流转、重复次数和数据归档"
+      ],
+      "misjudgments": [
+        "仪器归属",
+        "共享中心致谢",
+        "第三方测试"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-BOTTLENECK",
+        "PAIN-PARTIAL-METRIC"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 15,
+      "target_gap": "确认从高通量合成到表征的实际链路与批次规模。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.primary_unit",
+        "entity.attrs.sample"
+      ]
+    },
+    {
+      "card_id": "Q04",
+      "task": "共享仪器与排期",
+      "track": "both",
+      "source_ids": [
+        "S08",
+        "S40",
+        "S33",
+        "S07"
+      ],
+      "query_templates": {
+        "zh": "“{unit}” “{instrument}” 预约／送样／收费／停机／试运行",
+        "en": "{site} + {instrument} + (booking OR service turnaround OR downtime)"
+      },
+      "expected_facts": [
+        "共享平台管理主体与地点",
+        "预约、送样与收费规则",
+        "停机、维保与试运行记录",
+        "课题组可归属的设备费及采购原件",
+        "实际周转时间或排队线索"
+      ],
+      "misjudgments": [
+        "预约提前量",
+        "节假日停机",
+        "已添置新机"
+      ],
+      "judgment_keys": [
+        "PAIN-RULE-ONLY",
+        "PAIN-PARTIAL-METRIC",
+        "PAIN-BOTTLENECK",
+        "PAIN-QUANT-HINT",
+        "AUT-IN-USE",
+        "AUT-TRACE-HINT"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 1,
+      "max_results": 10,
+      "target_gap": "确认共享仪器的管理主体、预约规则与实际周转情况。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.primary_unit",
+        "entity.attrs.instrument"
+      ]
+    },
+    {
+      "card_id": "Q05",
+      "task": "科研项目、地方资助与校地共建平台",
+      "track": "academic",
+      "source_ids": [
+        "S33",
+        "S38",
+        "S43",
+        "S05",
+        "S29"
+      ],
+      "query_templates": {
+        "zh": "{project_ref} 科研项目 省市区县 立项 校地共建 专项拨款 设备采购",
+        "en": "{project_ref} research project grant award budget"
+      },
+      "expected_facts": [
+        "正式立项或重点项目名单、承建与共建单位",
+        "课题任务与建设期",
+        "核定专项拨款、出资层级和同平台设备采购窗口",
+        "结题成果与资金用途"
+      ],
+      "misjudgments": [
+        "征求指南",
+        "拟立项",
+        "项目结题",
+        "经费调剂"
+      ],
+      "judgment_keys": [
+        "PUR-PROJECT-FUND",
+        "PUR-UNIT-FUND",
+        "PUR-AMOUNT-OWNER",
+        "WIL-TASK",
+        "WIL-TIMELINE"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 10,
+      "target_gap": "确认项目与经费能否归到该执行单位及其设备用途。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "opportunity.project_ref"
+      ]
+    },
+    {
+      "card_id": "Q06",
+      "task": "真实的自动化基础与团队",
+      "track": "academic",
+      "source_ids": [
+        "S03",
+        "S25",
+        "S27",
+        "S29",
+        "S40"
+      ],
+      "source_queries": {
+        "S40": "“{unit}” {name} 实验室 仪器运行 数据回传 LIMS"
+      },
+      "query_templates": {
+        "zh": "“{unit}” “{name}” 课题组／团队／研究生／研究助理 自动控制／ELN／LIMS／Python",
+        "en": "{unit} + {name} + team / graduate student / research assistant + device driver / ELN / LIMS / Python"
+      },
+      "expected_facts": [
+        "现有控制脚本或驱动",
+        "条码、ELN、LIMS 使用范围",
+        "在用仪器与系统版本、样品和结果的对应方式",
+        "维护责任与可追溯性",
+        "团队规模（研究生/研究助理）与职责分工",
+        "学生/博士后参与实验与数据流程的公开线索"
+      ],
+      "misjudgments": [
+        "fork",
+        "教学示范",
+        "通用算法",
+        "无现场使用证据",
+        "只有招生简章，无在读状态",
+        "只列导师头衔，无团队分工"
+      ],
+      "judgment_keys": [
+        "AUT-MENTION",
+        "AUT-PARTIAL",
+        "AUT-IN-USE",
+        "AUT-TRACE-HINT",
+        "AUT-TRACEABLE"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 4,
+      "max_results": 10,
+      "target_gap": "确认现场自动化基础、团队规模与学生/研究助理的实际参与状态。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.primary_unit",
+        "entity.attrs.instrument"
+      ]
+    },
+    {
+      "card_id": "Q07",
+      "task": "跨机构项目和角色",
+      "track": "academic",
+      "source_ids": [
+        "S20",
+        "S22"
+      ],
+      "query_templates": {
+        "zh": "“{unit}” 联合承担／合作单位／设施使用／开放课题",
+        "en": "{project_ref} + coordinator / participant / deliverable / facility access"
+      },
+      "expected_facts": [
+        "项目牵头方与参与方角色",
+        "交付物与工作包",
+        "设施使用或开放课题关系",
+        "项目期限与预算口径"
+      ],
+      "misjudgments": [
+        "共同作者",
+        "联合体总预算",
+        "已结题"
+      ],
+      "judgment_keys": [
+        "DIR-PARTIAL",
+        "PUR-PROJECT-FUND",
+        "PUR-UNIT-FUND"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 4,
+      "max_results": 10,
+      "target_gap": "确认跨机构项目中的实际角色、交付物与设施使用关系。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.primary_unit",
+        "opportunity.project_ref"
+      ]
+    },
+    {
+      "card_id": "Q08",
+      "task": "集团—基地—场所",
+      "track": "industry",
+      "source_ids": [
+        "S36",
+        "S29",
+        "S11",
+        "S19"
+      ],
+      "query_templates": {
+        "zh": "“{legal_name}” “{site}” 子公司／研发中心／中试／检测中心",
+        "en": "{legal_name} + {site} + subsidiary / process development / pilot centre"
+      },
+      "expected_facts": [
+        "集团与子公司层级",
+        "研发中心或中试基地地址",
+        "检测/质控单元归属",
+        "场所实际任务与采购主体"
+      ],
+      "misjudgments": [
+        "总部新闻",
+        "经销商",
+        "仅生产线",
+        "同名园区"
+      ],
+      "judgment_keys": [
+        "DIR-IDENTITY",
+        "DIR-PARTIAL",
+        "DIR-MATERIAL-TASK"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 1,
+      "max_results": 10,
+      "target_gap": "确认集团下的具体基地、场所与承担材料任务的单元。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "opportunity.execution_unit"
+      ]
+    },
+    {
+      "card_id": "Q09",
+      "task": "收入与研发预算",
+      "track": "industry",
+      "source_ids": [
+        "S11",
+        "S24"
+      ],
+      "query_templates": {
+        "zh": "“{legal_name}” 年度报告 研发投入／研发费用／募投／变更资金用途",
+        "en": "{legal_name} + annual report + R&D expense / use of proceeds / capex"
+      },
+      "expected_facts": [
+        "最近完整财年营收与币种",
+        "研发费用率与研发投入",
+        "募投项目或资金用途变更",
+        "集团或单体披露口径"
+      ],
+      "misjudgments": [
+        "融资完成",
+        "资本开支",
+        "注册资本与仪器预算"
+      ],
+      "judgment_keys": [
+        "PUR-GROUP-REVENUE",
+        "PUR-WEAK",
+        "PUR-PROJECT-FUND",
+        "PUR-UNIT-FUND",
+        "PUR-AMOUNT-OWNER"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 8,
+      "target_gap": "确认最近财年营收与研发预算口径，支撑购买力资格。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name"
+      ]
+    },
+    {
+      "card_id": "Q10",
+      "task": "配方迭代是否实测",
+      "track": "industry",
+      "source_ids": [
+        "S14",
+        "S15",
+        "S29",
+        "S11"
+      ],
+      "source_queries": {
+        "S29": "“{name}” {material} 配方试验 中试验证 检测报告",
+        "S11": "“{name}” 研发项目 中试"
+      },
+      "query_templates": {
+        "zh": "申请人={legal_name}，{material} 实施例／对比例／性能表／测试条件",
+        "en": "{legal_name} + {material} + working example / comparative example"
+      },
+      "expected_facts": [
+        "配方试验或中试验证的执行单元、样品和实际批次",
+        "实施例、对比例与性能表",
+        "测试条件与样品编码",
+        "实测与预测/权利要求的边界",
+        "专利申请人、同族与公司披露或检测原件的对应关系"
+      ],
+      "misjudgments": [
+        "预言性实施例",
+        "权利要求",
+        "算法枚举",
+        "境外同族"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "DIR-IN-PERIOD-BATCH",
+        "PAIN-BOTTLENECK",
+        "PAIN-PARTIAL-METRIC"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 15,
+      "target_gap": "用专利实施例、同单位中试或检测原件核实材料配方迭代与测试条件。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q11",
+      "task": "招聘与既有系统",
+      "track": "industry",
+      "source_ids": [
+        "S16",
+        "S11"
+      ],
+      "query_templates": {
+        "zh": "“{site}” 实验室自动化工程师／LIMS经理／高通量实验／质量系统",
+        "en": "{site} + laboratory automation / LIMS administrator / analytical development"
+      },
+      "expected_facts": [
+        "招聘岗位、地点与部门",
+        "LIMS 或实验室自动化职责",
+        "岗位发布时间与是否在招",
+        "产线岗与研发岗的区分"
+      ],
+      "misjudgments": [
+        "产线 PLC 岗",
+        "集团通用岗",
+        "过期或重复招聘"
+      ],
+      "judgment_keys": [
+        "AUT-MENTION",
+        "AUT-PARTIAL",
+        "AUT-IN-USE"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 10,
+      "target_gap": "确认招聘岗位反映的实验室自动化与既有系统能力。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "opportunity.execution_unit"
+      ]
+    },
+    {
+      "card_id": "Q12",
+      "task": "扩建与试产",
+      "track": "industry",
+      "source_ids": [
+        "S19",
+        "S11",
+        "S10",
+        "S29"
+      ],
+      "source_queries": {
+        "S29": "“{site}” {project_title} 实验室 中试 技改 试运行"
+      },
+      "query_templates": {
+        "zh": "“{project_ref}” 环评公示／备案／研发楼／中试／竣工／投产",
+        "en": "{site} + pilot plant / commissioning / R&D centre / project amendment"
+      },
+      "expected_facts": [
+        "环评/备案公示的项目与地点",
+        "中试、研发楼与投产进度",
+        "实验室或中试验证环节的建设范围、竣工与试运行记录",
+        "项目变更或终止公告"
+      ],
+      "misjudgments": [
+        "规划调整",
+        "项目终止",
+        "仅生产扩能",
+        "厂址改变"
+      ],
+      "judgment_keys": [
+        "WIL-PARTIAL",
+        "WIL-TASK",
+        "WIL-TIMELINE",
+        "WIL-FORMAL",
+        "DIR-BATCH-HINT"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 10,
+      "target_gap": "确认扩建、中试或试产任务及其可核时间窗。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "opportunity.execution_unit",
+        "opportunity.project_ref"
+      ]
+    },
+    {
+      "card_id": "Q13",
+      "task": "质控与追溯",
+      "track": "industry",
+      "source_ids": [
+        "S18",
+        "S11",
+        "S40"
+      ],
+      "source_queries": {
+        "S40": "“{site}” 质检 复测 批次放行 运行记录"
+      },
+      "query_templates": {
+        "zh": "“{unit}” 认可范围／检验方法／留样／复测／批次追溯",
+        "en": "{unit} + scope of accreditation / retest / sample traceability"
+      },
+      "expected_facts": [
+        "认可/资质范围与有效期",
+        "检验方法与复测规则",
+        "留样与批次追溯要求",
+        "批次复测、留样、签核与放行的实际运行记录及数据回填方式"
+      ],
+      "misjudgments": [
+        "集团证书",
+        "已过期范围",
+        "企业未采用的通用标准"
+      ],
+      "judgment_keys": [
+        "AUT-IN-USE",
+        "AUT-TRACE-HINT",
+        "AUT-TRACEABLE",
+        "PAIN-BOTTLENECK",
+        "PAIN-PARTIAL-METRIC",
+        "COM-PARTIAL",
+        "COM-REVIEWABLE"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 8,
+      "target_gap": "确认质控与追溯要求及实验室认可范围。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.primary_unit"
+      ]
+    },
+    {
+      "card_id": "Q14",
+      "task": "采购意向到正式文件",
+      "track": "both",
+      "source_ids": [
+        "S37",
+        "S35",
+        "S34",
+        "S09",
+        "S10",
+        "S29"
+      ],
+      "query_templates": {
+        "zh": "“{buyer}” “{instrument}” 意向／需求征集／参数征询／采购公告",
+        "en": "{buyer} + {instrument} + request for information / tender specification / request for quotation"
+      },
+      "expected_facts": [
+        "采购人、项目名称与标的",
+        "采购意向预算与预计时间",
+        "需求征集或参数征询文件",
+        "正式公告与投标截止"
+      ],
+      "misjudgments": [
+        "更正",
+        "撤回",
+        "重招",
+        "资格条件与公告类别"
+      ],
+      "judgment_keys": [
+        "WIL-PARTIAL",
+        "WIL-TASK",
+        "WIL-TIMELINE",
+        "WIL-FORMAL",
+        "PUR-SPECIAL"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 10,
+      "target_gap": "确认采购意向是否已转为仍有效的正式文件。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "opportunity.buyer",
+        "entity.attrs.instrument"
+      ]
+    },
+    {
+      "card_id": "Q15",
+      "task": "采购反证及窗口复核",
+      "track": "both",
+      "source_ids": [
+        "S37",
+        "S42",
+        "S35",
+        "S34",
+        "S09",
+        "S10",
+        "S21",
+        "S29"
+      ],
+      "query_templates": {
+        "zh": "“{project_ref}” “包号” 更正／延期／中标／废标／终止／合同／验收",
+        "en": "{project_ref} + lot + corrigendum / cancellation / award / acceptance"
+      },
+      "expected_facts": [
+        "项目编号与包号",
+        "更正、延期或终止记录",
+        "中标/废标与合同结果",
+        "验收与窗口关闭状态"
+      ],
+      "misjudgments": [
+        "不同包",
+        "近似标题",
+        "镜像站后发",
+        "二次招标"
+      ],
+      "judgment_keys": [
+        "WIL-CANCELLED",
+        "COM-BLOCKED",
+        "WIL-TIMELINE"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 10,
+      "target_gap": "复核采购包是否已更正、延期、中标或终止。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "opportunity.project_ref"
+      ]
+    },
+    {
+      "card_id": "Q16",
+      "task": "已购设备的独立新机会",
+      "track": "both",
+      "source_ids": [
+        "S07",
+        "S10",
+        "S11"
+      ],
+      "query_templates": {
+        "zh": "“{instrument}” 扩容／改造／维保／接口开发／数据归集／跨仪器联用",
+        "en": "{instrument} + upgrade / service renewal / integration / data migration"
+      },
+      "expected_facts": [
+        "已购设备型号与安装/验收记录",
+        "扩容、改造或接口开发公告",
+        "原合同维保范围",
+        "新增任务的独立责任主体"
+      ],
+      "misjudgments": [
+        "旧中标",
+        "厂商案例",
+        "原合同内维保",
+        "同文转载"
+      ],
+      "judgment_keys": [
+        "WIL-TASK",
+        "WIL-PARTIAL",
+        "INT-CUSTOMER-EVIDENCE",
+        "INT-PARTIAL"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 8,
+      "target_gap": "确认已购设备之外是否存在独立的新增机会。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.attrs.instrument"
+      ]
+    },
+    {
+      "card_id": "Q17",
+      "task": "电池正负极与固态电解质",
+      "track": "both",
+      "source_ids": [
+        "S03",
+        "S08"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 配方矩阵／固态电解质／物相／离子电导率／批次对齐",
+        "en": "{name} + electrolyte library / diffraction / ionic conductivity / batch traceability"
+      },
+      "expected_facts": [
+        "固态电解质或正负极配方矩阵",
+        "物相/衍射与离子电导率测试",
+        "批次对齐与循环测试通道",
+        "实测与计算筛选的边界"
+      ],
+      "misjudgments": [
+        "计算筛选数",
+        "循环通道占用才是瓶颈"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-BOTTLENECK",
+        "PAIN-QUANT-HINT"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认电池材料配方矩阵与物相/电化学测试的实物证据。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q18",
+      "task": "多孔材料与催化剂",
+      "track": "both",
+      "source_ids": [
+        "S03",
+        "S08"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 催化剂筛选／吸附等温线／脱气／孔径分布／催化性能",
+        "en": "{name} + adsorption isotherm / degassing queue / catalyst screening"
+      },
+      "expected_facts": [
+        "催化剂筛选与吸附等温线",
+        "脱气与孔径分布测试排程",
+        "样品代表性与外包测试",
+        "理论表面积与实测的区分"
+      ],
+      "misjudgments": [
+        "理论表面积",
+        "只测代表样",
+        "授权外包"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-BOTTLENECK",
+        "PAIN-QUANT-HINT"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认多孔材料与催化剂筛选的实测证据与排程瓶颈。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q19",
+      "task": "高分子、涂层与薄膜",
+      "track": "both",
+      "source_ids": [
+        "S03",
+        "S18"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 共混配方／流变／涂膜／交联／分子量分布／批次",
+        "en": "{name} + formulation design / rheology / coating / molecular weight distribution"
+      },
+      "expected_facts": [
+        "共混配方与流变测试",
+        "涂膜、交联与固化条件",
+        "分子量分布与批次一致性",
+        "样品形态与处理能力限制"
+      ],
+      "misjudgments": [
+        "黏度或老化占主时",
+        "液体工作站无法处理"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-BOTTLENECK",
+        "INT-PARTIAL"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认高分子共混、涂膜与表征的批次实测证据。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q20",
+      "task": "半导体与电子化学品",
+      "track": "both",
+      "source_ids": [
+        "S11"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 光刻胶／电子化学品／痕量金属／颗粒度／洁净送样",
+        "en": "{name} + electronic chemicals / trace metals / particle monitoring / contamination"
+      },
+      "expected_facts": [
+        "光刻胶/电子化学品材料体系",
+        "痕量金属与颗粒度检测",
+        "洁净送样与污染控制要求",
+        "线内监控与厂务设备的区分"
+      ],
+      "misjudgments": [
+        "晶圆厂生产设备",
+        "介质不兼容",
+        "线内监控"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "AUT-TRACEABLE",
+        "COM-PARTIAL",
+        "COM-REVIEWABLE"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认半导体与电子化学品的痕量检测与洁净送样要求。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q21",
+      "task": "纳米分散与浆料",
+      "track": "both",
+      "source_ids": [
+        "S03",
+        "S18"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 纳米分散／粒径分布／团聚／稳定性／重复分样",
+        "en": "{name} + dispersion stability / agglomeration / repeatability / aliquot"
+      },
+      "expected_facts": [
+        "纳米分散与粒径分布",
+        "团聚与稳定性测试",
+        "重复分样与采样偏差",
+        "第三方测试与建模结果"
+      ],
+      "misjudgments": [
+        "建模粒径",
+        "沉降/采样偏差",
+        "第三方测试"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-PARTIAL-METRIC"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认纳米分散与浆料的稳定性测试与重复分样证据。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q22",
+      "task": "金属合金与热处理",
+      "track": "both",
+      "source_ids": [
+        "S03",
+        "S08"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 合金成分梯度／热处理批次／物相／硬度／样品定位",
+        "en": "{name} + alloy library / heat treatment / phase map / hardness mapping"
+      },
+      "expected_facts": [
+        "合金成分梯度与样品定位",
+        "热处理批次与炉次",
+        "物相与硬度映射测试",
+        "CALPHAD 计算与实测区分"
+      ],
+      "misjudgments": [
+        "仅 CALPHAD 计算",
+        "炉时或制样为上限"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-QUANT-HINT",
+        "INT-PARTIAL"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认合金成分梯度与热处理批次的实测证据。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q23",
+      "task": "先进陶瓷与粉体",
+      "track": "both",
+      "source_ids": [
+        "S03",
+        "S18"
+      ],
+      "query_templates": {
+        "zh": "“{name}” 粉体批次／烧结收缩／致密度／物相／性能复测",
+        "en": "{name} + ceramic powder / sintering batch / density / phase analysis"
+      },
+      "expected_facts": [
+        "粉体批次与来源",
+        "烧结制度与收缩/致密度",
+        "物相与性能复测",
+        "试片多测点与炉次周期"
+      ],
+      "misjudgments": [
+        "同一试片多测点",
+        "炉次周期决定交付时间"
+      ],
+      "judgment_keys": [
+        "DIR-MATERIAL-TASK",
+        "DIR-BATCH-HINT",
+        "PAIN-QUANT-HINT",
+        "INT-PARTIAL"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 3,
+      "max_results": 12,
+      "target_gap": "确认陶瓷粉体批次与烧结/物相复测证据。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q24",
+      "task": "接口与数据驻留",
+      "track": "both",
+      "source_ids": [
+        "S27",
+        "S28",
+        "S10",
+        "S29"
+      ],
+      "source_queries": {
+        "S29": "“{site}” {instrument} 仪器 数据导出 接口 使用手册"
+      },
+      "query_templates": {
+        "zh": "“{instrument}” 接口手册／SDK／导出／审计／本地部署／联锁",
+        "en": "{instrument} + SiLA / OPC UA LADS / read-only export / on-premises"
+      },
+      "expected_facts": [
+        "实际在用设备、软件版本与对应接口手册或 SDK",
+        "数据导出格式与只读权限",
+        "审计、留存与本地部署要求",
+        "联锁、安全责任、许可状态及客户侧部署记录"
+      ],
+      "misjudgments": [
+        "标准宣称",
+        "仅屏幕显示",
+        "接口需另购授权"
+      ],
+      "judgment_keys": [
+        "INT-GENERIC",
+        "INT-PARTIAL",
+        "INT-CUSTOMER-EVIDENCE",
+        "INT-BOTH-DOCS",
+        "COM-PARTIAL",
+        "COM-REVIEWABLE",
+        "COM-CONTROL-HINT"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 4,
+      "max_results": 8,
+      "target_gap": "确认设备接口、数据导出与本地部署的可用边界。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.attrs.instrument"
+      ]
+    },
+    {
+      "card_id": "Q25",
+      "task": "境外公告与资金交叉",
+      "track": "both",
+      "source_ids": [
+        "S20",
+        "S21",
+        "S22",
+        "S24"
+      ],
+      "query_templates": {
+        "zh": "“{name}” “{project_ref}” 境外项目／采购结果／分部披露",
+        "en": "{legal_name} + {project_ref} + grant agreement / solicitation ID / lot / award notice"
+      },
+      "expected_facts": [
+        "境外项目资助编号与参与方",
+        "采购公告 lot/award 字段",
+        "分部披露与财年口径",
+        "境外主体与国内分支对应"
+      ],
+      "misjudgments": [
+        "国外母公司和国内分支混用",
+        "award 指资助或采购中标"
+      ],
+      "judgment_keys": [
+        "DIR-PARTIAL",
+        "PUR-PROJECT-FUND",
+        "PUR-AMOUNT-OWNER",
+        "WIL-FORMAL"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 5,
+      "max_results": 10,
+      "target_gap": "用境外公告与资金信息交叉核验已列对象。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "opportunity.project_ref"
+      ]
+    },
+    {
+      "card_id": "Q26",
+      "task": "寻找能推翻结论的证据",
+      "track": "both",
+      "source_ids": [
+        "S04",
+        "S08",
+        "S10",
+        "S11",
+        "S25",
+        "S29",
+        "S41",
+        "S42"
+      ],
+      "query_templates": {
+        "zh": "“{name}” “{material}” 已投运／委外／更正／数据更正／停用／历史项目",
+        "en": "{name} + {material} + already installed / outsourced / withdrawn / correction / simulation"
+      },
+      "expected_facts": [
+        "已投运/已验收的反向记录",
+        "委外测试或外协证据",
+        "更正、撤回与停用公告",
+        "模拟/计算替代实测的证据"
+      ],
+      "misjudgments": [
+        "无检索结果不能登记为反证或 0 分"
+      ],
+      "judgment_keys": [
+        "DIR-EXCLUDED",
+        "PAIN-CAPACITY-REBUTTAL",
+        "PUR-NO-FUND",
+        "WIL-CANCELLED",
+        "AUT-MANUAL",
+        "INT-CONFLICT",
+        "COM-BLOCKED"
+      ],
+      "stages": [
+        "planning",
+        "executing"
+      ],
+      "priority": 2,
+      "max_results": 12,
+      "target_gap": "寻找能推翻当前结论的反证或明确零结果。",
+      "stop_conditions": [
+        "同一来源反复转载",
+        "连续一轮无新增可用事实",
+        "触及访问或预算限制",
+        "结论已可复核"
+      ],
+      "requires_fields": [
+        "entity.canonical_name",
+        "entity.material_direction"
+      ]
+    },
+    {
+      "card_id": "Q27",
+      "task": "实验室专项立项与改造",
+      "track": "both",
+      "source_ids": ["S29", "S10"],
+      "source_queries": {
+        "S29": "“{site}” {project_title} 实验室 立项 技改 试点"
+      },
+      "query_templates": {
+        "zh": "“{site}” {project_ref} 实验室立项／建设方案／自动化改造／试点任务",
+        "en": "{site} laboratory construction plan / upgrade approval / laboratory automation pilot"
+      },
+      "expected_facts": [
+        "正式立项、技改或试点的原件、动作与日期",
+        "材料实验室标的、责任单元及项目范围",
+        "当前建设阶段、试点期限、变更和取消记录",
+        "专项资金归口及出资用途"
+      ],
+      "misjudgments": ["研发规划或产线扩产仅作线索", "已上线设备需另找独立改造依据"],
+      "judgment_keys": ["WIL-TASK", "WIL-TIMELINE", "WIL-FORMAL", "WIL-CANCELLED", "PUR-PROJECT-FUND"],
+      "stages": ["planning", "executing", "gap_check"],
+      "priority": 3,
+      "max_results": 8,
+      "target_gap": "核同一执行单元已立项或已启动的实验室建设、改造与试点范围。",
+      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
+      "requires_fields": ["opportunity.execution_unit"]
+    },
+    {
+      "card_id": "Q28",
+      "task": "实验与质控的实际运行基线",
+      "track": "both",
+      "source_ids": ["S40", "S29"],
+      "source_queries": {
+        "S40": "“{site}” 样品积压 仪器排队 运行记录"
+      },
+      "query_templates": {
+        "zh": "“{site}” 运行记录／样品交接／检测复测／质检放行／实验周转",
+        "en": "{site} lab operating records / retest logs / sample turnaround / batch release"
+      },
+      "expected_facts": [
+        "同实验室的实际受阻工序、受影响样品和责任单元",
+        "制备、交接、上机、测量和报告可用的实测时间点",
+        "检测和复测批数、样品积压、放行等待或延期影响",
+        "观测区间、样品计数口径和原件出处"
+      ],
+      "misjudgments": ["预约或服务时限只表明制度", "同一样品重复读数不能当独立批次"],
+      "judgment_keys": ["PAIN-PARTIAL-METRIC", "PAIN-BOTTLENECK", "PAIN-BASELINE", "PAIN-TS-PREP", "PAIN-TS-HANDOVER", "PAIN-TS-START", "PAIN-TS-MEASURE", "PAIN-TS-SIGNOFF", "DIR-IN-PERIOD-BATCH"],
+      "stages": ["planning", "executing", "gap_check"],
+      "priority": 4,
+      "max_results": 8,
+      "target_gap": "查实受阻工序和同类样品的运行基线，为一期试点确定优先目标。",
+      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
+      "requires_fields": ["opportunity.execution_unit"]
+    },
+    {
+      "card_id": "Q29",
+      "task": "在用设备与客户侧对接条件",
+      "track": "both",
+      "source_ids": ["S40", "S29"],
+      "source_queries": {
+        "S40": "“{site}” {instrument} 仪器使用 数据导出 LIMS"
+      },
+      "query_templates": {
+        "zh": "“{site}” {instrument} 在用设备／数据导出／接口权限／实验室软件／联锁",
+        "en": "{site} {instrument} installed equipment / data export / deployment permissions / interlocks"
+      },
+      "expected_facts": [
+        "本执行单元实际在用的仪器型号、软件版本、样品载具或系统",
+        "已验证的读取、状态查询或物理交接方式及其适用范围",
+        "客户侧导出权限、部署方式、数据留存和安全责任",
+        "相应使用、联调或运行原件"
+      ],
+      "misjudgments": ["招标规格只证明拟供能力", "通用标准和同品牌产品资料只作参考"],
+      "judgment_keys": ["AUT-IN-USE", "INT-CUSTOMER-EVIDENCE", "INT-L1-RESULT", "INT-L2-STATUS", "INT-L4-PHYSICAL", "COM-REVIEWABLE", "COM-CONTROLS"],
+      "stages": ["planning", "executing", "gap_check"],
+      "priority": 4,
+      "max_results": 8,
+      "target_gap": "用客户的在用版本和现场权限证据核试点对接范围。",
+      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
+      "requires_fields": ["opportunity.execution_unit"]
+    },
+    {
+      "card_id": "Q30",
+      "task": "实验室使用与试点决策职责",
+      "track": "both",
+      "source_ids": ["S29", "S10"],
+      "source_queries": {
+        "S29": "“{site}” {project_title} 实验室 实施单位 使用部门 预算责任"
+      },
+      "query_templates": {
+        "zh": "“{site}” {project_ref} 实验室 使用部门／实施单位／预算归口／安全评审",
+        "en": "{site} laboratory project / requesting department / budget owner / data and safety review"
+      },
+      "expected_facts": [
+        "有具体实验任务的使用部门与仪器管理单位",
+        "专项预算归口、采购主体、任务负责方及其可核职责",
+        "信息和安全评审部门及其对试点的审批边界",
+        "上述角色与同一项目或标包的关系"
+      ],
+      "misjudgments": ["机构层级、人员头衔和一般联系方式只能定位线索", "已分配职责需回到同项目原件"],
+      "judgment_keys": ["DIR-IDENTITY", "WIL-TASK", "PUR-UNIT-FUND", "PUR-AMOUNT-OWNER", "COM-REVIEWABLE"],
+      "stages": ["planning", "executing", "gap_check"],
+      "priority": 4,
+      "max_results": 8,
+      "target_gap": "核实实验室谁使用、谁负责试点投入、谁评审和批准。",
+      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
+      "requires_fields": ["opportunity.execution_unit"]
+    }
+  ]
+}

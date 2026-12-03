@@ -1,0 +1,439 @@
+{
+  "version": "1.1.0",
+  "note": "报告器字段来源映射：每节只允许读取冻结视图中的对应字段；某节无数据时按 V2 要求输出“无／不适用”及原因。",
+  "tracks": {
+    "academic": {
+      "title": "学术客户",
+      "list_headers": [
+        "优先级",
+        "对象",
+        "执行单元",
+        "机会 ID",
+        "总分/区间",
+        "置信",
+        "窗口",
+        "下一步"
+      ]
+    },
+    "industry": {
+      "title": "产业客户",
+      "list_headers": [
+        "优先级",
+        "对象",
+        "执行单元",
+        "机会 ID",
+        "总分/区间",
+        "置信",
+        "窗口",
+        "下一步"
+      ]
+    }
+  },
+  "sections": [
+    {
+      "no": 1,
+      "id": "intake",
+      "title": "输入校验与研究回执",
+      "sources": [
+        "run",
+        "receipt"
+      ],
+      "fields": [
+        "run_id",
+        "cutoff_date",
+        "cutoff_tz",
+        "tracks",
+        "material_scope",
+        "roster_version",
+        "config_digest",
+        "device_table_version",
+        "raw_rows",
+        "valid_entities",
+        "duplicate_rows",
+        "clarify_rows",
+        "unsupported_rows",
+        "not_sampled_rows",
+        "opportunity_splits",
+        "sampling_note"
+      ],
+      "empty": "无／不适用：本批未受理可识别名单。"
+    },
+    {
+      "no": 2,
+      "id": "profile",
+      "title": "目标画像、执行单元与排除条件",
+      "sources": [
+        "entities",
+        "opportunities",
+        "playbook",
+        "gates"
+      ],
+      "fields": [
+        "entity_id",
+        "canonical_name",
+        "track",
+        "execution_unit",
+        "experiment_stage",
+        "identity_status",
+        "hard_gate_result",
+        "exclusion_reasons",
+        "clarify_items",
+        "stage",
+        "site",
+        "buyer",
+        "project_ref",
+        "usage_department",
+        "instrument_manager",
+        "budget_owner",
+        "security_reviewer"
+      ],
+      "empty": "无／不适用：本批未形成可确认的对象与执行单元。"
+    },
+    {
+      "no": 3,
+      "id": "research",
+      "title": "检索与证据采集",
+      "sources": [
+        "query_tasks",
+        "observations",
+        "documents",
+        "claims"
+      ],
+      "fields": [
+        "card_id",
+        "target_gap",
+        "tool",
+        "sources",
+        "observation_status",
+        "document_id",
+        "publisher",
+        "publish_date",
+        "access_level",
+        "locator",
+        "quote",
+        "judgment_key",
+        "status",
+        "reason_code",
+        "confidence",
+        "source_family",
+        "url",
+        "doc_type",
+        "event_date",
+        "fiscal_year",
+        "fetched_at",
+        "source_type",
+        "source_name"
+      ],
+      "empty": "无／不适用：本批未执行检索任务。"
+    },
+    {
+      "no": 4,
+      "id": "scoring",
+      "title": "七维评分与证据绑定",
+      "sources": [
+        "scores",
+        "claims",
+        "rubric"
+      ],
+      "fields": [
+        "dimension",
+        "anchor",
+        "weight",
+        "contribution",
+        "claim_ids",
+        "fact_classes",
+        "dimension_confidence",
+        "total_s",
+        "lower_l",
+        "upper_u",
+        "coverage",
+        "opportunity_confidence",
+        "device_table_gate"
+      ],
+      "empty": "无／不适用：本批没有完整七维评分。"
+    },
+    {
+      "no": 5,
+      "id": "tiers",
+      "title": "候选名单与排序",
+      "sources": [
+        "scores",
+        "tiers",
+        "thresholds"
+      ],
+      "fields": [
+        "tier",
+        "rank",
+        "opportunity_id",
+        "entity",
+        "execution_unit",
+        "total_or_range",
+        "confidence",
+        "window_status",
+        "qualification",
+        "risk",
+        "ordering_keys",
+        "representative"
+      ],
+      "empty": "无／不适用：本批没有可排序机会。"
+    },
+    {
+      "no": 6,
+      "id": "matching",
+      "title": "需求推导与方案匹配",
+      "sources": [
+        "scores",
+        "claims",
+        "scenarios",
+        "device_table"
+      ],
+      "fields": [
+        "pain_fact",
+        "bottleneck",
+        "phase1_hypothesis",
+        "weakest_link",
+        "device_rows",
+        "device_mapping",
+        "interface_checks",
+        "interface_layers",
+        "demand_card",
+        "open_checks",
+        "owner"
+      ],
+      "empty": "无／不适用：本批没有可支撑配置假设的已核事实。"
+    },
+    {
+      "no": 7,
+      "id": "risk",
+      "title": "风险、合规与数据安全",
+      "sources": [
+        "conflicts",
+        "claims",
+        "policy",
+        "gaps"
+      ],
+      "fields": [
+        "conflict_id",
+        "judgment_key",
+        "opposing_claims",
+        "resolution",
+        "risk_code",
+        "ban",
+        "pii_check",
+        "data_boundary",
+        "reviewer",
+        "review_due"
+      ],
+      "empty": "无／不适用：本批没有对象级风险记录。"
+    },
+    {
+      "no": 8,
+      "id": "next",
+      "title": "下一步行动与补证队列",
+      "sources": [
+        "gaps",
+        "scores",
+        "playbook"
+      ],
+      "fields": [
+        "priority",
+        "opportunity_id",
+        "missing_dimension",
+        "suggested_cards",
+        "next_question",
+        "owner_role",
+        "review_date",
+        "stop_reason",
+        "role_handoff",
+        "pilot_card",
+        "metrics"
+      ],
+      "empty": "无／不适用：本批无待补问题或全部已停止。"
+    }
+  ],
+  "workbook": {
+    "sheets": [
+      {
+        "name": "批次回执",
+        "source": "receipt",
+        "columns": [
+          "run_id",
+          "截止日",
+          "时区",
+          "路径",
+          "原始行",
+          "有效对象",
+          "重复合并",
+          "待澄清",
+          "暂不支持",
+          "未抽中",
+          "机会拆分"
+        ]
+      },
+      {
+        "name": "对象与机会",
+        "source": "entities_opportunities",
+        "columns": [
+          "对象 ID",
+          "路径",
+          "规范名",
+          "别名",
+          "单位/集团",
+          "执行单元",
+          "实验环节",
+          "机会 ID",
+          "机会类型",
+          "采购主体",
+          "项目/标包",
+          "研究状态",
+          "窗口状态"
+        ]
+      },
+      {
+        "name": "证据台账",
+        "source": "claims_documents",
+        "columns": [
+          "证据 ID",
+          "机会 ID",
+          "判断键",
+          "维度",
+          "事实",
+          "原文摘记",
+          "页面/段落",
+          "文档版本",
+          "原始 URL",
+          "发布日",
+          "读取层级",
+          "支持/反证/背景",
+          "置信度",
+          "状态",
+          "理由码",
+          "适用单元",
+          "来源类型",
+          "来源名称",
+          "事件日"
+        ]
+      },
+      {
+        "name": "检索任务",
+        "source": "tasks_observations",
+        "columns": [
+          "任务 ID",
+          "机会 ID",
+          "卡号",
+          "目标缺口",
+          "工具",
+          "来源",
+          "观察状态",
+          "逐源状态",
+          "命中数",
+          "请求数",
+          "耗时 ms",
+          "停止原因"
+        ]
+      },
+      {
+        "name": "评分",
+        "source": "scores",
+        "columns": [
+          "机会 ID",
+          "路径",
+          "维度",
+          "锚点",
+          "权重",
+          "加权贡献",
+          "证据 ID",
+          "维度置信",
+          "总分",
+          "下限",
+          "上限",
+          "覆盖率",
+          "置信",
+          "设备表门"
+        ]
+      },
+      {
+        "name": "名单与排序",
+        "source": "tiered",
+        "columns": [
+          "路径",
+          "档位",
+          "名次",
+          "对象",
+          "执行单元",
+          "机会 ID",
+          "总分/区间",
+          "置信",
+          "窗口",
+          "资格",
+          "风险",
+          "排序键",
+          "采购主体",
+          "痛点",
+          "试点配置",
+          "代表机会",
+          "下一步",
+          "岗位",
+          "复核日"
+        ]
+      },
+      {
+        "name": "补证队列",
+        "source": "gaps",
+        "columns": [
+          "优先序",
+          "机会 ID",
+          "缺失维度",
+          "原因",
+          "建议卡号",
+          "下一问题",
+          "责任角色",
+          "复核日",
+          "停止原因"
+        ]
+      }
+    ]
+  },
+  "role_handoff": {
+    "researcher": [
+      "一页证据卡",
+      "事实/推断分开",
+      "官方业务入口",
+      "反证"
+    ],
+    "bd": [
+      "确认的基线",
+      "职责与可讨论范围",
+      "触达前准备"
+    ],
+    "presales": [
+      "接口清单",
+      "权限或设备表缺口",
+      "数据流与安全界限"
+    ],
+    "pilot": [
+      "独立样品数",
+      "中位与 P90 周转",
+      "人工分钟",
+      "返测率",
+      "样品 ID 与结果关联成功率"
+    ]
+  },
+  "pilot_card": {
+    "note": "V2 §8.2 试点卡模板。当前无数据字段一律写“待采集（假设/待核）”，不得虚构数值或承诺比值。",
+    "baseline_fields": [
+      "独立样品数",
+      "中位周转",
+      "P90 周转",
+      "每批人工分钟",
+      "返测率",
+      "样品 ID-结果关联成功率"
+    ],
+    "scope_field": "首个小试范围",
+    "success_metric": "周转改善率=（基线时长－试点时长）÷基线时长；返测率=返测批数÷测试批数；仅在双方确认口径且基线存在时报告，避免重复计算人工节省",
+    "stop_condition": "双方确认样本量、质量基线、验收与停止条件后再扩展；预算耗尽、访问受限、连续一轮无新增可用事实或质量口径未达成即停止",
+    "owner": "试点（客户与售前双方）；研究员/BD/售前按 role_handoff 交付物准备",
+    "review": "待指派（假设/待核）：触达前复核活动状态并登记复核日",
+    "owner_note": "无合格输入只给最小方案与待补问题，不虚构试点数值。"
+  }
+}

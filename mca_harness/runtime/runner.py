@@ -1,0 +1,4352 @@
+"""Single-opportunity research loop and batch orchestration.
+
+Responsibilities (technical design §3.1, §5.2, §7.2):
+
+* fixed outer stages (attribution -> planning -> executing -> verifying ->
+  gap_check -> freezing) with the playbook's stage gates applied;
+* an inner loop that re-plans from the observations it just received;
+* a deterministic ``read`` step: live search hits are turned into read tasks so
+  an online source can actually produce verifiable evidence;
+* observation + original versions + evidence + checkpoint committed in **one
+  transaction**;
+* resume recovery: re-queues failed tasks and re-reads committed-but-unread
+  observations before continuing;
+* budget/deadline/repeat-source/ban/closed-window stop conditions;
+* procurement/research window lifecycle with deadlines, same-day ambiguity and
+  independent follow-up opportunities;
+* append-only audit events with ids and reason codes (never chain-of-thought).
+"""
+
+from __future__ import annotations
+
+import datetime as _dt
+import json
+import marshal
+import os
+import re
+import sys
+import threading
+import time
+import traceback
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from types import SimpleNamespace
+from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
+
+from .. import util
+from ..academic_papers import indexed_paper_method_fact, joint_paper_evidence, paper_task_material, paper_task_priority
+from ..config import Config
+from ..decision.workflow import academic_construction_background, industry_construction_scope, parallel_workflow_enabled, workflow_enabled
+from ..domain import (
+    PROCUREMENT_DEADLINE_WINDOWS, RC, AccessLevel, ActionName, ActionProposal, Checkpoint, Claim, ClaimDecision,
+    ClaimStatus, Conflict, Dimension, DocType, DocumentVersion, Entity, Gap,
+    ObsStatus, ObservationItem, Opportunity, OpportunityScore, QueryTask,
+    ResearchStatus, Run, RunStatus, Snapshot, Support, TaskStatus, Track,
+    ToolObservation, WindowStatus,
+)
+from ..errors import McaError, StoreError
+from ..evidence.gap import G_WINDOW_UNKNOWN
+from ..evidence.procurement import academic_procurement_followup_stages, official_academic_lot_event, official_lot_event
+from ..events import Event, EventType
+from ..experiment_review import PROBE_CARD, experiment_review, find_experiment_focus, new_timeline_stages, probe_item_state
+from ..store import Store
+from ..tools.academic_identity import discovery_pinyin_name, extract_bilingual_author_name
+from ..tools.connectors.grant_directory import supports_grant_program
+from ..tools.connectors.open_paper_methods import normal_doi, normal_pmcid
+from ..tools.connectors.procurement import (
+    institution_procurement_anchor, labelled_lot_refs, notice_anchor, procurement_attachment_binding,
+)
+from .academic_seeds import (
+    academic_funding_programs, academic_material_topics, academic_work_seeds, funded_research_owner,
+    grant_lead_priority, paper_funding_seeds, paper_grant_publisher,
+    paper_instrument_topic, paper_reference_seeds, procurement_original_leads, project_procurement_query,
+    verified_faculty_campuses, verified_grant_campuses,
+)
+from .async_runtime import CancellationToken, ModelBudgetExceeded, RunCancelled
+from .author_retry import choose_author_retry
+from .context import PlanningContext, ReadingContext, build_planning_context, build_reading_context, context_summary
+from .evidence_decision import (EvidenceOption, business_gaps_by_option, choose_evidence_next, comparison_evidence,
+                                infer_performing_role)
+from .evidence_history import collect_evidence_history, evidence_route
+from .evidence_recovery import PAPER_EXECUTION_FOCUS, OriginalRecovery, original_recoveries, paper_recovery_dimensions
+from .research_review import research_review
+from .planner import HeuristicPlanner, Planner
+from .policy import PolicyEnforcer
+from .query_guard import sanitize_search_query
+from .read_ranking import reorder_read_candidates
+from .retry_policy import RETRY_SAME, attempts_by_card, classify_failure
+from .semantic_review import needs_semantic_review, review_high_impact
+from .stop_rules import academic_progress, academic_progress_delta, made_progress, reached_no_new_fact, stale_rounds_after
+
+TERMINAL_WINDOWS = {"awarded", "terminated", "accepted", "operational"}
+STAGE_SEQUENCE = ("attribution", "planning", "executing", "verifying", "gap_check", "freezing")
+#: source connector types that expose a proper read() adapter
+READABLE_CONNECTORS = {
+    "openalex", "crossref", "paper_mcp", "http_html", "offline", "bocha", "cninfo",
+    "institution_directory", "procurement_publisher", "chengezhao_procurement", "company_site_directory",
+    "guangdong_public_trading", "grant_directory", "open_paper_methods", "shared_instrument", "lab_operations",
+    "project_trace", "cnbm_procurement", "regional_projects",
+}
+#: default caps for the deterministic read step
+DEFAULT_READS_PER_OBSERVATION = 2
+DEFAULT_READS_PER_ROUND = 4
+MAX_SITE_OPPORTUNITIES_PER_GROUP = 2
+MAX_BUDGET_PROJECTS_PER_ISSUER = 2
+EVIDENCE_FOLLOWUPS_PER_ROUND = 2
+_ACADEMIC_WINDOW_ROUTES = frozenset({"project_procurement", "procurement_original"})
+
+
+@dataclass
+class OpportunityRunResult:
+    opportunity_id: str
+    research_status: str
+    stop_reason: str
+    rounds: int = 0
+    claims_accepted: int = 0
+    observations: int = 0
+    score: OpportunityScore | None = None
+    gap_ids: tuple[str, ...] = ()
+    errors: tuple[str, ...] = ()
+    followup_opportunity_id: str | None = None
+
+    def to_dict(self) -> dict:
+        return {
+            "opportunity_id": self.opportunity_id,
+            "research_status": self.research_status,
+            "stop_reason": self.stop_reason,
+            "rounds": self.rounds,
+            "claims_accepted": self.claims_accepted,
+            "observations": self.observations,
+            "gap_ids": list(self.gap_ids),
+            "errors": list(self.errors),
+            "followup_opportunity_id": self.followup_opportunity_id,
+            "score": self.score.to_dict() if self.score else None,
+        }
+
+
+@dataclass
+class BatchRunResult:
+    run_id: str
+    status: str
+    started_at: str
+    finished_at: str = ""
+    opportunities: tuple[OpportunityRunResult, ...] = ()
+    scores: dict[str, OpportunityScore] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    snapshot_id: str = ""
+    stop_reasons: dict[str, str] = field(default_factory=dict)
+    pending_opportunities: tuple[str, ...] = ()
+    failed_opportunities: tuple[str, ...] = ()
+    cancelled: bool = False
+
+    def to_dict(self) -> dict:
+        return {
+            "run_id": self.run_id,
+            "status": self.status,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "opportunities": [o.to_dict() for o in self.opportunities],
+            "scores": {k: v.to_dict() for k, v in self.scores.items()},
+            "counts": self.counts,
+            "snapshot_id": self.snapshot_id,
+            "stop_reasons": self.stop_reasons,
+            "pending_opportunities": list(self.pending_opportunities),
+            "failed_opportunities": list(self.failed_opportunities),
+            "cancelled": self.cancelled,
+        }
+
+
+class ResearchRunner:
+    def __init__(self, *, config: Config, store: Store, registry: Any,
+                 planner: Planner | None = None, enforcer: PolicyEnforcer | None = None,
+                 clock: Callable[[], str] | None = None, max_rounds: int | None = None,
+                 max_workers: int | None = None,
+                 cancel_token: CancellationToken | None = None,
+                 read_ranking: str = "baseline") -> None:
+        if read_ranking not in ("baseline", "rules"):
+            raise ValueError(f"Unknown original read ranking: {read_ranking}")
+        self.read_ranking = read_ranking
+        self.config = config
+        self.store = store
+        self.registry = registry
+        self.planner = planner or HeuristicPlanner(config)
+        self.enforcer = enforcer or PolicyEnforcer(config, store)
+        self.clock = clock or util.utc_now_iso
+        self.cancel_token = cancel_token or CancellationToken()
+        self.max_rounds = max_rounds or (self.enforcer.targeted_rounds + 1)
+        self.max_workers = max_workers or max(1, int(self.enforcer.concurrent_tasks))
+        budgets = config.thresholds.budgets
+        self.reads_per_observation = int(budgets.get("read_tasks_per_observation",
+                                                     DEFAULT_READS_PER_OBSERVATION))
+        self.reads_per_round = int(budgets.get("read_tasks_per_round",
+                                              DEFAULT_READS_PER_ROUND))
+        self._batch_started_at: str | None = None
+        self._evidence_model_rounds: set[tuple[str, str, int]] = set()
+        self._semantic_model_used: set[tuple[str, str]] = set()
+        #: 连续"本轮无任何新增可用线索"的轮数；由 stop_conditions.no_new_fact_rounds 决定上限
+        self._stale_rounds = 0
+        # source-level resilience state for the current process/batch
+        resilience = config.thresholds.get("tool_resilience", {}) or {}
+        self._max_tool_attempts = max(1, int(resilience.get("max_attempts", 2)))
+        self._circuit_threshold = max(1, int(resilience.get("circuit_breaker_failures", 2)))
+        self._source_failures: dict[tuple[str, str], int] = {}
+        self._circuit_sources: set[tuple[str, str]] = set()
+
+    def cancel(self, reason: str = "cancelled by host") -> None:
+        """Ask the current runner to stop at the next host boundary."""
+        self.cancel_token.cancel(reason)
+
+    @contextmanager
+    def _model_stream(self, run_id: str, opportunity_id: str, stage: str, *,
+                      kind: str, task_id: str | None = None):
+        bus = getattr(self.store, "event_bus", None)
+        set_hook = getattr(self.planner, "set_stream_hook", None)
+        if bus is None or set_hook is None:
+            yield
+            return
+
+        def publish(frames: int, characters: int) -> None:
+            bus.publish(Event("", run_id, stage, EventType.MODEL_STREAM,
+                              {"kind": kind, "frames": frames, "characters": characters},
+                              self.clock(), opportunity_id, task_id))
+
+        set_hook(publish)
+        try:
+            yield
+        finally:
+            set_hook(None)
+
+    # ------------------------------------------------------------------ #
+    # batch
+    # ------------------------------------------------------------------ #
+    def run_batch(self, run_id: str, *, resume: bool = False,
+                  max_opportunities: int | None = None) -> BatchRunResult:
+        run = self.store.get_run(run_id)
+        started = self.clock()
+        self._batch_started_at = started
+        run.status = RunStatus.RUNNING
+        self.store.update_run(run)
+        if self.cancel_token.cancelled:
+            self.store.log_event(run_id, "batch", "run_cancelled", {
+                "reason": self.cancel_token.reason, "phase": "before_start",
+            }, now=started)
+        self.store.log_event(run_id, "batch", "batch_start", {
+            "resume": resume, "cutoff_date": run.cutoff_date,
+            "tracks": list(run.tracks), "config_digest": run.config_digest, "read_ranking": self.read_ranking,
+            "runtime": {"python": sys.executable, "runner": __file__,
+                        "decision_digest": util.sha256_bytes(b"".join(marshal.dumps(method.__code__) for method in (
+                            self._round, self._evidence_followup_specs, self._run_evidence_followups,
+                            self._select_evidence_step, original_recoveries, research_review, comparison_evidence)))},
+        }, now=started)
+
+        opportunities = self.store.list_opportunities(run_id)
+        if max_opportunities:
+            opportunities = opportunities[:max_opportunities]
+        scheduled = {opportunity.opportunity_id for opportunity in opportunities}
+        results: list[OpportunityRunResult] = []
+        errors: list[str] = []
+        for opportunity in opportunities:
+            opportunity = self.store.get_opportunity(opportunity.opportunity_id, run_id)
+            if self.cancel_token.cancelled:
+                self.store.log_event(run_id, "batch", "run_cancelled", {
+                    "reason": self.cancel_token.reason, "phase": "between_opportunities",
+                }, opportunity_id=opportunity.opportunity_id, now=self.clock())
+                break
+            if resume and opportunity.research_status is ResearchStatus.FROZEN:
+                existing = self.store.get_score(opportunity.opportunity_id, run_id)
+                if existing is not None:
+                    results.append(OpportunityRunResult(
+                        opportunity_id=opportunity.opportunity_id,
+                        research_status="frozen", stop_reason="S_RESUME_SKIPPED",
+                        score=existing))
+                    continue
+            try:
+                results.append(self.run_opportunity(opportunity.opportunity_id, resume=resume))
+            except Exception as exc:  # one opportunity must not abort the batch
+                errors.append(f"{opportunity.opportunity_id}: {exc}")
+                self.store.log_event(run_id, "batch", "opportunity_error", {
+                    "error": str(exc)[:400], "error_type": type(exc).__name__,
+                    "traceback": traceback.format_exc(limit=2)[-800:],
+                }, opportunity_id=opportunity.opportunity_id, now=self.clock())
+                # never replace the record with an empty shell: only update status
+                try:
+                    broken = self.store.get_opportunity(opportunity.opportunity_id, run_id)
+                except Exception:
+                    broken = opportunity
+                broken.research_status = ResearchStatus.PARTIAL
+                broken.stage = "failed"
+                broken.updated_at = self.clock()
+                self.store.update_opportunity(broken)
+                results.append(OpportunityRunResult(
+                    opportunity_id=opportunity.opportunity_id,
+                    research_status="partial", stop_reason="S_ERROR",
+                    errors=(str(exc)[:200],)))
+
+            if (opportunity.track.value == "industry"
+                    and (not max_opportunities or len(opportunities) < max_opportunities)):
+                owners = {opportunity.opportunity_id}
+                if opportunity.opportunity_type in {"project_research", "procurement_lot"}:
+                    owners.add(opportunity.parent_opportunity_id)
+                for child in self.store.list_opportunities(run_id, track="industry"):
+                    if (child.parent_opportunity_id not in owners
+                            or child.opportunity_type not in {"site_research", "project_research", "procurement_lot"}
+                            or child.opportunity_id in scheduled):
+                        continue
+                    opportunities.append(child)
+                    scheduled.add(child.opportunity_id)
+                    if max_opportunities and len(opportunities) >= max_opportunities:
+                        break
+
+        # rank all scores per track/tier once the whole batch is frozen
+        scores = {s.opportunity_id: s for s in self.store.list_scores(run_id)}
+        opportunities_now = {o.opportunity_id: o for o in self.store.list_opportunities(run_id)}
+        try:
+            from ..decision.tiers import rank_scores
+            ranked = rank_scores(list(scores.values()), opportunities_now, self.config,
+                                 cutoff=run.cutoff_date)
+            for score in ranked:
+                self.store.save_score(score)
+                scores[score.opportunity_id] = score
+        except Exception as exc:  # ranking must not lose the frozen scores
+            self.store.log_event(run_id, "freezing", "ranking_error", {
+                "error": str(exc)[:300]}, now=self.clock())
+
+        if self.cancel_token.cancelled:
+            self.store.log_event(run_id, "batch", "run_cancelled", {
+                "reason": self.cancel_token.reason, "phase": "batch_end",
+            }, now=self.clock())
+        counts = self.store.counts(run_id)
+        processed = {r.opportunity_id for r in results}
+        pending = tuple(o.opportunity_id for o in opportunities_now.values()
+                        if o.opportunity_id not in processed
+                        and (o.research_status is not ResearchStatus.FROZEN or o.opportunity_id not in scores))
+        failed = tuple(r.opportunity_id for r in results if r.stop_reason == "S_ERROR")
+        any_partial = any(r.research_status != "frozen" for r in results)
+        final_status = (RunStatus.PARTIAL if pending or any_partial or errors or self.cancel_token.cancelled
+                        else RunStatus.FROZEN)
+        run = self.store.get_run(run_id)
+        run.status = final_status
+        self.store.update_run(run)
+        finished = self.clock()
+        snapshot = self._freeze_snapshot(run_id, now=finished)
+        stop_reasons = {r.opportunity_id: r.stop_reason for r in results}
+        self.store.log_event(run_id, "batch", "batch_end", {
+            "status": final_status.value,
+            "opportunities": len(results),
+            "claims_accepted": counts.get("accepted_claims", 0),
+            "snapshot_id": snapshot.snapshot_id,
+            "errors": errors[:5],
+            "pending_opportunities": list(pending),
+            "failed_opportunities": list(failed),
+            "cancelled": self.cancel_token.cancelled,
+        }, now=finished)
+        return BatchRunResult(
+            run_id=run_id, status=final_status.value, started_at=started,
+            finished_at=finished, opportunities=tuple(results), scores=scores,
+            counts=counts, snapshot_id=snapshot.snapshot_id, stop_reasons=stop_reasons,
+            pending_opportunities=pending, failed_opportunities=failed, cancelled=self.cancel_token.cancelled)
+
+    # ------------------------------------------------------------------ #
+    # one opportunity
+    # ------------------------------------------------------------------ #
+    def _run_lot_followup(self, run: Run, opportunity: Opportunity, entity: Entity, claims: Sequence[Claim], *,
+                          now: str, errors: list[str]) -> None:
+        if (getattr(self.registry, "offline_only", False) or not self.config.policy.permitted("public_search")
+                or self.cancel_token.cancelled):
+            return
+        origin = self.store.find_document(opportunity.origin_document_id or "")
+        if origin is None or origin.source_id not in {"S34", "S35", "S37", "S42"}:
+            return
+        if not any(cl.document_id == origin.document_id and cl.status is ClaimStatus.ACCEPTED
+                   and cl.fact_class == "willingness.procurement_event" for cl in claims):
+            return
+        routes = [(origin.source_id, "成交 更正 续采 验收")]
+        if origin.source_id == "S42":
+            routes.append(("S29", "成交 预算 技术规格 接口"))
+        else:
+            routes.extend((("S29", "交付验收 履约验收 验收报告"),
+                           ("S29", "计量检定 校准证书 校验记录"),
+                           ("S29", "联动调试 运行台账 试运行报告")))
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        if budget.requests_remaining <= 0:
+            return
+        searches = []
+        for source, query in routes:
+            if source not in self.config.sources:
+                continue
+            key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                                   "lot": origin.document_id, "source": source, "query": query})
+            task = self.store.find_task_by_key(run.run_id, key)
+            if task is None:
+                if self.enforcer.budget(run.run_id, opportunity.opportunity_id).cards_remaining <= 0:
+                    continue
+                task = QueryTask(
+                    task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id, "LOT_TRACE", source, query),
+                    run_id=run.run_id, opportunity_id=opportunity.opportunity_id, card_id="Q15", tool="search_records",
+                    target_gap="核对同标包结果、续采、实际验收、计量或运行原件", sources=(source,),
+                    params={"query": query, "max_results": 10, "lot_origin_document_id": origin.document_id},
+                    idempotency_key=key, query_version=1, status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+                )
+                self.store.add_task(task)
+                self._record_card_once(run.run_id, opportunity.opportunity_id, card_id=task.card_id)
+                self.store.log_event(run.run_id, "planning", EventType.PROCUREMENT_FOLLOWUP_PLANNED, {
+                    "task_id": task.task_id, "buyer": opportunity.buyer, "project_ref": opportunity.project_ref,
+                    "source": source, "query": query, "document_id": origin.document_id,
+                }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+            searches.append(task)
+        if not searches:
+            return
+        self._set_stage(opportunity, "executing", now=now)
+        executions = self._execute_tasks([t for t in searches if t.status is TaskStatus.QUEUED],
+                                         run, opportunity, entity, 0, now=now, errors=errors)
+        for result in executions:
+            self._persist_execution(result, (), run, opportunity, 0, now=now)
+        task_ids = {task.task_id for task in searches}
+        observations = [obs for obs in self.store.list_observations(run.run_id, opportunity.opportunity_id)
+                        if obs.task_id in task_ids]
+        queued_reads = [task for task in self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+                        if task.status is TaskStatus.QUEUED and task.params.get("lot_search_task_id") in task_ids]
+        reads = self._auto_read_tasks([SimpleNamespace(observation=obs, documents=()) for obs in observations],
+                                      run, opportunity, entity, now=now)
+        self._set_stage(opportunity, "verifying", now=now)
+        self._run_linked_reads([*queued_reads, *reads], run, opportunity, entity, 0, now=now, errors=errors)
+        # Successor results go to their own opportunity under the same verified buyer.
+        if origin.source_id == "S42" and opportunity.parent_opportunity_id:
+            owner = self.store.get_opportunity(opportunity.parent_opportunity_id, run.run_id)
+            self._bind_procurement_lots(run, owner, entity, now=now, discovered_from=opportunity)
+
+    def _run_budget_project(self, run: Run, opportunity: Opportunity, entity: Entity, *,
+                            now: str, errors: list[str], resume: bool) -> OpportunityRunResult:
+        from ..tools.project_scope import project_scope
+
+        if resume:
+            self.store.reset_failed_tasks(run.run_id, opportunity.opportunity_id)
+        if self.cancel_token.cancelled:
+            return self._freeze(run, opportunity, entity, stop_reason=RC.S_CANCELLED, rounds=0, errors=errors)
+        origin_id = opportunity.origin_document_id
+        scope = project_scope(self.store, self.config, run, opportunity, entity, origin_id, opportunity.title)
+        if scope is None:
+            return self._freeze(run, opportunity, entity, stop_reason=RC.S_ACCESS_BLOCKED, rounds=0, errors=errors)
+        if not self.enforcer.budget(run.run_id, opportunity.opportunity_id).rounds_used:
+            self.enforcer.record_round(run.run_id, opportunity.opportunity_id)
+        self._set_stage(opportunity, "planning", now=now)
+        scoped = scope["kind"] in {"permit", "declared", "environmental_approval"}
+        if scoped:
+            self._set_stage(opportunity, "executing", now=now)
+            for step in range(min(self.max_rounds, 2)):
+                claims = self._verify_conflicts(opportunity, run.run_id, now=now)
+                score = self._evaluate(opportunity, claims, self._documents(run.run_id), cutoff=run.cutoff_date)
+                self._build_gaps(opportunity, score, claims, run.run_id, now=now)
+                if self._has_ban(claims) or self.cancel_token.cancelled:
+                    break
+                attempted = self._run_evidence_followups(run, opportunity, entity, step, now=now, errors=errors)
+                if attempted and self.enforcer.budget(run.run_id, opportunity.opportunity_id).rounds_used <= step:
+                    self.enforcer.record_round(run.run_id, opportunity.opportunity_id)
+        else:
+            self._queue_project_trace(run, opportunity, entity, origin_id, opportunity.title, now=now)
+            if scope.get("subject_relation_quote") and "S42" in self.config.sources:
+                self._queue_project_trace(run, opportunity, entity, origin_id, opportunity.title, now=now, source="S42")
+            self._set_stage(opportunity, "executing", now=now)
+            executions = self._execute_ready_tasks(run, opportunity, entity, 0, now=now, errors=errors)
+            # Persist search observations first so a resumed project can still read their originals.
+            for result in executions:
+                self._persist_execution(result, (), run, opportunity, 0, now=now)
+            if resume:
+                current_ids = {result.observation.task_id for result in executions}
+                observations = self.store.list_observations(run.run_id, opportunity.opportunity_id)
+                executions.extend(SimpleNamespace(observation=obs, documents=()) for obs in observations
+                                  if obs.tool == "search_records" and obs.task_id not in current_ids)
+            reads = self._auto_read_tasks(executions, run, opportunity, entity, now=now)
+            self._set_stage(opportunity, "verifying", now=now)
+            self._run_linked_reads(reads, run, opportunity, entity, 0, now=now, errors=errors)
+        self._set_stage(opportunity, "verifying", now=now)
+        ids = dict.fromkeys(document_id for obs in self.store.list_observations(run.run_id, opportunity.opportunity_id)
+                            if obs.tool == "read_document" for document_id in obs.document_ids)
+        current = [doc for doc_id in ids if (doc := self.store.find_document(doc_id)) is not None]
+        linked = self._linked_read_tasks(run, opportunity, now=now, documents=current)
+        self._run_linked_reads(linked, run, opportunity, entity, 0, now=now, errors=errors)
+        self._bind_procurement_lots(run, opportunity, entity, now=now)
+        claims = self._verify_conflicts(opportunity, run.run_id, now=now)
+        self._update_window(opportunity, claims, now=now, cutoff=run.cutoff_date)
+        reason = RC.S_CANCELLED if self.cancel_token.cancelled else RC.S_REVIEWABLE
+        rounds = self.enforcer.budget(run.run_id, opportunity.opportunity_id).rounds_used
+        return self._freeze(run, opportunity, entity, stop_reason=reason, rounds=rounds, errors=errors)
+
+    def run_opportunity(self, opportunity_id: str, *, resume: bool = False) -> OpportunityRunResult:
+        opportunity = self.store.get_opportunity(opportunity_id)
+        run_id = opportunity.run_id
+        run = self.store.get_run(run_id)
+        entity = self.store.get_entity(opportunity.entity_id, run_id)
+        now = self.clock()
+        errors: list[str] = []
+
+        if opportunity.opportunity_type == "procurement_lot":
+            claims = self.store.list_claims(opportunity_id, run_id)
+            self._update_window(opportunity, claims, now=now, cutoff=run.cutoff_date)
+            self._install_model_budget_hook(run_id, opportunity_id)
+            if resume and not self.cancel_token.cancelled:
+                self.store.reset_failed_tasks(run_id, opportunity_id)
+            self._run_lot_followup(run, opportunity, entity, claims, now=now, errors=errors)
+            claims = self.store.list_claims(opportunity_id, run_id)
+            reads = self._linked_read_tasks(run, opportunity, now=now, lot_claims=claims)
+            if reads and not self.cancel_token.cancelled:
+                self._run_linked_reads(reads, run, opportunity, entity, 0, now=now, errors=errors)
+            self._verify_retained_lot_dossier(run, opportunity, entity, now=now)
+            claims = self._verify_conflicts(opportunity, run_id, now=now)
+            self._update_window(opportunity, claims, now=now, cutoff=run.cutoff_date)
+            if opportunity.window_status.terminal_for_new_purchase:
+                reason = RC.S_WINDOW_CLOSED
+            elif opportunity.window_status is WindowStatus.CLOSED_PENDING_RESULT:
+                reason = RC.S_WINDOW_DEADLINE
+            else:
+                reason = RC.S_REVIEWABLE
+            return self._freeze(run, opportunity, entity, stop_reason=reason, rounds=0, errors=errors)
+
+        if opportunity.opportunity_type == "project_research":
+            return self._run_budget_project(run, opportunity, entity, now=now, errors=errors, resume=resume)
+
+        checkpoint = self.store.get_last_checkpoint(run_id, opportunity_id) if resume else None
+        state = checkpoint.get("state", {}) if checkpoint else {}
+        # A task checkpoint records the in-progress round. A round boundary
+        # already records the next round. Both use a zero-based resume cursor.
+        round_index = int(state.get("round_index", state.get("rounds", 0)))
+        stop_reason = str(state.get("stop_reason", "")) if state else ""
+        self._stale_rounds = int(state.get("stale_rounds", 0) or 0)
+        followup_id: str | None = None
+
+        if resume:
+            self._install_model_budget_hook(run_id, opportunity_id)
+            retried = self.store.reset_failed_tasks(run_id, opportunity_id)
+            try:
+                recovered = self._recover_pending_observations(run, opportunity, entity,
+                                                               now=self.clock(), round_index=round_index)
+            except ModelBudgetExceeded:
+                recovered = 0
+                stop_reason = RC.S_BUDGET
+            except RunCancelled:
+                recovered = 0
+                stop_reason = RC.S_CANCELLED
+            if retried or recovered:
+                self.store.log_event(run_id, "attribution", "resume_recovery", {
+                    "retried_failed_tasks": retried,
+                    "recovered_observations": recovered,
+                }, opportunity_id=opportunity_id, now=self.clock())
+            self.enforcer.record_round(run_id, opportunity_id)
+            self._discover_site_opportunities(run, opportunity, entity, now=now)
+            self._discover_budget_projects(run, opportunity, entity, now=now)
+            self._bind_procurement_lots(run, opportunity, entity, now=now)
+        else:
+            opportunity.research_status = ResearchStatus.RUNNING
+            opportunity.updated_at = now
+            self.store.update_opportunity(opportunity)
+            self._set_stage(opportunity, "attribution", now=now)
+            self.enforcer.record_round(run_id, opportunity_id)
+
+        if self.cancel_token.cancelled:
+            self.store.log_event(run_id, "attribution", "run_cancelled", {
+                "reason": self.cancel_token.reason, "phase": "before_opportunity",
+            }, opportunity_id=opportunity_id, now=now)
+        self.store.log_event(run_id, "attribution", "opportunity_start", {
+            "track": opportunity.track.value,
+            "execution_unit": opportunity.execution_unit,
+            "round_index": round_index,
+            "resume": resume,
+        }, opportunity_id=opportunity_id, now=now)
+
+        prior_claims = self.store.list_claims(opportunity_id, run_id)
+        if prior_claims:
+            followup = self._update_window(opportunity, prior_claims, now=now, cutoff=run.cutoff_date)
+            if followup is not None:
+                followup_id = followup.opportunity_id
+        self._install_model_budget_hook(run_id, opportunity_id)
+        rounds = round_index
+        while not stop_reason and rounds < self.max_rounds:
+            if self.cancel_token.cancelled:
+                stop_reason = RC.S_CANCELLED
+                break
+            if self._has_ban(prior_claims):
+                stop_reason = RC.S_BAN_STOP
+                break
+            if opportunity.window_status.terminal_for_new_purchase:
+                stop_reason = RC.S_WINDOW_CLOSED
+                break
+            if self._procurement_deadline_expired(run, opportunity):
+                stop_reason = RC.S_WINDOW_DEADLINE
+                break
+            if self._deadline_reached(run, self.clock()):
+                stop_reason = RC.S_CUTOFF_REACHED
+                break
+            budget = self.enforcer.budget(run_id, opportunity_id)
+            if (getattr(self.planner, "name", "") not in ("", "heuristic")
+                    and budget.model_calls_used >= self.enforcer.model_calls_per_opportunity):
+                stop_reason = RC.S_BUDGET
+                break
+            try:
+                stop_reason = self._round(run, opportunity, entity, rounds,
+                                          now=self.clock(), errors=errors)
+            except RunCancelled:
+                stop_reason = RC.S_CANCELLED
+                errors.append(f"cancelled: {self.cancel_token.reason}")
+            except ModelBudgetExceeded:
+                stop_reason = RC.S_BUDGET
+            rounds += 1
+            self.store.save_checkpoint(Checkpoint(
+                checkpoint_id=util.make_id("CP", run_id, opportunity_id, rounds),
+                run_id=run_id, opportunity_id=opportunity_id, stage=opportunity.stage or "round",
+                state={"round_index": rounds, "stop_reason": stop_reason,
+                       "stale_rounds": self._stale_rounds},
+                created_at=self.clock()))
+            if stop_reason:
+                break
+        if not stop_reason:
+            stop_reason = RC.S_MAX_ROUNDS
+        if not followup_id:
+            try:
+                followup_id = getattr(opportunity, "_followup_opportunity_id", None)
+            except Exception:
+                followup_id = None
+
+        result = self._freeze(run, opportunity, entity, stop_reason=stop_reason,
+                              rounds=rounds, errors=errors)
+        result.followup_opportunity_id = followup_id
+        return result
+
+    # ------------------------------------------------------------------ #
+    # resume recovery
+    # ------------------------------------------------------------------ #
+    def _ensure_first_round_coverage(self, run_id: str, opportunity: Opportunity,
+                                     ctx: PlanningContext, proposals: list[ActionProposal],
+                                     *, round_index: int, now: str) -> list[ActionProposal]:
+        """Host-enforced first-round baseline: Q01–Q06 (academic) must be attempted.
+
+        The model may propose only papers (or only two cards).  The design requires
+        identity, methods, high-throughput, shared instruments, project funding and
+        team/student status in the first round.  Merge the deterministic baseline
+        instead of silently accepting a narrow model plan.
+        """
+        if round_index != 0:
+            return proposals
+        fallback = getattr(self.planner, "fallback", None)
+        if fallback is None:
+            return proposals
+        playbook = self.config.playbooks.get(opportunity.track.value)
+        required = list(playbook.first_round) if playbook is not None else []
+        if not required:
+            return proposals
+        available = {c.card_id for c in ctx.available_cards}
+        required = [card_id for card_id in required if card_id in available]
+        deferred = [card_id for card_id in (playbook.first_round if playbook else [])
+                    if card_id not in available]
+        if not required:
+            return proposals
+        existing = {p.card_id for p in proposals if p.card_id}
+        missing = [card_id for card_id in required if card_id not in existing]
+        if not missing:
+            return proposals
+        try:
+            baseline = fallback.propose_actions(ctx)
+        except Exception:
+            baseline = []
+        by_card = {p.card_id: p for p in baseline
+                   if getattr(p, "action", None) is not None
+                   and p.card_id in missing}
+        added = [by_card[card_id] for card_id in missing if card_id in by_card]
+        if not added:
+            return proposals
+        # Keep the model's required-card proposals and fill the missing cards.
+        capacity = max(0, int(ctx.budget.cards_remaining))
+        required_proposals = {p.card_id: p for p in added}
+        required_proposals.update((p.card_id, p) for p in proposals if p.card_id in required)
+        merged = [required_proposals[card_id] for card_id in required if card_id in required_proposals]
+        merged.extend(p for p in proposals if p.card_id not in required)
+        merged = merged[:capacity] if capacity else merged
+        self.store.log_event(run_id, "planning", "plan_coverage_merged", {
+            "required": required,
+            "deferred_to_followup": deferred,
+            "added": [p.card_id for p in added],
+            "model_cards": [p.card_id for p in proposals if p.card_id],
+        }, opportunity_id=opportunity.opportunity_id, now=now)
+        return merged
+
+    def _ensure_deferred_academic_coverage(self, ctx: PlanningContext, proposals: list[ActionProposal],
+                                          *, now: str) -> list[ActionProposal]:
+        if (ctx.round_index == 0 or ctx.opportunity.track is not Track.ACADEMIC
+                or ctx.entity.identity_status == "ambiguous"
+                or any(p.action is ActionName.REQUEST_REVIEW for p in proposals)):
+            return proposals
+        playbook = self.config.playbooks.get(Track.ACADEMIC.value)
+        if playbook is None:
+            return proposals
+        required = [card for card in ctx.available_cards if card.card_id in playbook.first_round]
+        if not required:
+            return proposals
+        proposed = {p.card_id: p for p in reversed(proposals) if p.action is ActionName.SEARCH}
+        fallback = getattr(self.planner, "fallback", None)
+        if not isinstance(fallback, HeuristicPlanner):
+            fallback = HeuristicPlanner(self.config)
+        baseline = []
+        added = []
+        for card in required:
+            action = proposed.get(card.card_id)
+            if action is None:
+                action = fallback.search_for_card(card, ctx)
+                if action is None:
+                    continue
+                added.append(card.card_id)
+            baseline.append(action)
+        if added:
+            self.store.log_event(ctx.run.run_id, "gap_check", EventType.PLAN_COVERAGE_MERGED, {
+                "required": [card.card_id for card in required], "added": added,
+                "round_index": ctx.round_index,
+            }, opportunity_id=ctx.opportunity.opportunity_id, now=now)
+        issued = {action.card_id for action in baseline}
+        return baseline + [p for p in proposals if p.action is not ActionName.SEARCH or p.card_id not in issued]
+
+    def _card_dimensions(self, card_id: str) -> tuple[str, ...]:
+        card = self.config.cards.get(card_id)
+        if not card:
+            return ()
+        return tuple(dict.fromkeys(self.config.rubric.judgment_keys[key].dimension for key in card.judgment_keys))
+
+    def _select_evidence_step(self, run: Run, opportunity: Opportunity, round_index: int,
+                              options: Sequence[EvidenceOption], claims: Sequence[Claim],
+                              gaps: Sequence[Gap], *, phase: str, max_choices: int, now: str) -> tuple:
+        if self.config.thresholds.get("budgets.evidence_history_ranking", False) and any(o.route for o in options):
+            history = collect_evidence_history(self.store.list_tasks(opportunity.opportunity_id, run.run_id),
+                self.store.list_observations(run.run_id, opportunity.opportunity_id), claims,
+                documents=self._documents(run.run_id), config=self.config, cutoff=run.cutoff_date)
+            options = [replace(option, history=history[option.route]) if option.route in history else option
+                       for option in options]
+        gap = next((item for item in gaps if item.reason_code.endswith(("_ASSOCIATION", "_INTENT", "_NEED"))),
+                   gaps[0] if gaps else None)
+        if phase == "window":
+            gap = next((item for item in gaps if item.reason_code == G_WINDOW_UNKNOWN), gap)
+        gap_code = gap.reason_code if gap else ""
+        option_gap_codes = business_gaps_by_option(options, gaps) if parallel_workflow_enabled(self.config) else None
+        parallel_gaps = {item.reason_code: item for item in gaps if item.reason_code in (option_gap_codes or {}).values()}
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        scope = (run.run_id, opportunity.opportunity_id, round_index)
+        accepted = [claim for claim in claims if claim.status is ClaimStatus.ACCEPTED
+                    and claim.support is Support.SUPPORT and claim.opportunity_id == opportunity.opportunity_id]
+        entity = self.store.get_entity(opportunity.entity_id, run.run_id)
+        role = infer_performing_role(accepted, opportunity=opportunity, entity=entity,
+            texts={claim.document_id: self.store.get_document_text(claim.document_id) or "" for claim in accepted})
+        chat = getattr(self.planner, "_chat_claims", None)
+
+        attempted_model = False
+
+        def model(payload):
+            nonlocal attempted_model
+            attempted_model = True
+            self._evidence_model_rounds.add(scope)
+            payload.update(gap_description=util.public_event_text(gap.description if gap and not parallel_gaps else "", limit=220),
+                verified_facts=[{"claim_id": claim.claim_id, "document_id": claim.document_id,
+                                 "fact": util.public_event_text(claim.fact, limit=160),
+                                 "quote": util.public_event_text(claim.quote, limit=150)} for claim in accepted[-6:]])
+            if parallel_gaps:
+                payload["parallel_gap_descriptions"] = {
+                    code: util.public_event_text(item.description, limit=150) for code, item in parallel_gaps.items()}
+            review = research_review(gaps, claims, self._documents(run.run_id),
+                self.store.list_tasks(opportunity.opportunity_id, run.run_id),
+                self.store.list_observations(run.run_id, opportunity.opportunity_id))
+            if review:
+                payload["research_review"] = review[:2]
+            return self._auxiliary_model_call(run, opportunity, "evidence_decision", chat,
+                "依据当前缺口和已核原文从给定选项选择最能推进判断的动作。只输出指定 JSON。"
+                "写可公开核对的依据和可检验的条件，区分查找目标与已核事实。"
+                "比较选项能否区分不同的执行方、阶段或用途，优先选能取得判别字段的独立原件。"
+                "零命中、访问失败和原件未披露仅记录为待核，反证必须有直接原文。",
+                json.dumps(payload, ensure_ascii=False), now=now)
+
+        use_model = (callable(chat) and scope not in self._evidence_model_rounds
+                     and all(option.estimated_requests > 0 for option in options)
+                     and budget.model_calls_used + 2 < self.enforcer.model_calls_per_opportunity)
+        weights = {gap.dimension.value: self.config.rubric.weight(opportunity.track.value, gap.dimension.value)
+                   for gap in gaps if gap.reason_code == "G_MISSING_DIMENSION" and gap.dimension is not None}
+        kwargs = {"gap_code": gap_code, "role": role, "requests_remaining": budget.requests_remaining,
+                  "max_choices": max_choices, "missing_weights": weights, "option_gap_codes": option_gap_codes}
+        originals = (comparison_evidence(options, claims, self._documents(run.run_id), opportunity, run.cutoff_date)
+                     if use_model and len(options) > 1 else None)
+        try:
+            decision = choose_evidence_next(options, **kwargs, model=model if use_model else None,
+                                            compared_evidence=originals)
+        except ModelBudgetExceeded:
+            decision = choose_evidence_next(options, **kwargs)
+        if attempted_model and decision.method == "rule":
+            self.store.log_event(run.run_id, "gap_check", EventType.LLM_FALLBACK, {
+                "kind": "evidence_decision", "impact": "rules_decision",
+            }, opportunity_id=opportunity.opportunity_id, now=self.clock())
+        if not decision.option_ids:
+            return (), {}
+        choice_map = {option.option_id: option for option in options}
+        if option_gap_codes is not None:
+            gap_code = option_gap_codes.get(decision.option_ids[0], "")
+            gap = parallel_gaps.get(gap_code)
+        decided = {"decision_id": util.make_id("ED", *scope, phase, *decision.option_ids),
+                   "round_index": round_index, "phase": phase, "gap_code": gap_code, "performing_role": role,
+                   "question": util.public_event_text(gap.description if gap else "要核对哪项事实", limit=200),
+                   "selected": [{"option_id": key, "card_id": choice_map[key].card_id,
+                                 "question": choice_map[key].question, "kind": choice_map[key].kind}
+                                for key in decision.option_ids],
+                   "evidence_ids": list(decision.evidence_ids), "reason": decision.reason,
+                   "expected_change": decision.expected_change, "stop_if": decision.stop_if,
+                   "method": decision.method, "requests_remaining": budget.requests_remaining}
+        if decision.comparison:
+            decided["comparison"] = {**decision.comparison,
+                                     "target_dimensions": list(choice_map[decision.option_ids[0]].target_dimensions)}
+            decided["compared_question"] = util.public_event_text(
+                choice_map[decision.comparison["compared_with"]].question, limit=180)
+        remaining = dict(weights)
+        for selected in decided["selected"]:
+            option = choice_map[selected["option_id"]]
+            if option_gap_codes is not None:
+                selected["gap_code"] = option_gap_codes.get(option.option_id, "")
+            selected.update(option.estimate(remaining))
+            for dim in option.target_dimensions:
+                remaining.pop(dim, None)
+        self.store.log_event(run.run_id, "gap_check", EventType.EVIDENCE_DECISION, decided,
+                             opportunity_id=opportunity.opportunity_id, now=now)
+        return decision.option_ids, decided
+
+    def _choose_planned_actions(self, ctx: PlanningContext, proposals: list[ActionProposal], *, now: str) -> tuple:
+        if ctx.round_index == 0 or any(p.action is ActionName.REQUEST_REVIEW for p in proposals):
+            return proposals, {}
+        refs = ctx.evidence_refs()
+        if not refs:
+            return proposals, {}
+        playbook = self.config.playbooks.get(ctx.opportunity.track.value)
+        baseline = set(playbook.first_round) if playbook and ctx.opportunity.track is Track.ACADEMIC else set()
+        kind_by_card = {"Q03": "paper_methods", "Q04": "shared_instrument", "Q05": "official_project",
+                        "Q08": "field_trial", "Q11": "participant_role", "Q15": "procurement_window",
+                        "Q24": "interface", "Q28": "operating_record", "Q30": "participant_role"}
+        parallel = parallel_workflow_enabled(self.config)
+        if parallel:
+            kind_by_card.update(Q14="procurement_window", Q27="official_project", Q29="operating_record")
+        candidates = {}
+        options = []
+        for index, proposal in enumerate(proposals):
+            card = proposal.card_id
+            if (proposal.action is not ActionName.SEARCH or card in baseline - set(ctx.tried_cards)
+                    or (card == "Q15" and ctx.opportunity.project_ref)):
+                continue
+            if self.enforcer.check_action(proposal, stage=ctx.stage, opportunity=ctx.opportunity,
+                    run_id=ctx.run.run_id, card_attempts={s["card_id"]: s["attempts"] for s in ctx.card_states}):
+                continue
+            params = proposal.params or {}
+            specification = self.config.cards.get(card)
+            route_sources = params.get("sources") or (specification.source_ids if specification else ())
+            if specification and specification.source_queries and not params.get("experiment_probe"):
+                route_sources = (*route_sources, *specification.source_queries)
+            query = str(params.get("query") or "")
+            kind = kind_by_card.get(card, "additional_search")
+            if card in {"Q04", "Q24", "Q28", "Q30"} and re.search(r"委外|委托检测|报告交付|外协", query):
+                kind = "external_testing"
+            option_id = f"{card}-{index + 1}"
+            candidates[option_id] = proposal
+            probe = params.get("experiment_probe")
+            options.append(EvidenceOption(option_id, card, kind, proposal.target_gap or query,
+                         (*probe.get("basis_document_ids", ()), probe["document_id"], *refs) if probe else refs, query,
+                         max(1, len(params.get("sources") or ())) + 1,
+                         self._card_dimensions(card), evidence_route(proposal.tool or "search_records", card, route_sources)))
+        if not options:
+            return proposals, {}
+        ordered, decision = self._select_evidence_step(ctx.run, ctx.opportunity, ctx.round_index, options,
+            ctx.claims, ctx.gaps, phase="plan", max_choices=1, now=now)
+        if not ordered and not (parallel or self.config.thresholds.get("budgets.evidence_history_ranking", False)):
+            return proposals, {}
+        accepted = [candidates[key] for key in ordered]
+        considered = {id(item) for item in candidates.values()}
+        # Baseline tasks and explicit review/stop proposals keep their existing route.
+        return ([p for p in proposals if id(p) not in considered] + accepted,
+                {id(item): decision for item in accepted})
+
+    def _auxiliary_model_call(self, run: Run, opportunity: Opportunity, kind: str, chat, system: str,
+                              payload: str, *, now: str, task_id: str | None = None):
+        stage = "verifying" if kind == "semantic_review" else "gap_check"
+        details = {"kind": kind, "planner": getattr(self.planner, "name", "")}
+        self.store.log_event(run.run_id, stage, EventType.MODEL_CALL_STARTED, details,
+                             opportunity_id=opportunity.opportunity_id, task_id=task_id, now=now)
+        started = time.perf_counter()
+        event_type = EventType.MODEL_CALL_FINISHED
+        error = ""
+        try:
+            with self._model_stream(run.run_id, opportunity.opportunity_id, stage, kind=kind, task_id=task_id):
+                response = chat(system, payload)
+            self.cancel_token.check()
+            return response
+        except RunCancelled as exc:
+            event_type = EventType.MODEL_CALL_CANCELLED
+            details["reason"] = util.public_event_text(exc.reason)
+            raise
+        except Exception as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            self.store.log_event(run.run_id, stage, event_type, {
+                **details, "duration_ms": int((time.perf_counter() - started) * 1000), "error": error,
+            }, opportunity_id=opportunity.opportunity_id, task_id=task_id, now=self.clock())
+
+    def _install_model_budget_hook(self, run_id: str, opportunity_id: str) -> None:
+        setter = getattr(self.planner, "set_model_call_hook", None)
+        if not callable(setter):
+            return
+
+        lock = threading.Lock()
+
+        def _reserve() -> None:
+            with lock:
+                limit = int(self.enforcer.model_calls_per_opportunity)
+                used = int(self.store.budget_used(run_id, opportunity_id).get("model_calls", 0))
+                if used >= limit:
+                    self.store.log_event(run_id, "planning", "model_budget_exceeded", {
+                        "limit": limit, "used": used,
+                    }, opportunity_id=opportunity_id, now=self.clock())
+                    raise ModelBudgetExceeded(limit, used)
+                self.store.add_budget(run_id, opportunity_id, "model_calls", 1)
+
+        setter(_reserve)
+
+    def _set_stage(self, opportunity: Opportunity, stage: str, *, now: str) -> None:
+        previous = opportunity.stage
+        if previous == stage:
+            return
+        opportunity.stage = stage
+        opportunity.updated_at = now
+        self.store.update_opportunity(opportunity)
+        self.store.log_event(opportunity.run_id, "stage", "stage_transition", {
+            "from": previous, "to": stage,
+        }, opportunity_id=opportunity.opportunity_id, now=now)
+
+    def _recover_pending_observations(self, run: Run, opportunity: Opportunity,
+                                      entity: Entity, *, now: str, round_index: int = 0) -> int:
+        """Read + verify observations that were committed before a crash."""
+        from ..evidence.verifier import VerifyContext, verify_batch
+
+        if not self.config.policy.permitted("claim_submit"):
+            return 0
+        recovered = 0
+        for observation in self.store.unread_observations(run.run_id, opportunity.opportunity_id):
+            documents: dict[str, DocumentVersion] = {}
+            texts: dict[str, str] = {}
+            for document_id in observation.document_ids:
+                doc = self.store.find_document(document_id)
+                if doc is not None:
+                    documents[document_id] = doc
+                text = self.store.get_document_text(document_id)
+                if text:
+                    texts[document_id] = text
+            if not documents:
+                continue
+            claims = self.store.list_claims(opportunity.opportunity_id, run.run_id)
+            reading_ctx = build_reading_context(
+                run=run, opportunity=opportunity, entity=entity, observation=observation,
+                documents=documents, texts=texts, claims=claims,
+                question=self._reading_question(run.run_id, observation))
+            proposals, article_reading = self._read_original(reading_ctx, allow_additional=False, now=now)
+            proposals = self._review_reading_proposals(reading_ctx, proposals, now=now, allow_model=False)
+            if not proposals:
+                self.store.mark_observation_read(run.run_id, observation.observation_id, now=now,
+                                                 article_reading=article_reading)
+                continue
+            all_documents = {**self._documents(run.run_id), **documents}
+            all_texts = {**self.store.list_document_texts(run.run_id), **texts}
+            context = VerifyContext(
+                run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date), config=self.config,
+                store=self.store, opportunity=opportunity, entity=entity,
+                documents=all_documents, texts=all_texts)
+            decisions = verify_batch(proposals, context, now=now)
+            batch = [d.claim for d in decisions if d.claim is not None]
+            inserted_claims: list[Claim] = []
+            inserted = self.store.add_claims(batch, inserted_claims=inserted_claims)
+            self.store.save_checkpoint(Checkpoint(
+                checkpoint_id=util.make_id("CP", run.run_id, opportunity.opportunity_id,
+                                           "recover", observation.observation_id),
+                run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+                stage="verifying",
+                state={"round_index": round_index,
+                       "recovered_observation": observation.observation_id,
+                       "claims_inserted": inserted},
+                created_at=now))
+            self.store.mark_observation_read(run.run_id, observation.observation_id, now=now,
+                                             article_reading=article_reading)
+            recovered += inserted
+            self._log_verification(run, opportunity, decisions, inserted_claims, now=now, observation=observation)
+            self.store.log_event(run.run_id, "verifying", "observation_recovered", {
+                "observation_id": observation.observation_id,
+                "documents": list(documents),
+                "claims_inserted": inserted,
+                "reason_codes": sorted({d.reason_code for d in decisions}),
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+        return recovered
+
+    # ------------------------------------------------------------------ #
+    # inner loop
+    # ------------------------------------------------------------------ #
+    def _experiment_state(self, run, opportunity, entity, documents, observations, tasks, claims):
+        if not (opportunity.track is Track.ACADEMIC and workflow_enabled(self.config, Track.ACADEMIC)):
+            return None, {}
+        focus = find_experiment_focus(observations, documents, self.store.get_document_text,
+                                      cutoff=run.cutoff_date, tasks=tasks)
+        if not focus:
+            return None, {}
+        review = experiment_review(focus, observations, tasks, documents, claims,
+                                   names=(entity.canonical_name, *entity.aliases, entity.group_name),
+                                   unit=entity.primary_unit, cutoff=run.cutoff_date,
+                                   read_text=self.store.get_verified_document_text)
+        return focus, review
+
+    def _experiment_probe_action(self, focus, review, run, opportunity, entity, stage, attempts):
+        if (not focus or not review["next_phase"] or not entity.primary_unit
+                or getattr(self.registry, "offline_only", False)):
+            return None
+        phase = review["next_phase"]
+        gap = review["next_gap"]
+        timeline = review["timeline"]
+        batch = timeline.get("batch", "")
+        source, query = focus.route(phase, name=entity.canonical_name, unit=entity.primary_unit, gap=gap, batch=batch)
+        card = self.config.cards.get(PROBE_CARD)
+        if not card or source not in card.source_ids:
+            return None
+        entries = list(timeline.get("known", {}).values())
+        entries.extend(entry for group in timeline.get("conflicts", {}).values() for entry in group)
+        basis = list(dict.fromkeys(entry["document_id"] for entry in entries))
+        action = ActionProposal(ActionName.SEARCH, target_gap=review["question"], card_id=PROBE_CARD,
+                                tool="search_records", params={"query": query, "sources": [source],
+                                "experiment_probe": {"document_id": focus.document_id, "phase": phase,
+                                                     "gap": gap, "batch": batch, "basis_document_ids": basis}},
+                                decision_summary=("根据同批次已回读的时间记录缩小待核问题。" if gap else
+                                                  "根据同一篇论文的实验对象与上一入口的返回核对实际运行环节。"))
+        if not self.enforcer.check_action(action, stage=stage, opportunity=opportunity,
+                                          run_id=run.run_id, card_attempts=attempts):
+            return action
+        return None
+
+    def _round(self, run: Run, opportunity: Opportunity, entity: Entity,
+               round_index: int, *, now: str, errors: list[str]) -> str:
+        run_id = run.run_id
+        opportunity_id = opportunity.opportunity_id
+        if self.cancel_token.cancelled:
+            return RC.S_CANCELLED
+        # On resume, finish already allocated searches/reads before asking the
+        # planner for unrelated work. The query ledger is the durable queue.
+        self._run_evidence_followups(run, opportunity, entity, round_index, now=now,
+                                     errors=errors, allow_new=False)
+        accepted_before = sum(1 for c in self.store.list_claims(opportunity_id, run_id)
+                              if c.status is ClaimStatus.ACCEPTED)
+        claims = self.store.list_claims(opportunity_id, run_id)
+        documents = self._documents(run_id)
+        tasks = self.store.list_tasks(opportunity_id, run_id)
+        gaps = self.store.list_gaps(opportunity_id, run_id=run_id, status="open")
+        observations = self.store.list_observations(run_id, opportunity_id)
+        prior_leads = self._lead_keys(observations)
+        focus, experiment = self._experiment_state(run, opportunity, entity, documents, observations, tasks, claims)
+        prior_academic = (academic_progress(self._evaluate(opportunity, claims, documents, cutoff=run.cutoff_date),
+                                            observations, run.cutoff_date)
+                          if workflow_enabled(self.config, Track.ACADEMIC) and opportunity.track == Track.ACADEMIC
+                          else None)
+        card_attempts = attempts_by_card(tasks)
+        budget = self.enforcer.budget(run_id, opportunity_id)
+
+        stage = "planning" if round_index == 0 else "gap_check"
+        self._set_stage(opportunity, stage, now=now)
+        ctx = build_planning_context(
+            run=run, opportunity=opportunity, entity=entity, stage=stage,
+            round_index=round_index, gaps=gaps, claims=claims,
+            documents=list(documents.values()), observations=observations, tasks=tasks,
+            config=self.config, cards_remaining=budget.cards_remaining,
+            rounds_remaining=self.max_rounds - round_index,
+            requests_remaining=budget.requests_remaining,
+            requests_used=budget.requests_used,
+            model_calls_used=budget.model_calls_used,
+            experiment_review=experiment,
+            pending_originals=[{"identifier": original.identifier, "basis": original.origin_id,
+                                "purpose": original.goal, "requests": original.requests}
+                               for _, original in self._pending_original_recoveries(run, opportunity, observations, tasks)[:3]]
+                              if gaps else (),
+        )
+        planner_name = str(getattr(self.planner, "name", "") or "")
+        uses_model = planner_name not in ("", "heuristic")
+        model_details = {"planner": planner_name, "kind": "planning", "round_index": round_index}
+        if uses_model:
+            self.store.log_event(run_id, stage, EventType.MODEL_CALL_STARTED, model_details,
+                                 opportunity_id=opportunity_id, now=now)
+        started = time.perf_counter()
+        event_type = EventType.MODEL_CALL_FINISHED
+        try:
+            with self._model_stream(run_id, opportunity_id, stage, kind="planning"):
+                proposals = self.planner.propose_actions(ctx)
+            self.cancel_token.check()
+            error = util.public_event_text(getattr(self.planner, "last_error", ""), 200)
+            model_details.update(actions=len(proposals), error=error, fallback=bool(error))
+        except ModelBudgetExceeded:
+            model_details["impact"] = "planning_budget"
+            return RC.S_BUDGET
+        except RunCancelled as exc:
+            event_type = EventType.MODEL_CALL_CANCELLED
+            model_details["reason"] = util.public_event_text(exc.reason)
+            return RC.S_CANCELLED
+        except Exception as exc:
+            model_details.update(error=type(exc).__name__, impact="planning_failed")
+            raise
+        finally:
+            if uses_model:
+                self.store.log_event(run_id, stage, event_type, {
+                    **model_details, "duration_ms": int((time.perf_counter() - started) * 1000),
+                }, opportunity_id=opportunity_id, now=self.clock())
+        if uses_model and error:
+            self.store.log_event(run_id, stage, EventType.LLM_FALLBACK, {
+                **model_details, "impact": "rules_planning",
+            }, opportunity_id=opportunity_id, now=now)
+        proposals = self._ensure_first_round_coverage(
+            run_id, opportunity, ctx, proposals, round_index=round_index, now=now)
+        proposals = self._ensure_deferred_academic_coverage(ctx, proposals, now=now)
+        if (round_index == 0 and uses_model and opportunity.track is Track.ACADEMIC
+                and not getattr(self.registry, "offline_only", False) and entity.primary_unit):
+            # Keep author discovery independent from the subsequently grounded material queries.
+            if author := discovery_pinyin_name(entity.canonical_name):
+                sources = tuple(sid for sid in ("S03", "S04") if sid in self.config.sources)
+                if sources:
+                    proposals = [replace(p, tool="search_papers",
+                                         params={"query": author, "sources": list(sources),
+                                                 "filters": {"author_name": author,
+                                                 "institution": entity.primary_unit}, "max_results": 10})
+                                 if p.card_id == "Q02" and p.action is ActionName.SEARCH else p for p in proposals]
+        if opportunity.opportunity_type == "site_research":
+            if round_index == 0:
+                proposals = [proposal for proposal in proposals if proposal.card_id != "Q01"]
+            elif any(task.card_id == "Q15" and task.sources == ("S37",) and task.status is TaskStatus.QUEUED
+                     for task in tasks):
+                # Complete the verified publisher chain before spending the remaining requests on broad searches.
+                proposals = [proposal for proposal in proposals if proposal.action.value in ("finish", "request_review")]
+        # The marker is reserved for host-grounded queries. Planner output can
+        # choose the question but cannot supply its own provenance.
+        for proposal in proposals:
+            if proposal.params:
+                proposal.params.pop("experiment_probe", None)
+        probe = None
+        if round_index > 0 and not any(p.action is ActionName.REQUEST_REVIEW for p in proposals):
+            probe = self._experiment_probe_action(focus, experiment, run, opportunity, entity, stage, card_attempts)
+            if probe:
+                proposals = [p for p in proposals if p.card_id != PROBE_CARD or p.action is not ActionName.SEARCH]
+                proposals.append(probe)
+        proposals, chosen_actions = self._choose_planned_actions(ctx, proposals, now=now)
+        card_states = {state["card_id"]: state for state in ctx.card_states if state.get("retry")}
+        self.store.log_event(run_id, stage, "plan_proposed", {
+            "round_index": round_index,
+            "actions": [
+                {"action": p.action.value, "card_id": p.card_id, "tool": p.tool,
+                 "target_gap": util.public_event_text(p.target_gap), "stop_reason": p.stop_reason,
+                 "decision_summary": util.public_event_text(p.decision_summary, sys.maxsize),
+                 "expected_evidence": [util.public_event_text(item, 130) for item in p.expected_evidence[:3]],
+                 "retry_hint": util.public_event_text(card_states.get(p.card_id, {}).get("hint")),
+                 "param_keys": sorted((p.params or {}).keys())}
+                for p in proposals
+            ],
+            "context": context_summary(ctx),
+        }, opportunity_id=opportunity_id, now=now)
+
+        finish_reason = ""
+        rejected: list[dict[str, Any]] = []
+        for proposal in proposals:
+            if proposal.action.value == "finish":
+                finish_reason = proposal.stop_reason or RC.S_REVIEWABLE
+                continue
+            if proposal.action.value == "request_review":
+                finish_reason = proposal.stop_reason or RC.S_REVIEW_REQUESTED
+                self.store.log_event(run_id, "planning", "review_requested", {
+                    "target_gap": proposal.target_gap,
+                    "tags": list(proposal.rationale_tags),
+                }, opportunity_id=opportunity_id, now=now)
+                continue
+            gate_errors = self.enforcer.check_action(
+                proposal, stage=stage, opportunity=opportunity, run_id=run_id,
+                card_attempts=card_attempts)
+            if gate_errors:
+                rejected.append({"action": proposal.action.value,
+                                 "card_id": proposal.card_id, "errors": gate_errors})
+                continue
+            task_rejections: list[str] = []
+            task = self._build_task(proposal, run, opportunity, entity, now,
+                                    rejection=task_rejections, experiment_probe=proposal is probe)
+            if task is None:
+                rejected.append({"action": proposal.action.value,
+                                 "card_id": proposal.card_id,
+                                 "errors": task_rejections or [RC.P_DUPLICATE_TASK]})
+                continue
+            if decision := chosen_actions.get(id(proposal)):
+                task.params["evidence_decision"] = decision
+            self.store.add_task(task)
+            card_attempts[task.card_id] = card_attempts.get(task.card_id, 0) + 1
+            self._record_card_once(run_id, opportunity_id, card_id=task.card_id)
+        if rejected:
+            self.store.log_event(run_id, "planning", "plan_rejected", {
+                "rejected": rejected[:6]}, opportunity_id=opportunity_id, now=now)
+        # 暂时性失败（异常/限流/超时）原样重排一次，不占卡预算。
+        self._queue_transient_retries(run, opportunity, now=now)
+        # ---- executing: run queued tasks (bounded concurrency) ------------ #
+        if round_index == 0 and opportunity.origin_document_id:
+            self._queue_site_origin_read(run, opportunity, now=now)
+            self._queue_site_archive_search(run, opportunity, entity, now=now)
+        if round_index == 0 and opportunity.track.value == "industry":
+            traced = (opportunity.opportunity_type == "site_research" and opportunity.origin_document_id
+                      and self._queue_project_trace(run, opportunity, entity, opportunity.origin_document_id,
+                                                  opportunity.title, now=now))
+            if not traced:
+                self._queue_lab_search(run, opportunity, now=now)
+        self._set_stage(opportunity, "executing", now=now)
+        if self.cancel_token.cancelled:
+            return RC.S_CANCELLED
+        executions = self._execute_ready_tasks(run, opportunity, entity, round_index, now=now,
+                                               errors=errors)
+        # deterministic read step for live hits without a document version
+        reads = self._auto_read_tasks(executions, run, opportunity, entity, now=now)
+        regional_reads = [task for task in reads if task.params.get("regional_search_task_id")]
+        reads = [task for task in reads if not task.params.get("regional_search_task_id")]
+        if reads:
+            originals = self._execute_tasks(reads, run, opportunity, entity, round_index, now=now, errors=errors)
+            failed_lab = [ex.observation for ex in originals if "S40" in ex.observation.per_source
+                          and not ex.documents and not ex.observation.status.usable]
+            if failed_lab:
+                tls_hosts = {urlsplit(str(obs.actual_params.get("url") or "")).hostname for obs in failed_lab
+                             if "CERTIFICATE_VERIFY_FAILED" in (obs.error or "")}
+                alternate = self._auto_read_tasks(executions, run, opportunity, entity, now=now,
+                                                  alternate_lab=True, skip_hosts=tls_hosts)
+                originals.extend(self._execute_tasks(alternate, run, opportunity, entity, round_index,
+                                                     now=now, errors=errors))
+            executions.extend(originals)
+        # ---- verifying: verify in memory, then persist atomically --------- #
+        self._set_stage(opportunity, "verifying", now=now)
+        if self.cancel_token.cancelled:
+            return RC.S_CANCELLED
+        decisions_by_execution = self._claims_for_executions(
+            run, opportunity, entity, executions, now=now)
+        for execution, decisions in zip(executions, decisions_by_execution):
+            if self.cancel_token.cancelled:
+                return RC.S_CANCELLED
+            self._persist_execution(execution, decisions, run, opportunity, round_index, now=now)
+
+        # Regional readers check provenance against the committed search observation.
+        if regional_reads:
+            self._run_linked_reads(regional_reads, run, opportunity, entity, round_index, now=now, errors=errors)
+
+        lab_reads = self._linked_read_tasks(run, opportunity, now=now,
+                                            documents=[doc for execution in executions for doc in execution.documents])
+        if lab_reads:
+            self._run_linked_reads(lab_reads, run, opportunity, entity, round_index, now=now, errors=errors)
+
+        self._discover_site_opportunities(run, opportunity, entity, now=now)
+        self._discover_budget_projects(run, opportunity, entity, now=now)
+        self._bind_procurement_lots(run, opportunity, entity, now=now)
+
+        # ---- conflict / window / follow-up -------------------------------- #
+        claims = self._verify_conflicts(opportunity, run_id, now=now)
+        follow_up = self._update_window(opportunity, claims, now=now, cutoff=run.cutoff_date)
+        if follow_up is not None:
+            opportunity._followup_opportunity_id = follow_up.opportunity_id  # type: ignore[attr-defined]
+
+        self._set_stage(opportunity, "gap_check", now=now)
+        provisional = self._evaluate(opportunity, claims, self._documents(run_id),
+                                     cutoff=run.cutoff_date)
+        gaps = self._build_gaps(opportunity, provisional, claims, run_id, now=now)
+        accepted_after = sum(1 for c in claims if c.status is ClaimStatus.ACCEPTED)
+        accepted_delta = accepted_after - accepted_before
+
+        # ---- hard stops ---------------------------------------------------- #
+        if self._has_ban(claims):
+            return RC.S_BAN_STOP
+        if opportunity.window_status.terminal_for_new_purchase:
+            return RC.S_WINDOW_CLOSED
+        if self._procurement_deadline_expired(run, opportunity):
+            return RC.S_WINDOW_DEADLINE
+        workflow = getattr(provisional, "business_workflow", None)
+        if workflow is not None and workflow.stopped:
+            if opportunity.track == Track.INDUSTRY:
+                return (RC.S_INDUSTRY_SCOPE_EXCLUDED if workflow.association.status == "stopped"
+                        else RC.S_INDUSTRY_INTENT_STOPPED)
+            return RC.S_ACADEMIC_INTENT_STOPPED
+        if finish_reason == RC.S_REVIEW_REQUESTED:
+            return finish_reason
+        # Persisted originals can nominate a bounded follow-up even in the last
+        # round. It runs before a new planner pass and uses the same budget.
+        followed = self._run_evidence_followups(run, opportunity, entity, round_index, now=now, errors=errors)
+        discovered = self._run_academic_discovery(run, opportunity, entity, round_index, now=now, errors=errors)
+        if followed or discovered:
+            if followed:
+                self._discover_budget_projects(run, opportunity, entity, now=now)
+                if opportunity.track is Track.ACADEMIC:
+                    self._bind_procurement_lots(run, opportunity, entity, now=now)
+            claims = self._verify_conflicts(opportunity, run_id, now=now)
+            follow_up = self._update_window(opportunity, claims, now=now, cutoff=run.cutoff_date)
+            if follow_up is not None:
+                opportunity._followup_opportunity_id = follow_up.opportunity_id  # type: ignore[attr-defined]
+            provisional = self._evaluate(opportunity, claims, self._documents(run_id), cutoff=run.cutoff_date)
+            self._build_gaps(opportunity, provisional, claims, run_id, now=now)
+            accepted_delta = sum(c.status is ClaimStatus.ACCEPTED for c in claims) - accepted_before
+            if self.cancel_token.cancelled:
+                return RC.S_CANCELLED
+            if self._has_ban(claims):
+                return RC.S_BAN_STOP
+            if opportunity.window_status.terminal_for_new_purchase:
+                return RC.S_WINDOW_CLOSED
+            workflow = getattr(provisional, "business_workflow", None)
+            if workflow is not None and workflow.stopped:
+                if opportunity.track == Track.INDUSTRY:
+                    return (RC.S_INDUSTRY_SCOPE_EXCLUDED if workflow.association.status == "stopped"
+                            else RC.S_INDUSTRY_INTENT_STOPPED)
+                return RC.S_ACADEMIC_INTENT_STOPPED
+            if self.enforcer.budget(run_id, opportunity_id).requests_remaining <= 0:
+                return RC.S_BUDGET
+        next_followups = round_index + 1 < self.max_rounds and self._followup_search_tasks(
+            executions, run, opportunity, entity, now=now)
+        if next_followups and prior_academic is None:
+            return ""
+        observations_after = self.store.list_observations(run_id, opportunity_id)
+        next_window_probe = False
+        if (prior_academic is not None and opportunity.window_status is WindowStatus.UNKNOWN
+                and round_index + 1 < self.max_rounds and not self._has_scoped_academic_window(opportunity)):
+            phase_tasks = self.store.list_tasks(opportunity_id, run_id)
+            window_tasks = [task for task in phase_tasks
+                            if (task.params.get("evidence_followup") or {}).get("kind") in _ACADEMIC_WINDOW_ROUTES]
+            budget = self.enforcer.budget(run_id, opportunity_id)
+            if window_tasks and budget.requests_remaining >= 2:
+                attempt_counts = attempts_by_card(phase_tasks)
+                wrote_this_round = any(task.params["evidence_followup"]["round_index"] == round_index for task in window_tasks)
+                if wrote_this_round and len(window_tasks) == 1:
+                    next_window_probe = attempt_counts.get("Q14", 0) < self.enforcer.card_attempts_max
+                elif (wrote_this_round and len(window_tasks) == 2
+                      and attempt_counts.get("Q27", 0) < self.enforcer.card_attempts_max
+                      and ("Q27" in attempt_counts or budget.cards_remaining > 0)):
+                    project = window_tasks[0].params["evidence_followup"]["identifier"]
+                    next_window_probe = bool(procurement_original_leads(
+                        observations_after, window_tasks, project, entity.primary_unit))
+        next_gaps = self.store.list_gaps(opportunity_id, run_id, status="open")
+        current_tasks = self.store.list_tasks(opportunity_id, run_id)
+        pending_originals = (self._pending_original_recoveries(run, opportunity, observations_after, current_tasks)
+                             if next_gaps and round_index + 1 < self.max_rounds else [])
+        next_original = bool(pending_originals)
+        new_leads = self._lead_keys(observations_after) - prior_leads
+        gap_progress = (academic_progress_delta(prior_academic,
+                                               academic_progress(provisional, observations_after, run.cutoff_date))
+                        if prior_academic is not None else {})
+        next_experiment_probe = False
+        next_grant_probe = False
+        if prior_academic is not None:
+            if (round_index + 1 < self.max_rounds
+                    and self.enforcer.budget(run_id, opportunity_id).requests_remaining >= 2
+                    and self.config.policy.permitted("public_search")):
+                attempts = [t.params["evidence_followup"] for t in current_tasks if t.card_id == "Q05"
+                            and (t.params.get("evidence_followup") or {}).get("funding_acknowledgment")]
+                just_searched = {p["identifier"] for p in attempts
+                                 if p.get("round_index") == round_index
+                                 and p.get("stage") in {None, "grant_issuer", "grant_campus"}}
+                if just_searched:
+                    next_grant_probe = any(
+                        item[4].get("stage") in {"grant_campus", "grant_institution"}
+                        and item[4]["identifier"] in just_searched
+                        for item in self._evidence_followup_specs(run, opportunity, entity, observations_after))
+            current_focus, review = self._experiment_state(
+                run, opportunity, entity, self._documents(run_id), observations_after, current_tasks, claims)
+            new_stages = new_timeline_stages(experiment, review)
+            if new_stages:
+                gap_progress["new_experiment_stage_times"] = new_stages
+            if review and any(review.get(key) != experiment.get(key) for key in ("observations", "timeline")):
+                self.store.log_event(run_id, "gap_check", "experiment_probe_evaluated", {
+                    key: review[key] for key in ("document_id", "observations", "next_phase", "verified_claim_ids",
+                                                "timeline", "next_gap", "question")
+                }, opportunity_id=opportunity_id, now=now)
+            evaluated_probe = probe is not None and review.get("next_phase") != experiment.get("next_phase")
+            question_changed = bool(review.get("timeline") and review.get("question") != experiment.get("question"))
+            if round_index + 1 < self.max_rounds and current_focus and (focus is None or evaluated_probe or question_changed):
+                next_experiment_probe = bool(self._experiment_probe_action(
+                    current_focus, review, run, opportunity, entity, "gap_check", attempts_by_card(current_tasks)))
+        if (finish_reason in (RC.S_REVIEWABLE, RC.S_NO_NEW_FACT, RC.S_REPEAT_SOURCE) and round_index + 1 < self.max_rounds
+                and (next_followups or next_experiment_probe or next_window_probe or next_grant_probe or next_original
+                     or gap_progress.get("relevant_new_leads")
+                     or gap_progress.get("new_experiment_stage_times")
+                     or (finish_reason == RC.S_NO_NEW_FACT and any(gap_progress.values()))
+                     or (prior_academic is None and any(key.startswith("article:") for key in new_leads)))):
+            budget = self.enforcer.budget(run_id, opportunity_id)
+            if budget.requests_remaining > 0 and budget.model_calls_used < self.enforcer.model_calls_per_opportunity:
+                finish_reason = ""
+        # 预算停止由宿主按账本判定，而不是采信规划器的预算标签。
+        if finish_reason and finish_reason != RC.S_BUDGET:
+            return finish_reason
+        blocked_only = executions and all(
+            e.observation.status is ObsStatus.BLOCKED for e in executions)
+        if (blocked_only and not (next_experiment_probe or next_window_probe or next_grant_probe or next_original) and round_index >= 1
+                and self.config.thresholds.stop_conditions.get("stop_on_blocked_source", True)):
+            return RC.S_ACCESS_BLOCKED
+        # 一轮的"进展"不能只看新增已核事实：补查轮本来先产出的是候选线索。
+        # 新出现的、去重后的候选 URL 也算进展，否则一条不理想的查询就会打掉整批。
+        new_lead_count = len(new_leads)
+        no_fact_limit = max(1, int(
+            self.config.thresholds.stop_conditions.get("no_new_fact_rounds", 1) or 1))
+        self._stale_rounds = stale_rounds_after(
+            progress=(any(gap_progress.values()) if prior_academic is not None
+                      else made_progress(accepted_delta=accepted_delta, new_leads=new_lead_count)),
+            round_index=round_index, had_executions=bool(executions),
+            stale_before=self._stale_rounds, limit=no_fact_limit)
+        if executions and round_index >= 1:
+            self.store.log_event(run_id, "gap_check", "round_progress", {
+                "round_index": round_index,
+                "accepted_delta": accepted_delta,
+                "new_leads": new_lead_count,
+                "stale_rounds": self._stale_rounds,
+                "no_new_fact_limit": no_fact_limit,
+                "research_review": research_review(next_gaps, claims, self._documents(run_id), current_tasks, observations_after),
+                "pending_originals": [{"identifier": original.identifier, "basis": original.origin_id,
+                                       "purpose": original.goal, "requests": original.requests}
+                                      for _, original in pending_originals[:3]],
+                **gap_progress,
+            }, opportunity_id=opportunity_id, now=now)
+            if (not (next_followups or next_experiment_probe or next_window_probe or next_grant_probe or next_original)
+                    and reached_no_new_fact(self._stale_rounds, no_fact_limit)):
+                if self._repeat_source_hit(run_id, opportunity_id):
+                    return RC.S_REPEAT_SOURCE
+                return RC.S_NO_NEW_FACT
+        if round_index + 1 >= self.max_rounds:
+            return RC.S_MAX_ROUNDS
+        if self.enforcer.budget(run_id, opportunity_id).requests_remaining <= 0:
+            return RC.S_BUDGET
+        if (not any(g.suggested_cards for g in next_gaps) and not gaps
+                and not (next_experiment_probe or next_window_probe or next_grant_probe or next_original)):
+            return RC.S_REVIEWABLE
+        return ""
+
+    # ------------------------------------------------------------------ #
+    # execution helpers
+    # ------------------------------------------------------------------ #
+    def _execute_ready_tasks(self, run: Run, opportunity: Opportunity, entity: Entity,
+                             round_index: int, *, now: str,
+                             errors: list[str]) -> list[Any]:
+        if self.cancel_token.cancelled:
+            return []
+        tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        done_ids = {t.task_id for t in tasks if t.status in (TaskStatus.DONE, TaskStatus.SKIPPED)}
+        ready = [t for t in tasks if t.status is TaskStatus.QUEUED and not self._is_evidence_followup(t)
+                 and all(dep in done_ids for dep in t.depends_on)]
+        ready = [t for t in ready if t.task_id not in getattr(self, "_executed_this_round", set())]
+        if not ready:
+            return []
+        skipped: list[QueryTask] = []
+        executable: list[QueryTask] = []
+        for task in ready:
+            sources = tuple(task.sources or ())
+            keys = [(run.run_id, str(source)) for source in sources]
+            if keys and all(key in self._circuit_sources for key in keys):
+                task.status = TaskStatus.SKIPPED
+                task.stop_reason = "SOURCE_CIRCUIT_OPEN"
+                task.updated_at = now
+                self.store.update_task(task)
+                skipped.append(task)
+                self.store.log_event(run.run_id, "executing", "source_circuit_skipped", {
+                    "task_id": task.task_id, "sources": list(sources),
+                }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+                continue
+            executable.append(task)
+        if skipped:
+            errors.append(f"circuit_open_skipped={len(skipped)}")
+        if not executable:
+            return []
+        limit = max(1, int(self.enforcer.concurrent_tasks))
+        all_executed: list[Any] = []
+        executed_ids: set[str] = set()
+        # Concurrency is a per-batch bound, not a per-round cap.  The design's
+        # first round requires every planned card to get an observation; without
+        # draining all ready batches, Q05/Q06 could remain queued and the report
+        # would silently show only the first 2–4 paper searches.
+        for _batch in range(20):
+            tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+            done_ids = {t.task_id for t in tasks
+                        if t.status in (TaskStatus.DONE, TaskStatus.SKIPPED)}
+            ready = [t for t in tasks if t.status is TaskStatus.QUEUED and not self._is_evidence_followup(t)
+                     and t.task_id not in executed_ids
+                     and all(dep in done_ids for dep in t.depends_on)]
+            if not ready:
+                break
+            ready.sort(key=lambda task: not bool(task.params.get("author_retry")))
+            batch = ready[:limit]
+            results = self._execute_tasks(batch, run, opportunity, entity, round_index,
+                                          now=now, errors=errors)
+            for execution in results:
+                task_id = getattr(getattr(execution, "observation", None), "task_id", "")
+                if task_id:
+                    executed_ids.add(str(task_id))
+            all_executed.extend(results)
+        return all_executed
+
+    def _execute_tasks(self, tasks: Sequence[QueryTask], run: Run,
+                       opportunity: Opportunity, entity: Entity, round_index: int, *,
+                       now: str, errors: list[str]) -> list[Any]:
+        outcomes: list[tuple[QueryTask, Any, Exception | None]] = []
+
+        def _call(task: QueryTask):
+            self.store.log_event(task.run_id, "executing", "tool_call_started", {
+                "task_id": task.task_id, "tool": task.tool, "card_id": task.card_id,
+                "sources": list(task.sources or ()),
+                "query": util.public_event_text((task.params or {}).get("query")),
+            }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+            try:
+                return task, self.registry.execute(task, opportunity, entity, now=now), None
+            except Exception as exc:  # surfaced by the host, never swallowed
+                return task, None, exc
+
+        if len(tasks) > 1 and self.max_workers > 1:
+            with ThreadPoolExecutor(max_workers=min(self.max_workers, len(tasks))) as pool:
+                futures = [pool.submit(_call, task) for task in tasks]
+                for future in futures:
+                    outcomes.append(future.result())
+        else:
+            outcomes = [_call(task) for task in tasks]
+
+        executed: list[Any] = []
+        for task, result, exc in outcomes:
+            if exc is not None:
+                # bounded immediate retry; failures are observations, never a
+                # reason to abort the opportunity or the batch
+                attempts = 1
+                while attempts < self._max_tool_attempts:
+                    attempts += 1
+                    try:
+                        retry = self.registry.execute(task, opportunity, entity, now=now)
+                    except Exception as retry_exc:  # pragma: no cover - defensive
+                        exc = retry_exc
+                        continue
+                    result, exc = retry, None
+                    break
+            if exc is not None:
+                errors.append(f"{task.task_id}: {exc}")
+                task.status = TaskStatus.FAILED
+                task.attempts = int(task.attempts or 0) + 1
+                task.last_error = str(exc)[:300]
+                task.updated_at = now
+                self.store.update_task(task)
+                for source in task.sources or ():
+                    key = (run.run_id, str(source))
+                    failures = self._source_failures.get(key, 0) + 1
+                    self._source_failures[key] = failures
+                    if failures >= self._circuit_threshold:
+                        self._circuit_sources.add(key)
+                self.store.log_event(run.run_id, "executing", "tool_error", {
+                    "task_id": task.task_id, "tool": task.tool,
+                    "error": str(exc)[:300], "error_type": type(exc).__name__,
+                    "attempts": task.attempts, "sources": list(task.sources or ()),
+                }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+                continue
+            for source in task.sources or ():
+                key = (run.run_id, str(source))
+                self._source_failures.pop(key, None)
+                self._circuit_sources.discard(key)
+            executed.append(result)
+        return executed
+
+    def _followup_search_tasks(self, executions: Sequence[Any], run: Run,
+                               opportunity: Opportunity, entity: Entity, *,
+                               now: str) -> list[QueryTask]:
+        """Promote explicit identifiers and verified original text into targeted searches."""
+        if not executions:
+            return []
+        if opportunity.track.value == "industry":
+            return self._procurement_followup_tasks(executions, run, opportunity, entity, now=now)
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        limit = min(2, budget.requests_remaining)
+        if limit <= 0:
+            return []
+        names = [entity.canonical_name, *entity.aliases]
+        normalized_names = {util.norm_for_match(name) for name in names if name}
+        seeds: dict[str, dict[str, str]] = {}
+        author_aliases: dict[str, str] = {}
+        for execution in executions:
+            for document in getattr(execution, "documents", ()):
+                if (document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)
+                        or not document.publish_date or document.publish_date > run.cutoff_date
+                        or util.official_cn_domain_rank(document.url) >= 3):
+                    continue
+                text = execution.texts.get(document.document_id, "")
+                alias = extract_bilingual_author_name(text, entity.canonical_name, (entity.primary_unit,))
+                if alias:
+                    author_aliases[alias] = document.document_id
+                unit = util.norm_for_match(entity.primary_unit or "")
+                if (document.source_id != "S33" and
+                        (not unit or unit not in util.norm_for_match(f"{document.title} {text}"))):
+                    continue
+                for row in (document.identifiers or {}).get("project_rows", ()):
+                    institution = util.norm_for_match(str(row.get("institution") or ""))
+                    if row.get("funding") or (institution and unit not in institution):
+                        continue
+                    leaders = re.split(r"[、，,；;/&]+", row.get("leader", ""))
+                    if not any(util.norm_for_match(leader) in normalized_names for leader in leaders):
+                        continue
+                    title = str(row.get("title") or "").strip()
+                    if len(title) >= 8:
+                        seeds.setdefault(title, {"project_title": title, "grant_program": row.get("program", ""),
+                                                 "award_year": row.get("year", ""),
+                                                 "origin_document_id": document.document_id})
+            observation = getattr(execution, "observation", None)
+            if observation is None:
+                continue
+            for item in (getattr(observation, "items", ()) or ()):
+                if str(getattr(item, "source_id", "")) != "S29":
+                    continue
+                text = f"{getattr(item, 'title', '')} {getattr(item, 'snippet', '')}"
+                for clause in re.split(r"[。；;！？!?\n]+", text):
+                    if not any(name and name.casefold() in clause.casefold() for name in names):
+                        continue
+                    matches = util.distinct_ordered(re.findall(
+                        r"(?<![0-9A-Za-z])(?:[12]\d{3}[A-Z]{2,4}\d{3,6}|\d{8})(?![0-9A-Za-z])",
+                        clause))
+                    if len(matches) != 1:
+                        continue
+                    identifier = matches[0]
+                    if identifier.isdigit() and not re.search(r"项目(?:编号|号)|课题(?:编号|号)|批准号", clause):
+                        continue
+                    seeds.setdefault(identifier, {})
+        opportunity_tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        tasks: list[QueryTask] = []
+        paper_sources = tuple(sid for sid in ("S03", "S04") if sid in self.config.sources)
+        if paper_sources and not getattr(self.registry, "offline_only", False):
+            retry = choose_author_retry(entity, opportunity_tasks,
+                self.store.list_observations(run.run_id, opportunity.opportunity_id), author_aliases.items(),
+                attempts_max=self.enforcer.card_attempts_max)
+            if retry:
+                prior = next(task for task in opportunity_tasks if task.task_id == retry.retry_of)
+                task = self._queue_targeted_followup(
+                    run, opportunity, "Q02", retry.author_name, retry.author_name, paper_sources,
+                    {"author_name": retry.author_name, "institution": entity.primary_unit,
+                     "origin_document_id": retry.origin_document_id},
+                    "论文零命中后按改用的署名和原机构补查", now=now, retry_of=prior, retry_method=retry.method)
+                if task is not None:
+                    tasks.append(task)
+        if (not tasks and len(author_aliases) == 1 and (budget.cards_remaining > 0
+                or any(task.card_id == "Q02" for task in opportunity_tasks))
+                and sum(task.card_id == "Q02" for task in opportunity_tasks) < self.enforcer.card_attempts_max):
+            alias, document_id = next(iter(author_aliases.items()))
+            if paper_sources:
+                task = self._queue_targeted_followup(
+                    run, opportunity, "Q02", alias, alias, paper_sources,
+                    {"author_name": alias, "institution": entity.primary_unit, "origin_document_id": document_id},
+                    "按官方双语原件署名补查论文", now=now)
+                if task is not None:
+                    tasks.append(task)
+        if len(tasks) < limit and (budget.cards_remaining > 0 or any(task.card_id == "Q02" for task in opportunity_tasks)):
+            methods = self._queue_open_paper_methods(executions, run, opportunity, now=now)
+            if methods is not None:
+                tasks.append(methods)
+        # Prefer a registered original over the general index if the time budget can only cover one follow-up.
+        exact_grants = {util.norm_for_match(seed["identifier"]).casefold()
+                        for pending in opportunity_tasks
+                        if (seed := pending.params.get("evidence_followup"))
+                        and seed["kind"] in {"project_number", "official_project"}}
+        for identifier, filters in sorted(seeds.items(), key=lambda pair: (
+                not supports_grant_program(pair[1].get("grant_program", "")), bool(pair[1]))):
+            if len(tasks) >= limit:
+                break
+            if (not any(task.card_id == "Q05" for task in (*opportunity_tasks, *tasks))
+                    and self.enforcer.budget(run.run_id, opportunity.opportunity_id).cards_remaining <= 0):
+                break
+            if util.norm_for_match(identifier).casefold() in exact_grants:
+                continue
+            query = f'"{identifier}" {entity.canonical_name}'
+            sources = (("S38", "S29") if "S38" in self.config.sources
+                       and supports_grant_program(filters.get("grant_program", "")) else ("S29",))
+            task = self._queue_targeted_followup(run, opportunity, "Q05", identifier, query, sources,
+                {**filters, "author_name": entity.canonical_name, "institution": entity.primary_unit},
+                "按原件题名或公告编号复核资助原件", now=now)
+            if task is not None:
+                tasks.append(task)
+        return tasks
+
+    @staticmethod
+    def _is_evidence_followup(task: QueryTask) -> bool:
+        return bool(task.params.get("evidence_followup") or task.params.get("evidence_followup_search_task_id"))
+
+    def _has_scoped_academic_window(self, opportunity: Opportunity) -> bool:
+        return any(child.parent_opportunity_id == opportunity.opportunity_id and
+                   child.opportunity_type == "procurement_lot" and child.window_status is not WindowStatus.UNKNOWN
+                   for child in self.store.list_opportunities(opportunity.run_id, track="academic"))
+
+    def _evidence_followup_specs(self, run: Run, opportunity: Opportunity, entity: Entity,
+                                 observations: Sequence[ToolObservation]):
+        """Compile attributed, original-grounded records into narrow search tasks."""
+        claims = self.store.list_claims(opportunity.opportunity_id, run.run_id)
+        related_papers = {claim.document_id for claim in claims
+                          if claim.status is ClaimStatus.ACCEPTED and claim.judgment_key in {"DIR-IDENTITY", "DIR-PARTIAL"}
+                          and claim.support is Support.SUPPORT}
+        matched_dois = {doi for obs in observations if obs.run_id == run.run_id and obs.opportunity_id == opportunity.opportunity_id
+                        for item in obs.items
+                        if item.source_id in {"S03", "S04", "S31", "S32"}
+                        and item.identifiers.get("author_affiliation_status") == "matched"
+                        and (doi := normal_doi(item.identifiers.get("doi")))}
+        procurement = {}
+        papers = []
+        work = []
+        program_leads = {}
+        funding = {}
+        resource_foci = {}
+        funded_research = {}
+        seen_originals = set()
+        documents = self._documents(run.run_id)
+        verified_grants = {str(doc.identifiers["grant_followup_reference"]).casefold() for claim in claims
+                           if claim.status is ClaimStatus.ACCEPTED and claim.support is Support.SUPPORT
+                           and claim.dimension == Dimension.PURCHASING_POWER and (claim.validated_anchor or 0) >= 3
+                           and (doc := documents.get(claim.document_id)) is not None
+                           and (doc.identifiers or {}).get("grant_followup_reference")}
+        observed_grant_searches = {obs.task_id for obs in observations if obs.tool == "search_records"}
+        current_tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        tried_grants = {str(proof["identifier"]).casefold() for task in current_tasks
+                        if task.task_id in observed_grant_searches
+                        and (proof := task.params.get("evidence_followup", {})).get("funding_acknowledgment")
+                        and proof.get("stage") in (None, "grant_issuer")}
+        tried_grant_fallbacks = {str(proof["identifier"]).casefold() for task in current_tasks
+                                 if (proof := task.params.get("evidence_followup", {})).get("funding_acknowledgment")
+                                 and proof.get("stage") == "grant_institution"
+                                 and proof.get("exact_number_institution") is True}
+        campus_attempts = {str(proof["identifier"]).casefold(): task.task_id for task in current_tasks
+                           if (proof := task.params.get("evidence_followup", {})).get("funding_acknowledgment")
+                           and proof.get("stage") == "grant_campus"}
+        observed_tasks = {obs.task_id for obs in observations}
+        campus_proofs = verified_faculty_campuses(observations, documents, self.store.get_document_text,
+                                                 entity=entity, config=self.config, cutoff=run.cutoff_date)
+        funding_card = self.config.cards.get("Q05")
+        campus_document_id = ""
+        remaining_requests = self.enforcer.budget(run.run_id, opportunity.opportunity_id).requests_remaining
+        if tried_grants and funding_card and remaining_requests >= 2:
+            grant_campuses = verified_grant_campuses(observations, documents, self.store.get_document_text,
+                entity=entity, config=self.config, cutoff=run.cutoff_date)
+            campus_document_id = next(iter(grant_campuses.values()), "")
+        can_follow_campus_links = (bool(campus_document_id) and remaining_requests >= 4
+                                   and "S33" in self.config.sources and "S33" in funding_card.source_ids)
+        project_window_open = (opportunity.window_status is WindowStatus.UNKNOWN and not opportunity.project_ref
+                               and not self._has_scoped_academic_window(opportunity))
+        window_tasks = [task for task in self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+                        if (task.params.get("evidence_followup") or {}).get("kind") in _ACADEMIC_WINDOW_ROUTES
+                        ] if project_window_open else []
+        for observation in observations:
+            for document_id in observation.document_ids:
+                document = documents.get(document_id)
+                if (document is None or document.run_id != run.run_id or not document.publish_date
+                        or document.publish_date > run.cutoff_date
+                        or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)):
+                    continue
+                original = self.store.get_document_text(document_id) or ""
+                doi = normal_doi((document.identifiers or {}).get("doi"))
+                if observation.tool == "read_document" and document_id not in seen_originals:
+                    seen_originals.add(document_id)
+                    reference = str((document.identifiers or {}).get("grant_followup_reference") or "")
+                    if reference and (quote := funded_research_owner(document, original, reference, entity)):
+                        funded_research.setdefault(reference.casefold(), (document_id, reference, quote))
+                    if document.doc_type is DocType.PAPER and (document_id in related_papers or doi in matched_dois):
+                        for seed in paper_funding_seeds(document, original):
+                            key = seed.identifier.casefold()
+                            priority = grant_lead_priority(seed, document, entity)
+                            if key not in funding or priority < funding[key][0]:
+                                funding[key] = priority, document_id, doi, seed
+                        if focus := paper_instrument_topic(document, original):
+                            topic, citation = focus
+                            is_title = citation == document.title
+                            line = original[:original.find(citation)].count("\n") + 1 if not is_title else None
+                            locator = f"正文第 {line} 行" if line else "论文题名"
+                            if topic not in resource_foci or not is_title and resource_foci[topic][3] == "论文题名":
+                                resource_foci[topic] = document_id, doi, citation, locator
+                    if "S29" in self.config.sources:
+                        work.extend((document_id, seed) for seed in academic_work_seeds(
+                            document, original, entity=entity, opportunity=opportunity,
+                            config=self.config, cutoff=run.cutoff_date, verified_campuses=campus_proofs))
+                        for seed in academic_funding_programs(
+                                document, original, entity=entity, opportunity=opportunity,
+                                config=self.config, cutoff=run.cutoff_date):
+                            program_leads.setdefault(seed.identifier, (document_id, seed))
+                    anchor = institution_procurement_anchor(document, original, entity=entity, opportunity=opportunity,
+                                                            config=self.config, verified_campuses=campus_proofs)
+                    if anchor:
+                        stages = academic_procurement_followup_stages(anchor.title, original, entity)
+                        lot = tuple(util.norm_for_match(value).casefold()
+                                    for value in (anchor.buyer, anchor.project_ref, anchor.lot_ref))
+                        previous = procurement.get(lot)
+                        if (previous is None or (anchor.publish_date, "outcome" not in stages) >
+                                (previous[1].publish_date, "outcome" not in previous[2])):
+                            procurement[lot] = (document_id, anchor, stages, original)
+                if document.doc_type is DocType.PAPER and (document_id in related_papers or doi in matched_dois):
+                    for lead in (observation.article_reading or {}).get("leads", ()):
+                        quote = str(lead.get("quote") or "")
+                        value = str(lead.get("value") or "")
+                        if (lead.get("document_id") == document_id and 2 <= len(value) <= 100
+                                and util.find_quote(quote, original).found
+                                and util.find_quote(value, quote).found):
+                            papers.append(lead)
+
+        # Research already tied to the target comes before institution-wide notices.
+        for document_id, seed in sorted(work, key=lambda record: (
+                record[1].kind != "official_project",
+                -(util.parse_date(documents[record[0]].publish_date) or _dt.date.min).toordinal())):
+            provenance = {"origin_document_id": document_id, "identifier": seed.identifier,
+                          "kind": seed.kind, "quotes": [seed.quote], "lines": [seed.line],
+                          "site": seed.site, "institution": seed.institution}
+            filters = {"origin_document_id": document_id, "author_name": seed.person,
+                       "institution": seed.institution}
+            if seed.kind == "official_project":
+                filters.update(project_title=seed.project_title, grant_program=seed.grant_program,
+                               award_year=seed.award_year)
+                query = " ".join(part for part in (f'"{seed.project_title}"', f'"{seed.person}"',
+                                 seed.grant_program, seed.award_year, "立项 拨款 设备费 采购") if part)
+                yield "Q05", "S29", "核对官方公布项目的正式立项、拨款及设备科目", query, provenance, {"filters": filters}
+                if project_window_open and "Q14" in self.config.cards:
+                    for stage, question in (("title", "按具名项目核对设备预算和采购公告"),
+                                            ("team", "从使用方入口查课题组关联的采购公告和合同")):
+                        window_proof = {**provenance, "kind": "project_procurement", "stage": stage,
+                                        "campus_evidence_ids": list(campus_proofs.values()),
+                                        "target_dimensions": ("willingness", "purchasing_power")}
+                        yield "Q14", "S29", question, project_procurement_query(
+                            seed.project_title, seed.person, seed.institution, stage), window_proof, {}
+                    if (len(window_tasks) == 2 and "Q27" in self.config.cards
+                            and all(task.params["evidence_followup"]["identifier"] == seed.identifier
+                                    for task in window_tasks)):
+                        for notice_title, pointer in procurement_original_leads(
+                                observations, window_tasks, seed.identifier, seed.institution):
+                            yield "Q27", "S29", "按明确采购标题回读正式发布方公告或合同", (
+                                f'"{notice_title}" 采购公告 合同公告'), {
+                                **provenance, "kind": "procurement_original", "stage": "issuer",
+                                "notice_title": notice_title, "reference_observation_id": pointer,
+                                "campus_evidence_ids": list(campus_proofs.values()),
+                                "target_dimensions": ("willingness", "purchasing_power"),
+                            }, {}
+            elif seed.kind == "field_trial":
+                query = f'"{seed.site}" "{seed.field_code}" {seed.person} 试验报告 参研单位 试样 材料检测'
+                yield "Q03", "S29", "按现场标识复核参研主体、试样和材料检测环节", query, provenance, {"filters": filters}
+
+        unit = entity.primary_unit or opportunity.execution_unit
+        name = entity.canonical_name
+        if "S29" in self.config.sources:
+            for document_id, seed in program_leads.values():
+                provenance = {"origin_document_id": document_id, "identifier": seed.identifier,
+                              "kind": seed.kind, "quotes": [seed.quote], "lines": [seed.line],
+                              "target_dimensions": ("purchasing_power",)}
+                yield "Q05", "S29", "沿原文资助类别查同一学者的具名项目与获批公告", (
+                    f'"{name}" "{unit}" "{seed.identifier}" 项目'), provenance, {}
+            for priority, document_id, doi, seed in sorted(funding.values(), key=lambda row: row[0]):
+                key = seed.identifier.casefold()
+                is_retry = key in tried_grants
+                if (priority == 2 or key in verified_grants or key in tried_grant_fallbacks
+                        or (key in campus_attempts and campus_attempts[key] not in observed_tasks)
+                        or (is_retry and not (name and unit))):
+                    continue
+                exact_query = f'"{seed.identifier}"'
+                gap = ("从依托单位回查同编号资助原件" if is_retry else "按资助号查获批项目、负责人和依托单位")
+                provenance = {
+                    "origin_document_id": document_id, "identifier": seed.identifier, "doi": doi,
+                    "kind": "project_number", "quotes": [seed.quote], "lines": [seed.line],
+                    "locator": seed.locator, "funding_acknowledgment": True,
+                    "grant_priority": priority, "target_dimensions": ("purchasing_power",),
+                    "stage": "grant_institution" if is_retry else "grant_issuer",
+                }
+                if is_retry and can_follow_campus_links and key not in campus_attempts:
+                    yield "Q05", "S33", "沿已核教师主页查依托单位的同号资助公示", exact_query, {
+                        **provenance, "stage": "grant_campus", "campus_document_id": campus_document_id,
+                    }, {}
+                else:
+                    if is_retry:
+                        query = f'{exact_query} "{name}" "{unit}" 科研项目 基金 立项 资助'
+                        provenance["exact_number_institution"] = True
+                        if campus_document_id:
+                            provenance["campus_document_id"] = campus_document_id
+                    else:
+                        query = exact_query
+                        if self.config.thresholds.get("qualification.official_grant_routing", False):
+                            if publisher := paper_grant_publisher(seed, self.config, entity):
+                                provenance["publisher_host"] = publisher
+                    yield "Q05", "S29", gap, query, provenance, {"filters": {"origin_document_id": document_id}}
+
+        if "S40" in self.config.sources and unit and name:
+            for document_id, reference, quote in funded_research.values():
+                issued = f'"{unit}" "{name}" "{reference}"'
+                for kind, topic, terms in (
+                    ("grant_equipment_budget", "equipment_budget", "设备费 预算明细 仪器购置"),
+                    ("grant_shared_instrument", "shared_instrument", "共享仪器 预约 送样 使用记录"),
+                ):
+                    yield "Q04", "S40", "查已核负责人项目的设备与使用原件", f"{issued} {terms}", {
+                        "origin_document_id": document_id, "identifier": reference, "kind": kind, "quotes": [quote],
+                    }, {"filters": {"academic_evidence_topic": topic}}
+            exact_equipment_docs = {lead["document_id"] for lead in papers
+                                    if lead["kind"] in {"instrument_name", "instrument_model", "testing_lab"}}
+            for topic, (document_id, doi, quote, locator) in resource_foci.items():
+                if document_id in exact_equipment_docs:
+                    continue
+                query = f'"{unit}" "{name}" "{topic}" 上机记录 委托测试 送样 台账'
+                yield "Q04", "S40", "按论文已定位技术找具名执行方和同一平台的上机或委托原件", query, {
+                    "origin_document_id": document_id, "identifier": topic, "doi": doi,
+                    "kind": "paper_instrument_topic", "quotes": [quote], "locator": locator,
+                    "target_dimensions": ("integration",),
+                    **({"stage": "measured_platform"} if locator != "论文题名" else {}),
+                }, {"filters": {"academic_evidence_topic": "shared_instrument"}}
+
+        priorities = {"project_number": 0, "instrument_model": 1, "instrument_name": 2,
+                      "testing_lab": 3, "test_method": 4}
+        for lead in sorted(papers, key=lambda item: priorities.get(item["kind"], 99)):
+            kind = lead["kind"]
+            value = lead["value"]
+            provenance = {"origin_document_id": lead["document_id"], "identifier": value,
+                          "doi": lead.get("doi", ""), "kind": kind, "quotes": [lead["quote"]],
+                          "locator": lead.get("locator", ""), "section": lead.get("section", "")}
+            filters = {"author_name": entity.canonical_name, "institution": entity.primary_unit,
+                       "origin_document_id": lead["document_id"]}
+            if (kind == "project_number" and value.casefold() not in funding and "S29" in self.config.sources
+                    and re.fullmatch(r"[A-Za-z0-9][-A-Za-z0-9/_.]{3,39}", value)):
+                query = f'"{value}" "{entity.canonical_name}" {entity.primary_unit} 立项 拨款 设备费 采购'
+                yield "Q05", "S29", "按原文资助编号复核立项、拨款和设备科目", query, provenance, {"filters": filters}
+            elif kind in priorities and kind != "project_number" and "S40" in self.config.sources:
+                query = f'"{entity.primary_unit}" "{entity.canonical_name}" "{value}" 上机记录 委托测试 送样 台账'
+                filters["academic_evidence_topic"] = "shared_instrument"
+                provenance["target_dimensions"] = ("integration",)
+                yield "Q04", "S40", "按论文方法原文追溯具名执行人、测试平台及运行记录", query, provenance, {"filters": filters}
+
+        for stage, terms, gap in (
+                ("outcome", "成交 中标 更正 重招", "复核同一标包的结果、变更与采购窗口"),
+                ("fulfillment", "合同 验收 使用单位 计量 运行", "复核同一标包的合同、验收与使用单位")):
+            if "S29" not in self.config.sources:
+                break
+            for document_id, anchor, stages, original in procurement.values():
+                if stage not in stages:
+                    continue
+                quotes = [anchor.project_quote, anchor.buyer_quote, *filter(None, (anchor.lot_quote,))]
+                lines = [original.count("\n", 0, original.index(quote)) + 1 for quote in quotes]
+                provenance = {"origin_document_id": document_id, "identifier": anchor.project_ref,
+                              "buyer": anchor.buyer, "lot_ref": anchor.lot_ref,
+                              "publisher_host": anchor.publisher_host, "kind": "institution_procurement",
+                              "stage": stage, "quotes": quotes, "lines": lines}
+                query = " ".join([f'"{anchor.project_ref}"', f'"{anchor.buyer}"',
+                                  *([f'"{anchor.lot_ref}"'] if anchor.lot_ref else []), terms])
+                yield "Q15", "S29", gap, query, provenance, {
+                    "procurement_scope": "institution", "procurement_stage": stage,
+                    "procurement_document_id": document_id}
+
+    def _pending_original_recoveries(self, run: Run, opportunity: Opportunity,
+                                     observations: Sequence[ToolObservation], tasks: Sequence[QueryTask]
+                                     ) -> list[tuple[str, OriginalRecovery]]:
+        if "read_document" not in self.config.policy.tool_allowlist:
+            return []
+        historical = self._historical_papers(run, opportunity, observations)
+        if getattr(self.registry, "offline_only", False) and not historical:
+            return []
+        remaining = self.enforcer.budget(run.run_id, opportunity.opportunity_id).requests_remaining
+        pending = []
+        for original in original_recoveries(observations, tasks, self._documents(run.run_id), cutoff=run.cutoff_date,
+                track=opportunity.track, domain_allowed=self.config.policy.domain_allowed,
+                enabled_sources=set(self.config.sources), historical=historical):
+            local = bool(original.read_params.get("historical_paper"))
+            if not local and getattr(self.registry, "offline_only", False):
+                continue
+            key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                                   "original": original.identifier, "source": original.source,
+                                   **({"refresh": util.url_key(original.url)}
+                                      if original.read_params.get("paper_attribution_refresh") else {}),
+                                   **({"local": True} if local else {})})
+            if original.requests <= remaining and self.store.find_task_by_key(run.run_id, key) is None:
+                pending.append((key, original))
+        return sorted(pending, key=lambda row: (row[1].requests != 0, -row[1].read_params.get("task_priority", 0)))
+
+    def _historical_papers(self, run, opportunity, observations):
+        lookup = getattr(self.registry, "historical_papers", None)
+        if opportunity.track is Track.ACADEMIC and callable(lookup):
+            entity = self.store.get_entity(opportunity.entity_id, run.run_id)
+            return lookup(opportunity, entity, observations)
+        return ()
+
+    def _run_evidence_followups(self, run: Run, opportunity: Opportunity, entity: Entity, round_index: int,
+                                *, now: str, errors: list[str], allow_new: bool = True) -> bool:
+        if self.cancel_token.cancelled or self._deadline_reached(run, self.clock()):
+            return False
+        run_id, opportunity_id = run.run_id, opportunity.opportunity_id
+        all_tasks = self.store.list_tasks(opportunity_id, run_id)
+        searches = [t for t in all_tasks if (t.params.get("evidence_followup") or {}).get("round_index") == round_index]
+        offline_only = getattr(self.registry, "offline_only", False)
+        if offline_only:
+            searches = [task for task in searches if task.params.get("historical_paper")]
+        if not allow_new and not searches:
+            return False
+        observations = self.store.list_observations(run_id, opportunity_id)
+        if allow_new and not searches:
+            playbook = self.config.playbooks.get(opportunity.track.value)
+            baseline = set(playbook.first_round) if playbook else set()
+            budget = self.enforcer.budget(run_id, opportunity_id)
+            used_cards = {task.card_id for task in all_tasks}
+            window_tasks = [task for task in all_tasks
+                            if (task.params.get("evidence_followup") or {}).get("kind") in _ACADEMIC_WINDOW_ROUTES]
+            attempt_counts = attempts_by_card(all_tasks)
+            candidates = {}
+            options = []
+            window_options = []
+            for key, original in self._pending_original_recoveries(run, opportunity, observations, all_tasks):
+                source, identifier = original.source, original.identifier
+                priority = original.read_params.get("task_priority", 0)
+                dimensions = (paper_recovery_dimensions(priority) if original.kind == "paper_methods"
+                              else self._card_dimensions(original.card))
+                provenance = {"origin_document_id": original.origin_id, "identifier": identifier,
+                              "kind": original.kind}
+                if original.kind == "paper_methods":
+                    provenance["task_priority"] = priority
+                    if original.read_params.get("historical_paper"):
+                        provenance["historical_paper"] = True
+                candidates[key] = (original.card, source, original.goal, original.url, provenance,
+                                   original.read_params, "read_document")
+                options.append(EvidenceOption(key, original.card, original.kind, original.goal,
+                    (original.origin_id,), original.url, original.requests, dimensions,
+                    evidence_route("read_document", "", (source,), original.kind) if original.requests else None))
+            specs = ()
+            if not offline_only and self.config.policy.permitted("public_search"):
+                if opportunity.track is Track.ACADEMIC:
+                    specs = self._evidence_followup_specs(run, opportunity, entity, observations)
+                elif opportunity.opportunity_type == "project_research":
+                    specs = self._industry_evidence_specs(run, opportunity, entity)
+                elif not opportunity.parent_opportunity_id:
+                    specs = self._industry_original_specs(run, opportunity, entity, observations)
+            for card, source, gap, query, provenance, params in specs:
+                if budget.requests_remaining < 2:
+                    break
+                window_probe = provenance["kind"] in _ACADEMIC_WINDOW_ROUTES
+                max_window_attempts = 2 if provenance["kind"] == "project_procurement" else 3
+                if window_probe and (len(window_tasks) >= max_window_attempts
+                                     or attempt_counts.get(card, 0) >= self.enforcer.card_attempts_max):
+                    continue
+                if window_probe and window_tasks and (provenance["identifier"] !=
+                        window_tasks[0].params["evidence_followup"]["identifier"]):
+                    continue
+                if card not in used_cards:
+                    if not budget.cards_remaining or (round_index + 1 < self.max_rounds and card not in baseline
+                            and budget.cards_remaining <= len(baseline - used_cards)):
+                        continue
+                key = util.digest_obj({"run": run_id, "opportunity": opportunity_id, "card": card,
+                                       "kind": provenance["kind"], "stage": provenance.get("stage"),
+                                       "identifier": util.norm_for_match(provenance["identifier"]).casefold(),
+                                       "buyer": provenance.get("buyer"), "lot_ref": provenance.get("lot_ref"),
+                                       **({"exact_number_institution": True} if provenance.get("exact_number_institution") else {}),
+                                       **({"site": provenance["site"]} if provenance["kind"] == "field_trial" else {})})
+                if key in candidates or self.store.find_task_by_key(run_id, key) is not None:
+                    continue
+                candidates[key] = (card, source, gap, query, provenance, params, "search_records")
+                dimensions = tuple(provenance.get("target_dimensions") or self._card_dimensions(card))
+                route_kind = ":".join(filter(None, (provenance["kind"], provenance.get("stage"))))
+                target_options = window_options if window_probe else options
+                option_kind = "research_grant_original" if provenance.get("funding_acknowledgment") else provenance["kind"]
+                target_options.append(EvidenceOption(key, card, option_kind, gap,
+                    (provenance["origin_document_id"],), detail=query, target_dimensions=dimensions,
+                    estimated_requests=4 if provenance.get("stage") == "grant_campus" else 2,
+                    route=evidence_route("search_records", card, (source,), route_kind)))
+            paired = all(o.kind in {"institution_procurement", "project_evidence", "industry_original"} for o in options)
+            cap = EVIDENCE_FOLLOWUPS_PER_ROUND if paired else 1
+            local_options = [option for option in options if option.estimated_requests == 0]
+            chosen, decision = self._select_evidence_step(run, opportunity, round_index, local_options or options,
+                self.store.list_claims(opportunity_id, run_id),
+                self.store.list_gaps(opportunity_id, run_id=run_id, status="open"),
+                phase="original", max_choices=min(2, len(local_options)) if local_options else cap, now=now)
+            primary_choices = set(chosen)
+            grant_options = [option for option in options if candidates[option.option_id][4].get("funding_acknowledgment")]
+            preferred_grant = min(grant_options, key=lambda option: (
+                candidates[option.option_id][4]["grant_priority"],
+                candidates[option.option_id][4].get("stage") not in {"grant_campus", "grant_institution"}), default=None)
+            chosen_cost = sum(option.request_cost() for option in options if option.option_id in chosen)
+            if (preferred_grant and len(chosen) == 1 and budget.requests_remaining >= 5
+                    and chosen_cost + preferred_grant.request_cost() <= budget.requests_remaining
+                    and preferred_grant.option_id != chosen[0]):
+                extra, extra_decision = self._select_evidence_step(
+                    run, opportunity, round_index, [preferred_grant],
+                    self.store.list_claims(opportunity_id, run_id),
+                    self.store.list_gaps(opportunity_id, run_id=run_id, status="open"),
+                    phase="grant_original", max_choices=1, now=now)
+                chosen = (*chosen, *extra)
+            elif (opportunity.track is Track.ACADEMIC and len(chosen) == 1 and budget.requests_remaining >= 4
+                    and candidates[chosen[0]][4]["kind"] != "named_funding_program"):
+                alternates = [option for option in options if option.kind == "named_funding_program"]
+                if alternates:
+                    extra, extra_decision = self._select_evidence_step(
+                        run, opportunity, round_index, alternates,
+                        self.store.list_claims(opportunity_id, run_id),
+                        self.store.list_gaps(opportunity_id, run_id, status="open"),
+                        phase="funding_program", max_choices=1, now=now)
+                    chosen = (*chosen, *extra)
+                else:
+                    extra_decision = {}
+            elif (opportunity.track is Track.INDUSTRY and len(chosen) == 1
+                  and budget.requests_remaining >= 5 and candidates[chosen[0]][4]["kind"] == "industry_original"):
+                current_topic = candidates[chosen[0]][4].get("stage", "")
+                complement = ("investment_" if current_topic.startswith("environmental_") else "environmental_")
+                alternates = [option for option in options if option.option_id != chosen[0]
+                              and option.kind == "industry_original"
+                              and candidates[option.option_id][4].get("stage", "").startswith(complement)]
+                if alternates:
+                    extra, extra_decision = self._select_evidence_step(
+                        run, opportunity, round_index, alternates,
+                        self.store.list_claims(opportunity_id, run_id),
+                        self.store.list_gaps(opportunity_id, run_id=run_id, status="open"),
+                        phase="issuer_complement", max_choices=1, now=now)
+                    chosen = (*chosen, *extra)
+                else:
+                    extra_decision = {}
+            else:
+                extra_decision = {}
+            window_decisions = {}
+            if window_options:
+                claims = self.store.list_claims(opportunity_id, run_id)
+                gaps = self.store.list_gaps(opportunity_id, run_id=run_id, status="open")
+                preferred = window_options[:1]  # Exact title before the independent team entry.
+                window_choice, window_decision = self._select_evidence_step(
+                    run, opportunity, round_index, preferred, claims, gaps, phase="window", max_choices=1, now=now)
+                if window_choice:
+                    window_key = window_choice[0]
+                    window_decisions[window_key] = window_decision
+                    original = (tuple(key for key in chosen if key in primary_choices) if local_options else chosen[:1])
+                    if original:
+                        other = next(option for option in options if option.option_id == original[0])
+                        required_cards = {card for card in (other.card_id if other.request_cost() else "", preferred[0].card_id)
+                                          if card and card not in used_cards}
+                        if (other.request_cost() + preferred[0].request_cost() > budget.requests_remaining
+                                or len(required_cards) > budget.cards_remaining):
+                            original = ()
+                    chosen = (*original, window_key)
+            for key in chosen:
+                card, source, gap, query, provenance, params, tool = candidates[key]
+                is_search = tool == "search_records"
+                selected_decision = window_decisions.get(key, decision if key in primary_choices else extra_decision)
+                if (selected_comparison := selected_decision.get("comparison")) and selected_comparison["option_id"] != key:
+                    selected_decision = {field: value for field, value in selected_decision.items()
+                                         if field not in {"comparison", "compared_question"}}
+                task = QueryTask(
+                    task_id=util.make_id("QT", key), run_id=run_id, opportunity_id=opportunity_id,
+                    card_id=card if is_search else "", target_gap=gap, tool=tool, sources=(source,), idempotency_key=key,
+                    params={**params, **({"query": query, "max_results": 8} if is_search else {}),
+                            "evidence_decision": selected_decision,
+                            "evidence_followup": {**provenance, "round_index": round_index}},
+                    query_version=1, status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+                )
+                self.store.add_task(task)
+                if is_search:
+                    self._record_card_once(run_id, opportunity_id, card_id=card)
+                searches.append(task)
+                self.store.log_event(run_id, "gap_check", EventType.FOLLOWUP_QUERY_PLANNED, {
+                    "task_id": task.task_id, "card_id": card, "target_gap": gap, "query": util.public_event_text(query),
+                    "sources": [source], "document_id": provenance["origin_document_id"],
+                    "identifier": provenance["identifier"], "scope": provenance["kind"],
+                    "round_index": round_index, "final_round": round_index + 1 >= self.max_rounds,
+                    **({"funding_route": provenance.get("stage", "grant_number"),
+                        "recipient_priority": provenance["grant_priority"]}
+                       if provenance.get("funding_acknowledgment") else {}),
+                }, opportunity_id=opportunity_id, task_id=task.task_id, now=now)
+        if not searches:
+            return False
+
+        by_task = {obs.task_id: obs for obs in observations}
+        linked_reads = {t.params["evidence_followup_search_task_id"]: t for t in all_tasks
+                        if t.params.get("evidence_followup_search_task_id")}
+        attempted = False
+        for search in searches:
+            if self.cancel_token.cancelled or self._deadline_reached(run, self.clock()):
+                break
+            observation = by_task.get(search.task_id)
+            if observation is None and search.status is TaskStatus.QUEUED:
+                results = self._execute_tasks([search], run, opportunity, entity, round_index, now=now, errors=errors)
+                if not results:
+                    continue
+                result = results[0]
+                observation = result.observation
+                batches = self._claims_for_executions(run, opportunity, entity, results, now=now)
+                accepted = self._persist_execution(result, batches[0], run, opportunity, round_index, now=now)
+                attempted = True
+                if not observation.items or observation.document_ids:
+                    self.store.log_event(run_id, "verifying", EventType.EVIDENCE_FOLLOWUP_RESULT, {
+                        "search_task_id": search.task_id,
+                        "document_id": search.params["evidence_followup"]["origin_document_id"],
+                        "documents": list(observation.document_ids), "status": observation.status.value,
+                        "accepted": len(accepted),
+                        "reason": observation.stop_reason,
+                    }, opportunity_id=opportunity_id, task_id=search.task_id, now=now)
+            if observation is None or observation.document_ids or not observation.items:
+                continue
+            read = linked_reads.get(search.task_id)
+            if read and (read.task_id in by_task or read.status is not TaskStatus.QUEUED):
+                continue
+            if self.enforcer.budget(run_id, opportunity_id).requests_remaining <= 0:
+                self.store.log_event(run_id, "executing", EventType.EVIDENCE_FOLLOWUP_RESULT, {
+                    "search_task_id": search.task_id, "reason": RC.P_BUDGET_EXHAUSTED,
+                    "document_id": search.params["evidence_followup"]["origin_document_id"],
+                }, opportunity_id=opportunity_id, task_id=search.task_id, now=now)
+                continue
+            reads = [read] if read else self._auto_read_tasks(
+                [SimpleNamespace(observation=observation, documents=())], run, opportunity, entity,
+                now=now, followup_search=search)
+            if reads:
+                self._run_linked_reads(reads, run, opportunity, entity, round_index, now=now, errors=errors)
+                attempted = True
+        return attempted
+
+    def _industry_original_specs(self, run, opportunity, entity, observations):
+        from ..tools.industry_originals import environmental_decision_route, issuer_original_routes
+
+        if not workflow_enabled(self.config, opportunity.track):
+            return
+        seen = set()
+        ids = dict.fromkeys(doc_id for obs in observations if obs.tool == "read_document" for doc_id in obs.document_ids)
+        originals = [doc for doc_id in ids if (doc := self.store.find_document(doc_id)) is not None]
+        originals.sort(key=lambda doc: doc.doc_type != DocType.ANNUAL_REPORT)
+        for original in originals:
+            if not original.publish_date or original.publish_date > run.cutoff_date:
+                continue
+            text = self.store.get_document_text(original.document_id) or ""
+            routes = issuer_original_routes(original, text, entity.canonical_name, self.config.policy)
+            if routes and (decision := environmental_decision_route(
+                    observations, entity.canonical_name, self.config.policy, run.cutoff_date)):
+                routes = {"environmental_decision": decision, **routes}
+            for topic, route in routes.items():
+                if topic in seen or route["source"] not in self.config.sources:
+                    continue
+                seen.add(topic)
+                provenance = {"origin_document_id": original.document_id, "identifier": entity.canonical_name,
+                              "kind": "industry_original", "stage": topic, "target_dimensions": route["dimensions"]}
+                yield route["card"], route["source"], "按已读原件回查发布方档案和技术项目", route["query"], provenance, {}
+
+    def _run_academic_discovery(self, run: Run, opportunity: Opportunity, entity: Entity,
+                                round_index: int, *, now: str, errors: list[str]) -> bool:
+        """Spend a bounded number of requests on official identity and paper originals."""
+        if (opportunity.track is not Track.ACADEMIC or getattr(self.registry, "offline_only", False)
+                or not self.config.policy.permitted("public_search") or self.cancel_token.cancelled
+                or self._deadline_reached(run, self.clock())):
+            return False
+        run_id, oid = run.run_id, opportunity.opportunity_id
+        tasks = self.store.list_tasks(oid, run_id)
+        observations = self.store.list_observations(run_id, oid)
+        by_task = {task.task_id: task for task in tasks}
+        reference_reads = {obs.task_id for obs in observations if (read := by_task.get(obs.task_id))
+                           and (search := by_task.get(read.params.get("evidence_followup_search_task_id")))
+                           and (search.params.get("academic_discovery") or {}).get("kind") == "reference"}
+        derived_papers = {doc_id for obs in observations if obs.task_id in reference_reads
+                          for doc_id in obs.document_ids}
+        documents = {doc_id: doc for obs in observations for doc_id in obs.document_ids
+                     if (doc := self.store.find_document(doc_id))}
+        attempted = False
+
+        def remaining():
+            return self.enforcer.budget(run_id, oid).requests_remaining
+
+        def search(card, source, identifier, query, filters, target, proof, *, read=True):
+            nonlocal attempted
+            if source not in self.config.sources or remaining() < (2 if read else 1):
+                return None
+            task = self._queue_targeted_followup(
+                run, opportunity, card, f"{proof['kind']}:{identifier}:{source}", query, (source,),
+                filters, target, now=now, discovery=proof)
+            if task is None:
+                return None
+            executions = self._execute_tasks([task], run, opportunity, entity, round_index, now=now, errors=errors)
+            attempted = True
+            if not executions:
+                return None
+            execution = executions[0]
+            actions = self._claims_for_executions(run, opportunity, entity, executions, now=now)
+            self._persist_execution(execution, actions[0], run, opportunity, round_index, now=now)
+            if read and execution.observation.items and remaining():
+                originals = self._auto_read_tasks(executions, run, opportunity, entity, now=now, followup_search=task)
+                if originals:
+                    self._run_linked_reads(originals, run, opportunity, entity, round_index, now=now, errors=errors)
+            return execution.observation
+
+        name, unit = entity.canonical_name, entity.primary_unit
+        from ..tools.connectors.academic_portal import campus_root, faculty_candidate_campus
+
+        full_profiles = []
+        profile_topics = []
+        profile_aliases = []
+        q01 = {task.task_id for task in tasks if task.card_id == "Q01" and not task.params.get("academic_discovery")}
+        profile_url = (entity.attrs or {}).get("profile_url")
+        campuses = {root for obs in observations if obs.task_id in q01 for item in obs.items
+                    if (root := faculty_candidate_campus(unit, item.url, item.title, item.publisher,
+                                                         self.config.policy, directory_verified=item.source_id == "S33"))}
+        if profile_url and (root := campus_root(profile_url, self.config.policy)):
+            campuses.add(root)
+        for obs in observations:
+            read_task = by_task.get(obs.task_id)
+            origin = by_task.get(read_task.params.get("search_task_id")) if read_task else None
+            profile_origin = origin and (origin.params.get("academic_discovery") or {}).get("kind") == "profile"
+            if not read_task or (not profile_origin and read_task.params.get("search_task_id") not in q01
+                                 and read_task.params.get("url") != profile_url):
+                continue
+            for doc_id in obs.document_ids:
+                document = documents.get(doc_id)
+                if (not document or document.access_level.rank < AccessLevel.ARTICLE_TEXT.rank
+                        or campus_root(document.url, self.config.policy) not in campuses):
+                    continue
+                profile = self.store.get_document_text(doc_id) or ""
+                title = util.norm_for_match(document.title)
+                published = util.parse_date(document.publish_date)
+                cutoff = util.parse_date(run.cutoff_date)
+                if ((util.norm_for_match(name) not in title and not profile_origin) or len(profile) < 450
+                        or (published and cutoff and not util.in_window(
+                            published, cutoff, self.config.thresholds.default_window_months))):
+                    continue
+                # A registered directory hit or an explicitly named faculty page is a discovery source.
+                faculty_path = re.search(r"/(?:faculty|people|staff|szdw|szll|jcrc|jzyg)(?:/|\.)",
+                                         urlsplit(document.url).path, re.I)
+                if document.source_id == "S33" or faculty_path or document.url == profile_url:
+                    full_profiles.append(doc_id)
+                    if alias := extract_bilingual_author_name(profile, name, (unit,)):
+                        profile_aliases.append(alias)
+                    if heading := re.search(r"研究(?:方向|领域)\s*[:：]?\s*(.{2,180})", profile):
+                        profile_topics.append(heading[1])
+
+        if not full_profiles and not any((task.params.get("academic_discovery") or {}).get("kind") == "profile"
+                                         for task in tasks):
+            for obs in observations:
+                if obs.task_id not in q01:
+                    continue
+                candidates = [item for item in obs.items if item.source_id in {"S29", "S33"}
+                              and faculty_candidate_campus(unit, item.url, item.title, item.publisher,
+                                  self.config.policy, directory_verified=item.source_id == "S33")]
+                if not candidates:
+                    continue
+                # A named department landing page is more precise than the lab's parent site.
+                item = min(candidates, key=lambda hit: (
+                    not bool(re.search(r"系|学院|faculty|department", hit.title, re.I)), hit.rank or 999))
+                host = faculty_candidate_campus(unit, item.url, item.title, item.publisher, self.config.policy,
+                                               directory_verified=item.source_id == "S33")
+                proof = {"kind": "profile", "identifier": host, "origin_task_id": obs.task_id}
+                query = f'"{name}" "{unit}" 教授 师资队伍'
+                result = search("Q01", "S33", host, query, {}, "沿确认的院系入口核对教师主页", proof)
+                if not result or not result.items:
+                    search("Q01", "S29", host, query, {}, "在同一学校检索可读教师主页", proof)
+                break
+
+        # References are already actionable in the first round when an original is recovered.
+        grant_reserve = 10 if not any(t.card_id == "Q05" and t.status is TaskStatus.DONE for t in tasks) else 5
+        claimed_papers = {cl.document_id for cl in self.store.list_claims(oid, run_id)
+                          if cl.status is ClaimStatus.ACCEPTED and cl.support is Support.SUPPORT
+                          and cl.judgment_key in {"DIR-IDENTITY", "DIR-PARTIAL", "DIR-MATERIAL-TASK"}}
+        matched_dois = {normal_doi(item.identifiers.get("doi")) for obs in observations for item in obs.items
+                        if item.identifiers.get("author_affiliation_status") == "matched"
+                        and normal_doi(item.identifiers.get("doi"))}
+        reference_candidates = []
+        for document in reversed(list(documents.values())):
+            doi = normal_doi((document.identifiers or {}).get("doi"))
+            if ((document.document_id not in claimed_papers and doi not in matched_dois)
+                    or not document.publish_date or document.publish_date > run.cutoff_date
+                    or document.document_id in derived_papers):
+                continue
+            seeds = paper_reference_seeds(document, self.store.get_document_text(document.document_id) or "")
+            reference_candidates.extend((document.document_id, seed) for seed in seeds)
+
+        existing_refs = {t.params["academic_discovery"]["identifier"].casefold() for t in tasks
+                         if (t.params.get("academic_discovery") or {}).get("kind") == "reference"}
+        for origin_id, seed in reference_candidates:
+            if len(existing_refs) >= 2 or remaining() < grant_reserve + 2:
+                break
+            if seed.title.casefold() in existing_refs:
+                continue
+            existing_refs.add(seed.title.casefold())
+            proof = {"kind": "reference", "identifier": seed.title, "origin_document_id": origin_id,
+                     "line": seed.line, "quote": seed.quote}
+            exact = {"doi": seed.doi} if seed.doi else {"paper_title": seed.title}
+            observation = search("Q02", "S39", seed.title, seed.doi or seed.title, exact,
+                                 "按参考文献题名或 DOI 核对公开论文方法", proof)
+            if observation and not observation.items and remaining() >= grant_reserve + 2 and not seed.doi:
+                search("Q02", "S29", seed.title, f'"{seed.title}"', {},
+                       "在公开出版方查同题名的论文原件", proof)
+
+        profile = "；".join(filter(None, (entity.material_direction or "", *profile_topics)))
+        task_papers = [item for obs in observations for item in obs.items
+                       if item.identifiers.get("author_affiliation_status") == "matched"
+                       and (not item.publish_date or item.publish_date <= run.cutoff_date)
+                       and paper_task_priority(item)]
+        task_papers.sort(key=lambda item: (-paper_task_priority(item), item.rank or 999))
+        topic_titles = tuple(dict.fromkeys([
+            *(item.title for item in task_papers),
+            *(seed.title for _, seed in reference_candidates[:12]),
+        ]))[:12]
+        topics = tuple(dict.fromkeys([*(material for item in task_papers
+                                        if (material := paper_task_material(item))),
+                                     *academic_material_topics(profile, topic_titles)]))
+        if not any((t.params.get("academic_discovery") or {}).get("kind") == "material" for t in tasks):
+            author = next(iter(profile_aliases), "") or discovery_pinyin_name(name) or name
+            if topics and remaining() >= grant_reserve + 4 and author and unit:
+                topic = topics[0]
+                # When the verified inputs mention both, focus the literature on material and process.
+                query = f"{topic} catalysis" if topic == "zeolite" and "heterogeneous catalysis" in topics else topic
+                proof = {"kind": "material", "identifier": topic,
+                         "origin_document_id": full_profiles[0] if full_profiles else
+                         reference_candidates[0][0] if reference_candidates else ""}
+                obs = search("Q02", "S03", topic, query, {"author_name": author, "institution": unit},
+                             "按材料主题筛查相关实物实验论文", proof, read=False)
+                if obs and remaining() >= grant_reserve + 2:
+                    ranked = [item for item in obs.items if item.identifiers.get("author_affiliation_status") == "matched"
+                              and (doi := normal_doi(item.identifiers.get("doi"))) not in matched_dois
+                              and doi and item.doc_type == DocType.PAPER
+                              and (not item.publish_date or item.publish_date <= run.cutoff_date)]
+                    ranked.sort(key=lambda item: (
+                        -paper_task_priority(item), item.rank))
+                    dois = [normal_doi(item.identifiers["doi"]) for item in ranked[:2]]
+                    if dois:
+                        search("Q02", "S39", dois[0], dois[0], {
+                            "doi": dois[0],
+                        }, "按主题命中 DOI 回读方法和补充信息",
+                            {"kind": "material_original", "identifier": dois[0],
+                             "origin_task_id": obs.task_id, "origin_item_id": ranked[0].item_id})
+        return attempted
+
+    def _industry_evidence_specs(self, run: Run, opportunity: Opportunity, entity: Entity):
+        from ..tools.connectors.project_trace import PROJECT_EVIDENCE_TOPICS
+        from ..tools.project_scope import project_scope
+
+        if "S41" not in self.config.sources:
+            return
+        original = opportunity.origin_document_id
+        scope = project_scope(self.store, self.config, run, opportunity, entity, original, opportunity.title)
+        if not scope or scope["kind"] not in {"permit", "declared", "environmental_approval"}:
+            return
+        for topic, (terms, _, dimensions) in PROJECT_EVIDENCE_TOPICS.items():
+            query = f'"{scope["titles"][-1]}" "{scope["subject"]}" {terms}'
+            provenance = {"origin_document_id": original, "identifier": scope["title"],
+                          "kind": "project_evidence", "stage": topic, "target_dimensions": dimensions}
+            params = {"project_seed_document_id": original, "project_seed_title": opportunity.title,
+                      "project_evidence_topic": topic}
+            yield "Q26", "S41", f"就同一工程及实施主体核对{terms}", query, provenance, params
+
+    def _queue_open_paper_methods(self, executions: Sequence[Any], run: Run,
+                                  opportunity: Opportunity, *, now: str) -> QueryTask | None:
+        if "S39" not in self.config.sources or getattr(self.registry, "offline_only", False):
+            return None
+        from ..tools.connectors.publisher_papers import publisher_route
+
+        observed = self.store.list_observations(opportunity.opportunity_id, run.run_id)
+        if callable(getattr(self.registry, "historical_papers", None)):
+            pending = self._pending_original_recoveries(run, opportunity, observed,
+                self.store.list_tasks(opportunity.opportunity_id, run.run_id))
+            if any(original.read_params.get("historical_paper") for _, original in pending):
+                return None  # This round already has a verified local path to the article.
+
+        papers = []
+        for execution in executions:
+            obs = getattr(execution, "observation", None)
+            for item in getattr(obs, "items", ()):
+                if getattr(item, "source_id", "") not in {"S03", "S04", "S31", "S32"}:
+                    continue
+                if item.doc_type != DocType.PAPER:
+                    continue
+                published = util.parse_date(item.publish_date)
+                if published and not util.in_window(published, util.parse_date(run.cutoff_date),
+                                                     self.config.thresholds.default_window_months):
+                    continue
+                info = item.identifiers or {}
+                if info.get("author_affiliation_status") != "matched":
+                    continue
+                doi, pmcid = normal_doi(info.get("doi")), normal_pmcid(info.get("pmcid"))
+                # Exact arXiv originals compete in the budget-ranked direct-read stage.
+                if pmcid or (doi and not doi.startswith("10.48550/arxiv.")):
+                    papers.append((-paper_task_priority(item), not bool(pmcid or publisher_route(doi)),
+                                   item.rank or 999, doi, pmcid, item.item_id))
+        papers.sort()
+        for _, _, _, doi, pmcid, item_id in papers:
+            alternate = next((other for _, _, _, other, _, _ in papers if other and other != doi), "")
+            task = self._queue_targeted_followup(run, opportunity, "Q02", doi or pmcid, doi or pmcid,
+                ("S39",), {"doi": doi, "pmcid": pmcid, "alternative_doi": alternate,
+                           "origin_item_id": item_id},
+                "按已发现论文标识定位开放方法与结果正文", now=now)
+            if task is not None:
+                return task
+        return None
+
+    def _queue_targeted_followup(self, run: Run, opportunity: Opportunity, card: str, identifier: str,
+                                 query: str, sources: tuple[str, ...], filters: dict,
+                                 target_gap: str, *, now: str, retry_of: QueryTask | None = None,
+                                 retry_method: str = "", discovery: dict | None = None) -> QueryTask | None:
+        key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                               "followup": identifier, "source": sources[0]})
+        if self.store.find_task_by_key(run.run_id, key) is not None:
+            return None
+        params = {"query": query, "max_results": 10, "filters": filters}
+        if discovery:
+            params["academic_discovery"] = discovery
+        if retry_of is not None:
+            params.update(retry_of=retry_of.task_id, author_retry=retry_method, year=retry_of.params.get("year", ""))
+        task = QueryTask(
+            task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id, "FOLLOWUP", identifier),
+            run_id=run.run_id, opportunity_id=opportunity.opportunity_id, card_id=card,
+            target_gap=target_gap, tool="search_papers" if card == "Q02" and sources != ("S29",) else "search_records",
+            sources=sources, params=params,
+            idempotency_key=key, query_version=retry_of.query_version + 1 if retry_of else 1,
+            status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+        )
+        self.store.add_task(task)
+        self._record_card_once(run.run_id, opportunity.opportunity_id, card_id=task.card_id)
+        self.store.log_event(run.run_id, "planning", EventType.FOLLOWUP_QUERY_PLANNED, {
+            "task_id": task.task_id, "card_id": card, "identifier": identifier,
+            "query": util.public_event_text(query), "sources": list(sources),
+            "target_gap": util.public_event_text(target_gap),
+            **({"retry_of": retry_of.task_id, "retry_method": retry_method} if retry_of else {}),
+            **({"academic_discovery": discovery} if discovery else {}),
+        }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+        return task
+
+    def _procurement_followup_tasks(self, executions: Sequence[Any], run: Run,
+                                    opportunity: Opportunity, entity: Entity, *, now: str) -> list[QueryTask]:
+        if getattr(self.registry, "offline_only", False):
+            return []
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        if budget.cards_remaining <= 0 or budget.requests_remaining <= 0:
+            return []
+        for execution in executions:
+            for document in execution.documents:
+                if not document.publish_date or document.publish_date > run.cutoff_date:
+                    continue
+                anchor = notice_anchor(document, execution.texts.get(document.document_id, ""),
+                                       entity=entity, opportunity=opportunity)
+                if anchor is None:
+                    continue
+                source_order = ("S37",) if document.source_id == "S37" else ("S35", "S34", "S29")
+                sources = tuple(sid for sid in source_order if sid in self.config.sources)
+                if not sources:
+                    continue
+                key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                                       "procurement_ref": anchor.project_ref, "buyer": anchor.buyer})
+                if self.store.find_task_by_key(run.run_id, key) is not None:
+                    continue
+                task = QueryTask(
+                    task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id,
+                                         "PROCUREMENT", anchor.buyer, anchor.project_ref),
+                    run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+                    card_id="Q15", target_gap="按已读采购公告的原采购人和项目编号复核同一标包",
+                    tool="search_records", sources=sources,
+                    params={"query": f'"{anchor.project_ref}" "{anchor.buyer}" 更正 澄清 成交 中标',
+                            "procurement_document_id": document.document_id},
+                    idempotency_key=key, query_version=1, status=TaskStatus.QUEUED,
+                    created_at=now, updated_at=now,
+                )
+                self.store.add_task(task)
+                self._record_card_once(run.run_id, opportunity.opportunity_id, card_id=task.card_id)
+                self.store.log_event(run.run_id, "planning", "procurement_followup_planned", {
+                    "task_id": task.task_id, "document_id": document.document_id,
+                    "buyer": anchor.buyer, "project_ref": anchor.project_ref,
+                }, opportunity_id=opportunity.opportunity_id, now=now)
+                return [task]
+        return []
+
+    def _discover_site_opportunities(self, run: Run, parent: Opportunity, entity: Entity,
+                                     *, now: str) -> None:
+        if (parent.track.value != "industry" or parent.parent_opportunity_id
+                or parent.project_ref or not self.config.policy.permitted("public_search")
+                or getattr(self.registry, "offline_only", False)):
+            return
+        observations = self.store.list_observations(run.run_id, parent.opportunity_id)
+        if not observations:
+            return
+        candidates = [item for obs in observations for item in obs.items
+                      if item.identifiers.get("discovery_route") == "official_company_article"]
+        cutoff = util.parse_date(run.cutoff_date)
+        if cutoff is None:
+            return
+        read_ids = dict.fromkeys(document_id for obs in observations for document_id in obs.document_ids)
+        originals = {}
+        government = []
+        for document_id in read_ids:
+            document = self.store.find_document(document_id)
+            if (document is None or document.run_id != run.run_id
+                    or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)
+                    or not self.config.policy.domain_allowed(document.url)
+                    or not util.in_window(util.parse_date(document.publish_date), cutoff,
+                                          self.config.thresholds.default_window_months)):
+                continue
+            source = self.config.sources.get(document.source_id)
+            if source is not None and source.connector == "company_site_directory":
+                originals[(document.source_id, util.url_key(document.url))] = document
+            if util.domain_of(document.url).endswith(".gov.cn") and document.title:
+                government.append(document)
+        leads = []
+        for item in candidates:
+            document = originals.get((item.source_id, util.url_key(item.url)))
+            if document is None or not item.identifiers.get("entity_site"):
+                continue
+            unit = str(item.identifiers.get("execution_unit")
+                       or item.identifiers.get("candidate_execution_unit") or "").strip()
+            aliases = item.identifiers.get("candidate_execution_unit_mentions") or ()
+            mentions = (unit, str(item.identifiers.get("execution_unit_mention") or ""), *aliases)
+            leads.append((document, item.title, unit, mentions))
+        corporate_name = util.norm_for_match(entity.canonical_name)
+        if len(corporate_name) >= 6:
+            subordinate = re.compile(re.escape(corporate_name)
+                                     + r"([\u4e00-\u9fff]{2,16}?(?:厂|矿|研究院|实验室|检测中心|研发中心|生产基地))")
+            for document in government:
+                match = subordinate.search(util.norm_for_match(document.title))
+                if match:
+                    unit = match[1]
+                    leads.append((document, document.title, unit, (unit,)))
+        if not leads:
+            return
+        related = [opportunity for opportunity in self.store.list_opportunities(run.run_id)
+                   if opportunity.entity_id == entity.entity_id]
+        existing_units = {util.norm_for_match(opportunity.execution_unit) for opportunity in related}
+        remaining = MAX_SITE_OPPORTUNITIES_PER_GROUP - sum(
+            opportunity.opportunity_type == "site_research" for opportunity in related)
+        if remaining <= 0:
+            return
+        for document, title, unit, mentions in leads:
+            unit_key = util.norm_for_match(unit)
+            if len(unit_key) < 4 or unit_key in existing_units:
+                continue
+            text = self.store.get_document_text(document.document_id)
+            if not text:
+                continue
+            normalized_text = util.norm_for_match(text)
+            grounded = util.distinct_ordered(str(name) for name in mentions if isinstance(name, str)
+                                             and len(util.norm_for_match(name)) >= 3
+                                             and util.norm_for_match(name) in normalized_text)
+            if not grounded:
+                continue
+            if not title or not util.find_quote(title, text).found:
+                prefix = util.norm_for_match((title or "").rstrip(".… "))
+                headings = util.distinct_ordered(line for line in text.splitlines()
+                                                 if len(prefix) >= 12 and util.norm_for_match(line).startswith(prefix))
+                title = headings[0] if len(headings) == 1 else document.title
+            project = re.search(r"(?:召开|举办|推进|启动|关于)([^，。；、（）]{6,60}?(?:中试平台|试验平台|工程|项目|产线|生产线))"
+                                r"(?=项目|协调会|推进会|研讨会|建设|通过|验收|环境影响|$)", title)
+            seq = self.store.next_opportunity_seq(run.run_id, entity.entity_id)
+            child = Opportunity(
+                opportunity_id=f"O-{entity.entity_id.split('-', 1)[-1]}-{seq:02d}",
+                run_id=run.run_id, entity_id=entity.entity_id, track=parent.track,
+                execution_unit=unit, site=unit, title=project[1] if project else title,
+                experiment_stage="待定位", opportunity_type="site_research",
+                parent_opportunity_id=parent.opportunity_id, stage="attribution",
+                origin_document_id=document.document_id,
+                unit_aliases=tuple(name for name in grounded if util.norm_for_match(name) != unit_key),
+                created_at=now, updated_at=now,
+            )
+            self.store.add_opportunity(child)
+            self.store.log_event(run.run_id, "attribution", EventType.SITE_OPPORTUNITY, {
+                "site": unit, "child": child.opportunity_id, "document_id": document.document_id,
+            }, opportunity_id=parent.opportunity_id, now=now)
+            existing_units.add(unit_key)
+            remaining -= 1
+            if remaining == 0:
+                return
+
+    def _discover_budget_projects(self, run: Run, parent: Opportunity, entity: Entity, *, now: str) -> None:
+        if (parent.track.value != "industry" or parent.parent_opportunity_id or parent.project_ref
+                or "S41" not in self.config.sources or getattr(self.registry, "offline_only", False)
+                or not self.config.policy.permitted("public_search")):
+            return
+        from ..tools.project_scope import disclosed_project_scopes, project_scope
+
+        titles = {util.norm_for_match(o.title) for o in self.store.list_opportunities(run.run_id, track="industry")
+                  if o.entity_id == entity.entity_id and o.opportunity_type == "project_research"}
+        observations = self.store.list_observations(run.run_id, parent.opportunity_id)
+        ids = dict.fromkeys(doc_id for obs in observations if obs.tool == "read_document" for doc_id in obs.document_ids)
+        candidates = []
+        for document_id in ids:
+            document = self.store.find_document(document_id)
+            if document is None:
+                continue
+            text = self.store.get_document_text(document_id) or ""
+            candidates.extend((document, {"project_title": seed["title"], "stated_location": seed.get("site")})
+                              for seed in disclosed_project_scopes(document, text, entity.canonical_name))
+            if document.doc_type is DocType.ANNUAL_REPORT:
+                candidates.extend((document, row) for row in (document.identifiers or {}).get("construction_budget_rows", ()))
+        # Explicit permit and implementer bindings take priority over unlabeled accounting rows.
+        candidates.sort(key=lambda pair: "row_quote" in pair[1])
+        for document, row in candidates:
+            document_id = document.document_id
+            if len(titles) >= MAX_BUDGET_PROJECTS_PER_ISSUER:
+                return
+            title = row["project_title"]
+            key = util.norm_for_match(title)
+            if key in titles or re.search(r"办公楼|产业大厦|宿舍", title):
+                continue
+            scope = project_scope(self.store, self.config, run, parent, entity, document_id, title)
+            if scope is None or (scope["kind"] == "environmental_approval" and not scope["laboratory_project"]):
+                continue
+            seq = self.store.next_opportunity_seq(run.run_id, entity.entity_id)
+            child = Opportunity(
+                opportunity_id=f"O-{entity.entity_id.split('-', 1)[-1]}-{seq:02d}",
+                run_id=run.run_id, entity_id=entity.entity_id, track=parent.track,
+                execution_unit=scope["subject"], site=row.get("stated_location") or None, title=title,
+                experiment_stage="待核", opportunity_type="project_research",
+                parent_opportunity_id=parent.opportunity_id, stage="attribution",
+                project_ref=(scope.get("project_id") or None) if scope["kind"] == "budget" else None,
+                origin_document_id=document_id, created_at=now, updated_at=now,
+            )
+            self.store.add_opportunity(child)
+            if scope["kind"] == "budget" and self.config.policy.permitted("claim_submit"):
+                from ..evidence.project_trace import (annual_project_budget_facts, annual_project_capital_facts,
+                                                      annual_project_progress_facts)
+                from ..evidence.verifier import VerifyContext, verify_claim
+
+                text = self.store.get_document_text(document_id) or ""
+                context = VerifyContext(run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date),
+                                        config=self.config, store=self.store, opportunity=child, entity=entity,
+                                        documents={document_id: document}, texts={document_id: text})
+                proposals = annual_project_budget_facts(document, text, child, scope=scope)
+                if self.config.thresholds.get("qualification.bounded_weak_evidence", False):
+                    proposals.extend(annual_project_progress_facts(document, text, child, issuer=entity.canonical_name))
+                if self.config.thresholds.get("qualification.bounded_partial_evidence", False):
+                    proposals.extend(annual_project_capital_facts(document, text, child, issuer=entity.canonical_name))
+                decisions, inserted = [], []
+                for proposal in proposals:
+                    decision = verify_claim(proposal, context, now=now)
+                    decisions.append(decision)
+                    if decision.claim is not None:
+                        self.store.add_claims([decision.claim], inserted_claims=inserted)
+                self._log_verification(run, child, decisions, inserted, now=now)
+            titles.add(key)
+            self.store.log_event(run.run_id, "attribution", EventType.BUDGET_PROJECT_DISCOVERED, {
+                "child": child.opportunity_id, "project_title": title, "subject": child.execution_unit,
+                "document_id": document_id, "origin_page": scope.get("origin_page"), "scope": scope["kind"],
+                "subject_role": scope.get("subject_role"), "approval_ref": scope.get("approval_ref"),
+            }, opportunity_id=parent.opportunity_id, now=now)
+
+    def _bind_procurement_lots(self, run: Run, parent: Opportunity, entity: Entity, *, now: str,
+                               discovered_from: Opportunity | None = None) -> None:
+        academic = parent.track is Track.ACADEMIC
+        if (parent.opportunity_type == "procurement_lot" or not self.config.policy.permitted("claim_submit")
+                or academic and (discovered_from is not None or not workflow_enabled(self.config, Track.ACADEMIC))):
+            return
+        from ..evidence.verifier import VerifyContext, verify_claim
+
+        cutoff = util.parse_date(run.cutoff_date)
+        origin = discovered_from or parent
+        observations = self.store.list_observations(run.run_id, origin.opportunity_id)
+        ids = dict.fromkeys(document_id for obs in observations if obs.tool == "read_document"
+                            for document_id in obs.document_ids)
+        lots = None
+        for doc_id in ids:
+            doc = self.store.find_document(doc_id)
+            if (doc is None or doc.run_id != run.run_id or (not academic and doc.doc_type != DocType.PROCUREMENT_NOTICE)
+                    or not doc.publish_date or doc.publish_date > run.cutoff_date):
+                continue
+            text = self.store.get_document_text(doc_id) or ""
+            evidence = (official_academic_lot_event(doc, text, entity, parent, self.config) if academic else
+                        official_lot_event(doc, text, entity, parent, cutoff=run.cutoff_date,
+                                           include_scope=workflow_enabled(self.config, parent.track)))
+            if evidence is None:
+                continue
+            anchor, proposal = evidence
+            ref = util.norm_for_match(anchor.project_ref).casefold()
+            buyer = util.norm_for_match(anchor.buyer).casefold()
+            lot_ref = (anchor.lot_ref or "").casefold() if academic else ""
+            lot_key = (buyer, ref, lot_ref)
+            if discovered_from and (doc.source_id != "S42"
+                    or buyer != util.norm_for_match(origin.buyer or "").casefold()
+                    or ref == util.norm_for_match(origin.project_ref or "").casefold()):
+                continue
+            if parent.project_ref and util.norm_for_match(parent.project_ref).casefold() == ref:
+                continue
+            owning_id = parent.opportunity_id
+            if (parent.opportunity_type == "project_research" and doc.source_id == "S42"
+                    and not (doc.identifiers or {}).get("project_budget_matched")):
+                owning_id = parent.parent_opportunity_id
+            if lots is None:
+                lots = {(util.norm_for_match(o.buyer).casefold(), util.norm_for_match(o.project_ref).casefold(),
+                         (o.lot_ref or "").casefold() if academic else ""): o
+                        for o in self.store.list_opportunities(run.run_id, track=parent.track.value)
+                        if o.entity_id == entity.entity_id and o.buyer and o.project_ref}
+            child = lots.get(lot_key)
+            if child is not None:
+                if child.opportunity_type != "procurement_lot" or child.parent_opportunity_id != owning_id:
+                    continue
+                prior = self.store.list_claims(child.opportunity_id, run.run_id)
+                if any(cl.document_id == doc_id and cl.judgment_key == proposal.judgment_key for cl in prior):
+                    continue
+            else:
+                seq = self.store.next_opportunity_seq(run.run_id, entity.entity_id)
+                child = Opportunity(
+                    opportunity_id=f"O-{entity.entity_id.split('-', 1)[-1]}-{seq:02d}",
+                    run_id=run.run_id, entity_id=entity.entity_id, track=parent.track,
+                    execution_unit=anchor.buyer if doc.source_id == "S42" else parent.execution_unit,
+                    site=parent.site if owning_id == parent.opportunity_id else None, title=anchor.title,
+                    experiment_stage=parent.experiment_stage, opportunity_type="procurement_lot",
+                    buyer=anchor.buyer, project_ref=anchor.project_ref, window_tz=parent.window_tz,
+                    parent_opportunity_id=owning_id, stage="attribution",
+                    origin_document_id=doc_id, created_at=now, updated_at=now,
+                    lot_ref=anchor.lot_ref or None if academic else None,
+                )
+            context = VerifyContext(run_id=run.run_id, cutoff=cutoff, config=self.config, store=self.store,
+                                    opportunity=child, entity=entity, documents={doc_id: doc}, texts={doc_id: text})
+            decision = verify_claim(proposal, context, now=now)
+            new_lot = lot_key not in lots
+            if not decision.accepted or decision.claim is None:
+                self._log_verification(run, origin if new_lot else child, [decision], [], now=now)
+                continue
+            child.research_status = ResearchStatus.QUEUED
+            child.updated_at = now
+            self.store.add_opportunity(child)
+            inserted: list[Claim] = []
+            self.store.add_claims([decision.claim], inserted_claims=inserted)
+            if academic and inserted:
+                self._update_window(child, self.store.list_claims(child.opportunity_id, run.run_id),
+                                    now=now, cutoff=run.cutoff_date)
+            self._log_verification(run, child, [decision], inserted, now=now)
+            lots[lot_key] = child
+            if new_lot:
+                self.store.log_event(run.run_id, "attribution", EventType.PROCUREMENT_LOT_DISCOVERED, {
+                    "child": child.opportunity_id, "buyer": child.buyer, "project_ref": child.project_ref,
+                    **({"lot_ref": child.lot_ref} if child.lot_ref else {}),
+                    "document_id": doc_id, **({"claim_id": inserted[0].claim_id} if inserted else {}),
+                }, opportunity_id=parent.opportunity_id, now=now)
+
+    def _queue_site_origin_read(self, run: Run, opportunity: Opportunity, *, now: str) -> None:
+        document_id = opportunity.origin_document_id
+        if not document_id or not self.config.policy.permitted("public_search"):
+            return
+        document = self.store.find_document(document_id)
+        if document is None or document.run_id != run.run_id:
+            return
+        key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                               "read": document.url, "source": document.source_id})
+        if self.store.find_task_by_key(run.run_id, key) is not None:
+            return
+        task = QueryTask(
+            task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id, "READ", document.url),
+            run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+            card_id="READ", target_gap="复核执行基地的官方原件", tool="read_document",
+            sources=(document.source_id,), params={"url": document.url, "source_id": document.source_id,
+                                                   "expected_type": document.doc_type.value},
+            idempotency_key=key, query_version=1, status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+        )
+        self.store.add_task(task)
+        self.store.log_event(run.run_id, "executing", EventType.READ_PLANNED, {
+            "task_id": task.task_id, "url": document.url, "source_id": document.source_id,
+            "title": util.public_event_text(document.title), "target_gap": task.target_gap,
+            "origin_document_id": document.document_id,
+        }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+
+    def _queue_site_archive_search(self, run: Run, opportunity: Opportunity, entity: Entity, *, now: str) -> None:
+        if ("S37" not in self.config.sources or getattr(self.registry, "offline_only", False)
+                or not self.config.policy.permitted("public_search")
+                or not re.search(r"(?:平台|工程|项目|产线|生产线)$", opportunity.title)):
+            return
+        # This publisher is a regional source. The date is from the group's original page.
+        scope = f"{entity.canonical_name} {opportunity.execution_unit}"
+        if not re.search(r"广东|广州|深圳|韶关", scope):
+            return
+        document = self.store.find_document(opportunity.origin_document_id)
+        origin_date = util.parse_date(document.publish_date) if document and document.run_id == run.run_id else None
+        cutoff = util.parse_date(run.cutoff_date)
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        if (not cutoff or not origin_date or (cutoff - origin_date).days < 120
+                or budget.cards_remaining <= 0 or budget.requests_remaining <= 0):
+            return
+        key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                               "archive": opportunity.title, "source": "S37"})
+        if self.store.find_task_by_key(run.run_id, key) is not None:
+            return
+        query = f'"{opportunity.title}" "{opportunity.execution_unit}"'
+        task = QueryTask(
+            task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id, "Q14", "archive"),
+            run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+            card_id="Q14", target_gap="按已读项目原件的日期追溯历史采购", tool="search_records",
+            sources=("S37",), params={"query": query, "filters": {
+                "project_title": opportunity.title, "project_origin_date": document.publish_date,
+                "origin_document_id": document.document_id}},
+            idempotency_key=key, query_version=1, status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+        )
+        self.store.add_task(task)
+        self._record_card_once(run.run_id, opportunity.opportunity_id, card_id=task.card_id)
+        self.store.log_event(run.run_id, "planning", EventType.PROCUREMENT_FOLLOWUP_PLANNED, {
+            "task_id": task.task_id, "document_id": document.document_id, "query": query,
+        }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+
+    def _queue_project_trace(self, run: Run, opportunity: Opportunity, entity: Entity,
+                             document_id: str, title: str, *, now: str, source: str = "S41") -> QueryTask | None:
+        if (source not in self.config.sources or getattr(self.registry, "offline_only", False)
+                or not self.config.policy.permitted("public_search")):
+            return None
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        if budget.cards_remaining <= 0 or budget.requests_remaining < 3:
+            return None
+        from ..tools.project_scope import project_scope
+
+        scope = project_scope(self.store, self.config, run, opportunity, entity, document_id, title)
+        if scope is None:
+            return None
+        sources = (source,)
+        key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                               "project_trace": title, "source": source})
+        if self.store.find_task_by_key(run.run_id, key) is not None:
+            return None
+        task = QueryTask(
+            task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id, "PROJECT_TRACE", title, source),
+            run_id=run.run_id, opportunity_id=opportunity.opportunity_id, card_id="Q26", tool="search_records",
+            target_gap="按同一项目追溯验收、计量、运行和新采购公告", sources=sources,
+            params={"query": f'"{title}" 验收 计量 运行 检测设备 采购意向', "max_results": 10,
+                    "project_seed_document_id": document_id, "project_seed_title": title},
+            idempotency_key=key, query_version=1, status=TaskStatus.QUEUED, created_at=now, updated_at=now)
+        self.store.add_task(task)
+        self._record_card_once(run.run_id, opportunity.opportunity_id, card_id=task.card_id)
+        self.store.log_event(run.run_id, "planning", EventType.FOLLOWUP_QUERY_PLANNED, {
+            "task_id": task.task_id, "document_id": document_id, "project_title": title,
+            "origin_page": scope.get("origin_page"), "sources": sources,
+        }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+        return task
+
+    def _queue_lab_search(self, run: Run, opportunity: Opportunity, *, now: str) -> None:
+        if (self.config.sources.get("S40") is None or getattr(self.registry, "offline_only", False)
+                or not self.config.policy.permitted("public_search")):
+            return
+        budget = self.enforcer.budget(run.run_id, opportunity.opportunity_id)
+        tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        if budget.cards_remaining <= 0 or budget.requests_remaining <= 1 or any(t.card_id == "Q04" for t in tasks):
+            return
+        self._queue_targeted_followup(run, opportunity, "Q04", f"lab:{opportunity.execution_unit}",
+                                      f'"{opportunity.execution_unit}" 检测实验室 仪器及运行记录', ("S40",), {},
+                                      "定位同执行单元的实验室与在用设备原件", now=now)
+
+    def _linked_read_tasks(self, run: Run, opportunity: Opportunity, *, now: str,
+                           lot_claims: Sequence[Claim] = (),
+                           documents: Sequence[DocumentVersion] = ()) -> list[QueryTask]:
+        if (getattr(self.registry, "offline_only", False) or self.cancel_token.cancelled
+                or not self.config.policy.permitted("public_search")):
+            return []
+        is_lot = opportunity.opportunity_type == "procurement_lot"
+        limit = min(2 if is_lot else 1, self.enforcer.budget(run.run_id, opportunity.opportunity_id).requests_remaining)
+        if limit <= 0:
+            return []
+        link_key = "attachment_parent_id" if is_lot else "lab_parent_id"
+        existing = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        experiment_parents = {}
+        if not is_lot and documents:
+            probe_ids = {task.task_id for task in existing if task.card_id == PROBE_CARD and task.params.get("experiment_probe")}
+            if probe_ids:
+                probe_reads = {task.task_id: task.params["search_task_id"] for task in existing
+                               if task.tool == "read_document" and task.params.get("search_task_id") in probe_ids}
+                experiment_parents = {doc_id: probe_reads[obs.task_id] for obs in
+                                      self.store.list_observations(run.run_id, opportunity.opportunity_id)
+                                      if obs.task_id in probe_reads for doc_id in obs.document_ids}
+        ready = [task for task in existing if task.params.get(link_key) and task.status is TaskStatus.QUEUED]
+        present = {str(task.params.get("url") or "") for task in existing if task.tool == "read_document"}
+        legacy_upgrade = set()
+        if is_lot and present:
+            revised = {task.params.get("url") for task in existing if task.params.get("read_format") == "ole_word_text"}
+            attachments = [doc for doc in self.store.list_documents(run.run_id)
+                           if doc.url in present and (doc.identifiers or {}).get("procurement_attachment")]
+            readable = {doc.url for doc in attachments if doc.access_level != AccessLevel.METADATA}
+            legacy_upgrade = {doc.url for doc in attachments if "旧版 OLE Word" in (doc.notes or "")} - readable - revised
+        if is_lot:
+            ids = dict.fromkeys(cl.document_id for cl in lot_claims if cl.status is ClaimStatus.ACCEPTED)
+            if opportunity.parent_opportunity_id:
+                for observation in self.store.list_observations(run.run_id, opportunity.parent_opportunity_id):
+                    if observation.tool == "read_document":
+                        ids.update(dict.fromkeys(observation.document_ids))
+            for observation in self.store.list_observations(run.run_id, opportunity.opportunity_id):
+                if observation.tool == "read_document":
+                    ids.update(dict.fromkeys(observation.document_ids))
+            documents = [doc for doc_id in ids if (doc := self.store.find_document(doc_id)) is not None]
+        candidates = []
+        for doc in documents:
+            if doc.run_id != run.run_id:
+                continue
+            identifiers = doc.identifiers or {}
+            if is_lot:
+                if doc.doc_type != DocType.PROCUREMENT_NOTICE or not identifiers.get("procurement_attachments"):
+                    continue
+                text = self.store.get_document_text(doc.document_id) or ""
+                binding = procurement_attachment_binding(doc, text, documents=documents,
+                                                         text_for=self.store.get_document_text)
+                if binding is None or not all(util.norm_for_match(value).casefold() == util.norm_for_match(expected).casefold()
+                                              for value, expected in zip(binding, (opportunity.buyer, opportunity.project_ref))):
+                    continue
+                links = identifiers["procurement_attachments"]
+            elif doc.source_id in {"S33", "S40"}:
+                links = identifiers.get("lab_links") or ()
+            elif doc.source_id == "S41" and any((identifiers.get("project_trace") or {}).get(key)
+                                                 for key in ("bound", "parent_project_only")):
+                links = identifiers.get("project_links") or ()
+            else:
+                continue
+            for link in links:
+                title = str(link.get("title") or "")
+                if is_lot:
+                    priority = {"delivery_acceptance": -3, "calibration": -2, "operating_log": -1,
+                                "tender_specification": 0, "evaluation": 1, "contract": 2,
+                                "publication": 3}.get(link.get("attachment_role"), 4)
+                else:
+                    priority = 0 if re.search(r"样品(?:管理|送样)|运行记录|设备清单", title) else 1
+                    if doc.document_id in experiment_parents and re.search(r"运行记录|交接.*记录|批次.*台账", title):
+                        priority = -1
+                candidates.append((priority, doc, link))
+        for _, doc, link in sorted(candidates, key=lambda value: value[0]):
+            if len(ready) >= limit:
+                break
+            url = str(link.get("url") or "")
+            word_file = is_lot and link.get("expected_type") == "doc"
+            if (not url or (url in present and not (word_file and url in legacy_upgrade))
+                    or not self.config.policy.domain_allowed(url)):
+                continue
+            key_fields = {"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                          "read": url, "source": doc.source_id}
+            params = {"url": url, "source_id": doc.source_id, "max_chars": 60000 if is_lot else 28000,
+                      "expected_type": str(link.get("expected_type") or "html"), link_key: doc.document_id}
+            if doc.source_id == "S41":
+                params["project_search_task_id"] = doc.identifiers["project_trace"]["search_task_id"]
+                params["expected_type"] = DocType.PROJECT_RECORD.value
+            if search_id := experiment_parents.get(doc.document_id):
+                params["search_task_id"] = search_id
+            task_id = util.make_id("QT", run.run_id, opportunity.opportunity_id, "READ", url)
+            if word_file:
+                key_fields["read_format"] = params["read_format"] = "ole_word_text"
+                task_id = util.make_id("QT", run.run_id, opportunity.opportunity_id, "READ", url, params["read_format"])
+            key = util.digest_obj(key_fields)
+            if self.store.find_task_by_key(run.run_id, key) is not None:
+                continue
+            task = QueryTask(
+                task_id=task_id,
+                run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+                card_id="READ", target_gap="回读标包原公告附件" if is_lot else "回读实验室原件链接的运行资料",
+                tool="read_document", sources=(doc.source_id,),
+                params=params,
+                idempotency_key=key, query_version=1, status=TaskStatus.QUEUED, created_at=now, updated_at=now)
+            self.store.add_task(task)
+            self.store.log_event(run.run_id, "executing", EventType.READ_PLANNED, {
+                "task_id": task.task_id, "url": url, "source_id": doc.source_id, link_key: doc.document_id,
+                "origin_document_id": doc.document_id, "title": util.public_event_text(link.get("title")),
+                "target_gap": task.target_gap,
+            }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+            present.add(url)
+            legacy_upgrade.discard(url)
+            ready.append(task)
+        return ready[:limit]
+
+    def _run_linked_reads(self, reads: Sequence[QueryTask], run: Run, opportunity: Opportunity,
+                          entity: Entity, round_index: int, *, now: str,
+                          errors: list[str]) -> None:
+        executions = self._execute_tasks(reads, run, opportunity, entity, round_index, now=now, errors=errors)
+        batches = self._claims_for_executions(run, opportunity, entity, executions, now=now)
+        for execution, decisions in zip(executions, batches):
+            self._persist_execution(execution, decisions, run, opportunity, round_index, now=now)
+
+    def _auto_read_tasks(self, executions: Sequence[Any], run: Run,
+                         opportunity: Opportunity, entity: Entity, *, now: str, alternate_lab: bool = False,
+                         skip_hosts: set[str | None] | None = None,
+                         followup_search: QueryTask | None = None) -> list[QueryTask]:
+        """Turn live search hits without a document version into read tasks.
+
+        This is the host-side deterministic "读原件" step: the planner is not
+        required to emit ``read`` for every hit, but an online search result can
+        only become evidence after its original document has been read.
+        """
+        if not self.config.policy.permitted("public_search"):
+            return []
+        existing_tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        existing = {str(t.params.get("url") or "") for t in existing_tasks if t.tool == "read_document"}
+        explored_attachment = any(t.params.get("experiment_attachment_exploration") for t in existing_tasks)
+        lot_lookup = opportunity.opportunity_type == "procurement_lot"
+        seen_notices = set()
+        if lot_lookup:
+            for claim in self.store.list_claims(opportunity.opportunity_id, run.run_id):
+                if claim.status is not ClaimStatus.ACCEPTED:
+                    continue
+                doc = self.store.find_document(claim.document_id)
+                if doc is not None:
+                    existing.add(doc.url)
+                    if notice_id := (doc.identifiers or {}).get("notice_id"):
+                        seen_notices.add((doc.source_id, notice_id))
+        academic = opportunity.track.value == "academic"
+        from ..tools.academic_identity import author_name_keys
+
+        author_keys = set()
+        if academic:
+            for name in (entity.canonical_name, *entity.aliases):
+                author_keys.update(author_name_keys(name))
+        cutoff = util.parse_date(run.cutoff_date) if academic else None
+        window_start = (util.window_start(cutoff, self.config.thresholds.default_window_months)
+                        if cutoff else None)
+        candidates = []
+        expanded = set()
+        profile_url = str((entity.attrs or {}).get("profile_url") or "").strip()
+        focused_tasks = ({task.task_id: task.params["experiment_probe"]
+                          for task in existing_tasks
+                          if task.card_id == PROBE_CARD and task.params.get("experiment_probe")}
+                         if academic else {})
+        probe_focuses = {}
+        exploratory = set()
+        if (followup_search is None and not alternate_lab and academic and profile_url and "S29" in self.config.sources
+                and not getattr(self.registry, "offline_only", False)
+                and self.config.policy.domain_allowed(profile_url)
+                and util.official_cn_domain_rank(profile_url) < 3):
+            item = ObservationItem(item_id="", title=entity.canonical_name,
+                                   url=profile_url, source_id="S29")
+            candidates.append((-1, False, -1, item, "html"))
+        for index, result in enumerate(executions):
+            observation = result.observation
+            if result.documents or not observation.items:
+                continue
+            if (observation.actual_params or {}).get("source_queries"):
+                expanded.add(index)
+            queried_author = ((observation.actual_params or {}).get("filters") or {}).get("author_name")
+            expected_authors = author_keys | (author_name_keys(queried_author)
+                                               if academic and isinstance(queried_author, str) else set())
+            probe_focus = None
+            if probe_data := focused_tasks.get(observation.task_id):
+                origin_id = probe_data["document_id"]
+                if origin_id not in probe_focuses:
+                    origin = self.store.find_document(origin_id)
+                    probe_focuses[origin_id] = find_experiment_focus(
+                        self.store.list_observations(run.run_id, opportunity.opportunity_id),
+                        {origin_id: origin} if origin else {}, self.store.get_document_text,
+                        cutoff=run.cutoff_date, document_id=origin_id)
+                probe_focus = probe_focuses[origin_id]
+            for item in observation.items:
+                if not item.url or item.url in existing or not self.config.policy.domain_allowed(item.url):
+                    continue
+                probe_state = ""
+                if probe_data:
+                    if not probe_focus:
+                        continue
+                    probe_state = probe_item_state(probe_focus, item.title, item.snippet,
+                                                   names=(entity.canonical_name, *entity.aliases),
+                                                   unit=entity.primary_unit)
+                    if probe_state == "irrelevant" or (cutoff and
+                            (published := util.parse_date(item.publish_date)) and published > cutoff):
+                        continue
+                    if probe_state == "attachment_lead":
+                        from ..tools.connectors.lab_operations import official_lab_url
+
+                        if explored_attachment or item.source_id != "S40" or not official_lab_url(item.url, self.config.policy):
+                            continue
+                        exploratory.add((index, item.url))
+                identity = (item.source_id, item.identifiers.get("notice_id"))
+                if lot_lookup and identity in seen_notices:
+                    continue
+                if lot_lookup and item.source_id == "S29":
+                    from ..tools.connectors.project_trace import project_publisher
+
+                    if not project_publisher(item.url, self.config.policy):
+                        continue
+                if alternate_lab and (item.source_id != "S40" or urlsplit(item.url).hostname in (skip_hosts or ())):
+                    continue
+                declaration = self.config.sources.get(item.source_id)
+                connector_type = getattr(declaration, "connector", "") if declaration else ""
+                if connector_type not in READABLE_CONNECTORS and not item.identifiers.get("discovery_domain"):
+                    continue
+                if (academic and connector_type == "crossref" and item.doc_type == DocType.OTHER
+                        and item.identifiers.get("type") in {"component", "peer-review"}):
+                    continue
+                academic_paper = (academic and connector_type in {"openalex", "crossref", "paper_mcp"}
+                                  and item.doc_type in {DocType.PAPER, DocType.OTHER})
+                affiliation_matched = item.identifiers.get("author_affiliation_status") == "matched"
+                if academic_paper and not affiliation_matched:
+                    authors = item.raw.get("authors") or []
+                    if isinstance(authors, str):
+                        authors = [authors]
+                    indexed_authors = {key for author in authors if isinstance(author, str)
+                                       for part in re.split(r"[;；]", author) for key in author_name_keys(part)}
+                    if indexed_authors and expected_authors and indexed_authors.isdisjoint(expected_authors):
+                        continue
+                expected_type = DocType.PAPER.value if item.doc_type is DocType.PAPER else "html"
+                priority = 1
+                if connector_type in ("openalex", "crossref"):
+                    expected_type = "json"
+                    priority = 2
+                elif connector_type == "paper_mcp" and item.doc_type == DocType.PAPER:
+                    expected_type = DocType.PAPER.value
+                elif connector_type == "open_paper_methods":
+                    expected_type = DocType.PAPER.value
+                    priority = -1
+                elif connector_type == "project_trace":
+                    expected_type = (DocType.PROCUREMENT_NOTICE.value if item.identifiers.get("evidence_topic") == "procurement"
+                                     else DocType.PROJECT_RECORD.value)
+                    priority = -1.7
+                elif connector_type == "regional_projects":
+                    expected_type = str(item.doc_type)
+                    priority = -1.9 if item.identifiers.get("regional_project") else -0.75
+                elif connector_type == "cnbm_procurement":
+                    expected_type = "procurement"
+                    priority = -1.6 if item.identifiers.get("match_scope") == "project_capacity" else -1.8
+                elif (connector_type in {"shared_instrument", "lab_operations"} or
+                      item.doc_type is DocType.FACILITY_NOTICE):
+                    expected_type = DocType.FACILITY_NOTICE.value
+                    priority = -0.5
+                    if item.identifiers.get("candidate_scope") == "named_group_lead":
+                        priority = -1.4
+                    elif academic and item.identifiers.get("evidence_topic") in {
+                            "equipment_budget", "equipment_procurement"}:
+                        priority = -1.05
+                elif item.doc_type == DocType.PROCUREMENT_NOTICE:
+                    expected_type = "procurement"
+                    priority = 0
+                elif item.doc_type == DocType.ANNUAL_REPORT:
+                    expected_type = DocType.ANNUAL_REPORT.value
+                    priority = 0
+                elif item.doc_type == DocType.NEWS:
+                    expected_type = DocType.NEWS.value
+                if academic and item.identifiers.get("search_mode") == "academic_named_grants":
+                    priority = -0.8
+                if (followup_search and followup_search.card_id == "Q05"
+                        and item.identifiers.get("grant_reference")):
+                    expected_type = DocType.PROJECT_RECORD.value
+                if item.identifiers.get("discovery_route") == "official_faculty_directory":
+                    priority = -2
+                elif (item.identifiers.get("discovery_route") == "official_project_directory"
+
+                        or connector_type in {"procurement_publisher", "chengezhao_procurement",
+                                              "guangdong_public_trading", "grant_directory"}):
+                    priority = -1
+                if (not academic and not opportunity.parent_opportunity_id
+                        and connector_type == "company_site_directory"
+                        and (item.identifiers.get("execution_unit") or item.identifiers.get("candidate_execution_unit"))):
+                    priority = -2
+                elif not academic and expected_type == DocType.ANNUAL_REPORT.value:
+                    priority = -1.5
+                if lot_lookup and item.source_id == "S29":
+                    expected_type = DocType.PROCUREMENT_NOTICE.value
+                if probe_state:
+                    priority = {"batch_lead": -0.7, "platform_lead": 0.3, "attachment_lead": 1.4}[probe_state]
+                if academic_paper:
+                    if affiliation_matched:
+                        priority = (0.25 if item.snippet else 0.5) - 0.1 * paper_task_priority(item)
+                    elif connector_type == "paper_mcp":
+                        priority = 3
+                paper_date = util.parse_date(item.publish_date) if item.doc_type == DocType.PAPER else None
+                if academic_paper and cutoff and paper_date and paper_date > cutoff:
+                    continue
+                outside_window = bool(paper_date and window_start and cutoff
+                                      and not window_start <= paper_date <= cutoff)
+                candidates.append((priority, outside_window, index, item, expected_type))
+        tasks: list[QueryTask] = []
+        selected: Counter[tuple[int, str]] = Counter()
+        selected_sites: set[str] = set()
+        selected_facility_topics: set[tuple[str, str]] = set()
+        selected_procurement_observations: set[int] = set()
+        selected_faculty_sources: set[str] = set()
+        ordered = sorted(candidates, key=lambda candidate: candidate[:2])
+        preferences = {}
+        if (self.read_ranking == "rules" and not (alternate_lab or followup_search or lot_lookup)
+                and opportunity.opportunity_type != "project_research"):
+            searches = {task.task_id: task for task in existing_tasks}
+            questions = {}
+            for index, result in enumerate(executions):
+                task = searches.get(result.observation.task_id)
+                if (task is not None and not any(task.params.get(field) for field in (
+                        "evidence_followup", "experiment_probe", "academic_discovery", "project_seed_document_id"))
+                        and not (task.params.get("filters") or {}).get("origin_document_id")):
+                    questions[index] = task
+            ordered, preferences = reorder_read_candidates(
+                ordered, questions, entity=entity, opportunity=opportunity, cutoff=run.cutoff_date)
+        if expanded:
+            sources_by_observation: dict[int, set[str]] = {}
+            for _, _, index, item, _ in ordered:
+                if index in expanded:
+                    sources_by_observation.setdefault(index, set()).add(item.source_id)
+            seen_sources = set()
+            preferred, deferred = [], []
+            for candidate in ordered:
+                _, _, index, item, _ = candidate
+                key = (index, item.source_id)
+                if len(sources_by_observation.get(index, ())) > 1 and key in seen_sources:
+                    deferred.append(candidate)
+                else:
+                    preferred.append(candidate)
+                    seen_sources.add(key)
+            ordered = preferred + deferred
+        for priority, _, index, item, expected_type in ordered:
+            if len(tasks) >= (1 if alternate_lab or followup_search else self.reads_per_round):
+                break
+            is_exploratory = (index, item.url) in exploratory
+            if is_exploratory and explored_attachment:
+                continue
+            evidence_topic = str(item.identifiers.get("evidence_topic") or "")
+            regional_topic = evidence_topic if item.source_id == "S43" else ""
+            observation_key = (index, regional_topic)
+            scoped_project = followup_search and followup_search.params.get("project_evidence_topic")
+            if (selected[observation_key] >= (1 if regional_topic or scoped_project else self.reads_per_observation)
+                    or item.url in existing):
+                continue
+            faculty = academic and item.identifiers.get("discovery_route") == "official_faculty_directory"
+            if faculty and item.source_id in selected_faculty_sources:
+                continue
+            facility_topic = ("" if evidence_topic else item.source_id, evidence_topic)
+            if expected_type == DocType.FACILITY_NOTICE.value and facility_topic in selected_facility_topics:
+                continue
+            if (item.source_id == "S42" and index in selected_procurement_observations
+                    and not lot_lookup and opportunity.opportunity_type != "project_research"):
+                continue
+            site = util.norm_for_match(str(item.identifiers.get("execution_unit")
+                                           or item.identifiers.get("candidate_execution_unit") or "")) if priority == -2 else ""
+            if site in selected_sites or (site and len(selected_sites) >= MAX_SITE_OPPORTUNITIES_PER_GROUP):
+                continue
+            params = {
+                "url": item.url,
+                "source_id": item.source_id,
+                "expected_type": expected_type,
+                "candidate_scope": str(item.identifiers.get("candidate_scope") or ""),
+                "max_chars": (46000 if item.source_id == "S43" else 36000 if item.source_id == "S41" else
+                              24000 if expected_type == DocType.ANNUAL_REPORT.value else 20000),
+            }
+            if index >= 0:
+                params["search_task_id"] = executions[index].observation.task_id
+            if is_exploratory:
+                params["experiment_attachment_exploration"] = True
+            if followup_search:
+                params["evidence_followup_search_task_id"] = followup_search.task_id
+                if followup_search.params.get("procurement_scope") == "institution":
+                    params["institution_procurement_search_task_id"] = followup_search.task_id
+                    params["expected_type"] = DocType.PROCUREMENT_NOTICE.value
+            if item.source_id == "S39" and item.identifiers.get("doi"):
+                params["document_ref"] = item.identifiers["doi"]
+            if lot_lookup and index >= 0:
+                params["lot_search_task_id"] = executions[index].observation.task_id
+            elif item.source_id in {"S41", "S42"} and index >= 0:
+                params["project_search_task_id"] = executions[index].observation.task_id
+            elif item.source_id == "S43" and index >= 0:
+                params["regional_search_task_id"] = executions[index].observation.task_id
+            key = util.digest_obj({"run": run.run_id,
+                                   "opportunity": opportunity.opportunity_id,
+                                   "read": item.url, "source": item.source_id})
+            if self.store.find_task_by_key(run.run_id, key) is not None:
+                continue
+            task = QueryTask(
+                task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id,
+                                     "READ", item.url),
+                run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+                card_id="READ", target_gap=(followup_search.target_gap if followup_search else
+                                            "复核名单提供的官方主页" if index == -1 else "读原件"),
+                tool="read_document", sources=(item.source_id,), params=params,
+                idempotency_key=key, query_version=1, status=TaskStatus.QUEUED,
+                created_at=now, updated_at=now,
+            )
+            self.store.add_task(task)
+            explored_attachment = explored_attachment or is_exploratory
+            existing.add(item.url)
+            if faculty:
+                selected_faculty_sources.add(item.source_id)
+            tasks.append(task)
+            selected[observation_key] += 1
+            if expected_type == DocType.FACILITY_NOTICE.value:
+                selected_facility_topics.add(facility_topic)
+            if item.source_id == "S42":
+                selected_procurement_observations.add(index)
+            if site:
+                selected_sites.add(site)
+            if index < 0:
+                read_reason = "名单提供的官方主页"
+            elif item.identifiers.get("author_affiliation_status") == "matched":
+                read_reason = "候选作者和单位匹配，回读正文核对研究内容"
+            elif item.source_id == "S39" and item.identifiers.get("doi"):
+                read_reason = "已定位论文 DOI，回读开放方法与结果"
+            elif is_exploratory:
+                read_reason = "同机构的官方页面提供附件入口，回读核对批次运行记录"
+            elif executions[index].observation.task_id in focused_tasks:
+                read_reason = "有同类样品或表征平台线索，回读核对实际批次、时间点和执行方"
+            else:
+                read_reason = "回读检索命中的原文"
+            target_gap = (self._reading_question(run.run_id, executions[index].observation)
+                          if index >= 0 else "")
+            preference = preferences.get((index, item.source_id, item.url))
+            self.store.log_event(run.run_id, "executing", EventType.READ_PLANNED, {
+                "task_id": task.task_id, "url": item.url, "source_id": item.source_id,
+                "title": util.public_event_text(item.title),
+                "target_gap": util.public_event_text(target_gap or task.target_gap),
+                "decision_summary": read_reason,
+                **({"read_ranking": {"base_priority": priority, **preference.audit()}} if preference else {}),
+                **({"search_task_id": params["search_task_id"]} if "search_task_id" in params else {}),
+            }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+        return tasks
+
+    def _reading_question(self, run_id: str, observation: ToolObservation) -> str:
+        try:
+            task = self.store.get_task(observation.task_id, run_id)
+            paper_focus = (PAPER_EXECUTION_FOCUS if task.params.get("paper_execution_focus") else "")
+            if origin := (task.params.get("evidence_followup_search_task_id") or task.params.get("search_task_id")
+                          or task.params.get("article_search_task_id")):
+                task = self.store.get_task(origin, run_id)
+        except StoreError:
+            return ""
+        card = self.config.cards.get(task.card_id)
+        target = task.target_gap if task.target_gap != "读原件" else ""
+        facts = card.expected_facts if card else ()
+        fact_limit = 6 if card and card.source_queries else 4
+        decision = task.params.get("evidence_decision") or {}
+        comparison = decision.get("comparison") or {}
+        return "\n".join(part for part in (paper_focus, target, decision.get("expected_change"), comparison.get("discriminator"),
+                                          "、".join(facts[:fact_limit])) if part)
+
+    def _reading_context_for_execution(self, run: Run, opportunity: Opportunity,
+                                       entity: Entity, result: Any, *,
+                                       now: str):
+        if self.cancel_token.cancelled:
+            raise RunCancelled(self.cancel_token.reason)
+        observation = result.observation
+        if not result.documents:
+            return None
+        if not self.config.policy.permitted("claim_submit"):
+            self.store.log_event(run.run_id, "verifying", "claim_submit_denied", {
+                "observation_id": observation.observation_id,
+                "reason": RC.P_CLAIM_SUBMIT_DENIED,
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+            return None
+        result_documents = {d.document_id: d for d in result.documents}
+        result_texts = dict(result.texts or {})
+        claims = self.store.list_claims(opportunity.opportunity_id, run.run_id)
+        question = self._reading_question(run.run_id, observation)
+        if opportunity.track is Track.ACADEMIC and any(doc.doc_type is DocType.PAPER for doc in result.documents):
+            question += ("\n围绕同一个材料或样品，核对计算候选是否做成实体、如何制备、如何测量及哪一方执行。"
+                         "从方法、作者贡献或致谢追查仪器、场站、合作方、项目编号。"
+                         "核对是否有等待、重测或结果改变下一轮参数的记录，缺少实测量时列为待验证。")
+        return build_reading_context(
+            run=run, opportunity=opportunity, entity=entity, observation=observation,
+            documents=result_documents, texts=result_texts, claims=claims,
+            question=question)
+
+    def _can_inspect_article(self, context: ReadingContext) -> bool:
+        return (callable(getattr(self.planner, "inspect_article", None))
+                and context.opportunity.track is Track.ACADEMIC
+                and bool(context.documents)
+                and all(doc.doc_type is DocType.PAPER
+                        and doc.access_level in (AccessLevel.FULL_TEXT, AccessLevel.ARTICLE_TEXT)
+                        and context.text_for(doc.document_id)
+                        for doc in context.documents.values()))
+
+    def _can_inspect_document(self, context: ReadingContext) -> bool:
+        char_budget = getattr(getattr(self.planner, "context_budget", None), "max_document_chars", 4000)
+        return (callable(getattr(self.planner, "inspect_document", None)) and bool(context.question)
+                and any(doc.doc_type is not DocType.PAPER
+                        and doc.access_level in (AccessLevel.FULL_TEXT, AccessLevel.ARTICLE_TEXT)
+                        and len(context.text_for(doc.document_id)) > char_budget
+                        for doc in context.documents.values()))
+
+    def _read_claim_proposals(self, context: ReadingContext, *,
+                              allow_additional: bool) -> tuple[Sequence[Any], dict[str, Any]]:
+        if self._can_inspect_article(context):
+            reading = self.planner.inspect_article(context, allow_additional_read=allow_additional)
+        elif self._can_inspect_document(context):
+            reading = self.planner.inspect_document(context, allow_additional_read=allow_additional)
+        else:
+            return self.planner.propose_claims(context), {}
+        leads = []
+        for lead in reading.leads:
+            document = context.documents[lead["document_id"]]
+            leads.append({**lead, "title": document.title,
+                          "doi": normal_doi((document.identifiers or {}).get("doi"))})
+        return reading.claims, {"leads": leads,
+                                "inspected_passages": list(reading.inspected_passages),
+                                "additional_reads": reading.additional_reads,
+                                "claim_rejections": dict(getattr(reading, "claim_rejections", ())),
+                                "missing_fields": list(getattr(reading, "missing_fields", ())),
+                                "decision_summary": util.public_event_text(reading.decision_summary, sys.maxsize),
+                                "section_refs": [util.public_event_text(ref) for ref in reading.section_refs[:6]],
+                                "impact": reading.impact}
+
+    def _read_original(self, context: ReadingContext, *, allow_additional: bool, now: str
+                       ) -> tuple[Sequence[Any], dict[str, Any]]:
+        self.cancel_token.check()
+        planner_name = str(getattr(self.planner, "name", "") or "")
+        if planner_name in ("", "heuristic"):
+            return self._read_claim_proposals(context, allow_additional=allow_additional)
+        run_id = context.run.run_id
+        opportunity_id = context.opportunity.opportunity_id
+        observation = context.observation
+        scope = {"opportunity_id": opportunity_id, "task_id": observation.task_id}
+        details: dict[str, Any] = {"planner": planner_name, "kind": "reading",
+                                   "observation_id": observation.observation_id}
+        self.store.log_event(run_id, "verifying", EventType.MODEL_CALL_STARTED, details, **scope, now=now)
+        started = time.perf_counter()
+        article_reading: dict[str, Any] = {}
+        summary = impact = error = ""
+        try:
+            with self._model_stream(run_id, opportunity_id, "verifying", kind="reading", task_id=observation.task_id):
+                proposals, article_reading = self._read_claim_proposals(context, allow_additional=allow_additional)
+            self.cancel_token.check()
+            error = util.public_event_text(getattr(self.planner, "last_error", ""), 200)
+            if article_reading:
+                summary = article_reading["decision_summary"]
+                impact = article_reading["impact"]
+            else:
+                summary = util.public_event_text(getattr(self.planner, "reading_summary", ""), sys.maxsize)
+                if error:
+                    impact = "rules_reading"
+        except RunCancelled as exc:
+            self.store.log_event(run_id, "verifying", EventType.MODEL_CALL_CANCELLED, {
+                **details, "reason": util.public_event_text(exc.reason),
+            }, **scope, now=self.clock())
+            raise
+        except ModelBudgetExceeded as exc:
+            fallback = getattr(self.planner, "fallback", None)
+            proposals = fallback.propose_claims(context) if fallback is not None else []
+            error = util.public_event_text(str(exc), 200)
+            impact = "rules_reading" if fallback is not None else "no_reading_proposals"
+        except Exception as exc:
+            proposals = []
+            error = util.public_event_text(f"{type(exc).__name__}: {exc}", 200)
+        fallback_used = impact in {"rules_reading", "kept_first_read"}
+        details.update(duration_ms=int((time.perf_counter() - started) * 1000), actions=len(proposals),
+                       error=error, fallback=fallback_used,
+                       impact=impact or ("no_reading_proposals" if not proposals else ""),
+                       target_gap=util.public_event_text(context.question, 240), decision_summary=summary,
+                       document_refs=[f"{doc.document_id} {util.public_event_text(doc.title, 90)}"
+                                      for doc in context.documents.values()])
+        if article_reading:
+            details.update(article_passages=len(article_reading["inspected_passages"]),
+                           additional_reads=article_reading["additional_reads"],
+                           article_leads=len(article_reading["leads"]), section_refs=article_reading["section_refs"],
+                           missing_fields=article_reading["missing_fields"],
+                           lead_labels=[util.public_event_text(lead["value"], 75) for lead in article_reading["leads"][:4]])
+            if article_reading["claim_rejections"]:
+                details["claim_rejections"] = article_reading["claim_rejections"]
+        self.store.log_event(run_id, "verifying", EventType.MODEL_CALL_FINISHED, details, **scope, now=self.clock())
+        if fallback_used:
+            self.store.log_event(run_id, "verifying", EventType.LLM_FALLBACK, details, **scope, now=self.clock())
+        return proposals, article_reading
+
+    def _review_reading_proposals(self, context: ReadingContext, proposals: Sequence[Any], *,
+                                  now: str, allow_model: bool = True) -> Sequence[Any]:
+        if not needs_semantic_review(proposals):
+            return proposals
+        run, opportunity = context.run, context.opportunity
+        scope = (run.run_id, opportunity.opportunity_id)
+        chat = getattr(self.planner, "_chat_claims", None)
+        budget = self.enforcer.budget(*scope)
+        use_model = (allow_model and callable(chat) and scope not in self._semantic_model_used
+                     and budget.model_calls_used + 2 < self.enforcer.model_calls_per_opportunity)
+        task_id = context.observation.task_id
+
+        def model(system, payload):
+            self._semantic_model_used.add(scope)
+            return self._auxiliary_model_call(run, opportunity, "semantic_review", chat, system,
+                                               payload, now=now, task_id=task_id)
+
+        review = review_high_impact(proposals, context, model=model if use_model else None)
+        if review.model_status in {"unavailable", "invalid"}:
+            self.store.log_event(run.run_id, "verifying", EventType.LLM_FALLBACK, {
+                "kind": "semantic_review", "impact": "rules_review",
+            }, opportunity_id=opportunity.opportunity_id, task_id=task_id, now=self.clock())
+        if review.decisions or review.model_status != "not_requested":
+            self.store.log_event(run.run_id, "verifying", EventType.SEMANTIC_REVIEW, {
+                "model_status": review.model_status, "findings": list(review.decisions),
+                "narrowed": sum(row["status"] == "narrowed" for row in review.decisions),
+                "withheld": sum(row["status"] == "withheld" for row in review.decisions),
+            }, opportunity_id=opportunity.opportunity_id, task_id=task_id, now=now)
+        return review.proposals
+
+    def _claims_for_executions(self, run: Run, opportunity: Opportunity, entity: Entity,
+                               executions: Sequence[Any], *, now: str) -> list[list[ClaimDecision]]:
+        """Read originals concurrently, then verify evidence in input order."""
+        if not executions:
+            return []
+        results: list[list[ClaimDecision]] = [[] for _ in executions]
+        targets = []
+        for position, execution in enumerate(executions):
+            if (self.config.policy.permitted("claim_submit") and execution.documents
+                    and (all(doc.source_id in {"S41", "S42"} for doc in execution.documents)
+                         or (opportunity.opportunity_type == "procurement_lot"
+                             and not any((doc.identifiers or {}).get("procurement_attachment")
+                                         for doc in execution.documents)))):
+                results[position] = self._claims_for_execution(run, opportunity, entity, execution,
+                                                               now=now, proposals=())
+                continue
+            context = self._reading_context_for_execution(run, opportunity, entity,
+                                                          execution, now=now)
+            if context is not None:
+                targets.append((position, execution, context))
+        if not targets:
+            return results
+        planner_name = str(getattr(self.planner, "name", "") or "")
+        uses_model = planner_name not in ("", "heuristic")
+
+        reread_task = ""
+        if uses_model:
+            used = self.enforcer.budget(run.run_id, opportunity.opportunity_id).model_calls_used
+            if used + len(targets) + 2 <= self.enforcer.model_calls_per_opportunity:
+                eligible = [context for _, _, context in targets
+                            if self._can_inspect_article(context) or self._can_inspect_document(context)]
+                if eligible:
+                    reread_task = eligible[0].observation.task_id
+
+        def read(context: ReadingContext):
+            return self._read_original(context, allow_additional=context.observation.task_id == reread_task,
+                                       now=self.clock())
+
+        if uses_model:
+            prepare = getattr(self.planner, "prepare_async", None)
+            if callable(prepare):
+                prepare()
+            try:
+                workers = max(1, min(4, int(os.environ.get(
+                    "MCA_LLM_READING_CONCURRENCY", "2") or 2)))
+            except ValueError:
+                workers = 2
+            with ThreadPoolExecutor(max_workers=min(workers, len(targets))) as pool:
+                readings = list(pool.map(read, (context for _, _, context in targets)))
+        else:
+            readings = [read(context) for _, _, context in targets]
+
+        for (position, execution, context), (proposals, article_reading) in zip(targets, readings):
+            if article_reading:
+                execution.observation.article_reading = article_reading
+            proposals = self._review_reading_proposals(context, proposals, now=now)
+            results[position] = self._claims_for_execution(
+                run, opportunity, entity, execution, now=now, proposals=proposals)
+        return results
+
+    def _claims_for_execution(self, run: Run, opportunity: Opportunity, entity: Entity,
+                              result: Any, *, now: str,
+                               proposals: Sequence[Any],
+                               submission_trace: list[tuple[str, Any]] | None = None) -> list[ClaimDecision]:
+        from ..evidence.verifier import (VerifyContext, procurement_attachment_facts, public_grant_facts,
+                                         shared_inventory_facts, verified_grant_award_fact, verify_batch)
+        from ..evidence.project_trace import (annual_project_capital_facts, annual_project_progress_facts,
+                                              project_trace_facts)
+        from ..evidence.academic_originals import (university_original_facts, university_research_funding_fact,
+                                                   university_sample_method_fact)
+        from ..evidence.site_originals import site_automation_trial_fact
+        from ..evidence.financial_tables import annual_issuer_rd_expense_proposal, annual_revenue_proposals
+        from ..evidence.issuer_facts import issuer_profile_proposals
+
+        observation = result.observation
+        result_documents = {d.document_id: d for d in result.documents}
+        result_texts = dict(result.texts or {})
+        catalog_facts = []
+        bounded_evidence = self.config.thresholds.get("qualification.bounded_weak_evidence", False)
+        partial_evidence = self.config.thresholds.get("qualification.bounded_partial_evidence", False)
+        paper_observations = None
+        for document_id, document in result_documents.items():
+            text = result_texts.get(document_id, "")
+            catalog_facts.extend(annual_revenue_proposals(document, text, entity, opportunity))
+            if issuer_rd := annual_issuer_rd_expense_proposal(document, text, entity, opportunity, self.config):
+                catalog_facts.append(issuer_rd)
+            catalog_facts.extend(issuer_profile_proposals(document, text, entity, opportunity))
+            catalog_facts.extend(public_grant_facts(document, entity, text))
+            if award := verified_grant_award_fact(document, text, entity, opportunity):
+                catalog_facts.append(award)
+            if opportunity.track == Track.ACADEMIC and document.doc_type == DocType.PAPER:
+                digital_workflow = self.config.thresholds.get("qualification.bounded_joint_paper_digital_workflow", False)
+                if paper_observations is None and (digital_workflow or document.identifiers.get("methods_available")):
+                    paper_observations = self.store.list_observations(run.run_id, opportunity.opportunity_id)
+                if document.identifiers.get("methods_available"):
+                    method = indexed_paper_method_fact(document, text, entity, paper_observations)
+                    if method is not None:
+                        catalog_facts.append(method)
+                if digital_workflow:
+                    catalog_facts.extend(joint_paper_evidence(
+                        document, text, entity, opportunity, self.config, observations=paper_observations))
+            catalog_facts.extend(shared_inventory_facts(document, text, entity))
+            catalog_facts.extend(procurement_attachment_facts(document, text, opportunity))
+            catalog_facts.extend(project_trace_facts(document, text, opportunity))
+            catalog_facts.extend(university_original_facts(document, text, entity, opportunity))
+            if bounded_evidence:
+                research_funding = university_research_funding_fact(document, text, entity, opportunity, self.config)
+                if research_funding is not None:
+                    catalog_facts.append(research_funding)
+                catalog_facts.extend(annual_project_progress_facts(document, text, opportunity,
+                                                                  issuer=entity.canonical_name))
+            if partial_evidence:
+                sample_method = university_sample_method_fact(document, text, entity, opportunity, self.config)
+                if sample_method is not None:
+                    catalog_facts.append(sample_method)
+                trial = site_automation_trial_fact(document, text, entity, opportunity, self.config)
+                if trial is not None:
+                    catalog_facts.append(trial)
+                catalog_facts.extend(annual_project_capital_facts(document, text, opportunity,
+                                                                 issuer=entity.canonical_name))
+            if opportunity.opportunity_type == "procurement_lot":
+                event = official_lot_event(document, text, entity, opportunity, cutoff=run.cutoff_date,
+                                           include_scope=workflow_enabled(self.config, opportunity.track))
+                if event:
+                    anchor, proposal = event
+                    norm = lambda value: util.norm_for_match(str(value or "")).casefold()
+                    if (norm(anchor.buyer), norm(anchor.project_ref)) == (norm(opportunity.buyer), norm(opportunity.project_ref)):
+                        catalog_facts.append(proposal)
+        # These rule readers preserve attributable rows and historical amounts as background.
+        claimed_rows = {(fact.document_id, fact.judgment_key, util.norm_for_match(fact.quote))
+                        for fact in catalog_facts}
+        proposals = [*catalog_facts, *(proposal for proposal in proposals if (
+            proposal.document_id, proposal.judgment_key, util.norm_for_match(proposal.quote)) not in claimed_rows
+            and (result_documents.get(proposal.document_id) is None
+                 or result_documents[proposal.document_id].source_id not in {"S41", "S42"}))]
+        if submission_trace is not None:
+            submission_trace.extend(("catalog" if index < len(catalog_facts) else "reader", proposal)
+                                    for index, proposal in enumerate(proposals))
+        if not proposals:
+            return []
+        all_documents = {**self._documents(run.run_id), **result_documents}
+        all_texts = {**self.store.list_document_texts(run.run_id), **result_texts}
+        context = VerifyContext(
+            run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date), config=self.config,
+            store=self.store, opportunity=opportunity, entity=entity,
+            documents=all_documents, texts=all_texts)
+        return verify_batch(proposals, context, now=now)
+
+    def _log_verification(self, run: Run, opportunity: Opportunity, decisions: Sequence[ClaimDecision],
+                          inserted: Sequence[Claim], *, now: str,
+                          observation: ToolObservation | None = None) -> None:
+        if not decisions:
+            return
+        counts = Counter(d.reason_code for d in decisions)
+        self.store.log_event(run.run_id, "verifying", EventType.CLAIMS_VERIFIED, {
+            "proposed": len(decisions), "accepted": sum(d.accepted for d in decisions),
+            "claim_ids": [d.claim.claim_id for d in decisions if d.claim],
+            "accepted_claims": [{"claim_id": claim.claim_id, "document_id": claim.document_id}
+                                for claim in inserted if claim.status is ClaimStatus.ACCEPTED],
+            "reason_codes": sorted(counts), "reason_counts": dict(counts),
+            **({"observation_id": observation.observation_id} if observation else {}),
+        }, opportunity_id=opportunity.opportunity_id,
+            task_id=observation.task_id if observation else None, now=now)
+
+    def _verify_retained_lot_dossier(self, run: Run, opportunity: Opportunity, entity: Entity, *, now: str) -> None:
+        if not self.config.policy.permitted("claim_submit"):
+            return
+        from ..evidence.lot_dossier import lot_dossier_facts
+        from ..evidence.verifier import VerifyContext, verify_batch
+
+        claims = self.store.list_claims(opportunity.opportunity_id, run.run_id)
+        eligible = {cl.document_id for cl in claims if cl.status is ClaimStatus.ACCEPTED}
+        for opp_id in filter(None, (opportunity.opportunity_id, opportunity.parent_opportunity_id)):
+            for observation in self.store.list_observations(run.run_id, opp_id):
+                if observation.tool == "read_document":
+                    eligible.update(observation.document_ids)
+        documents = {doc_id: doc for doc_id in sorted(eligible)
+                     if (doc := self.store.find_document(doc_id)) is not None}
+        texts = {doc_id: self.store.get_document_text(doc_id) or "" for doc_id in documents}
+        prior = {(cl.document_id, cl.judgment_key, util.norm_for_match(cl.quote)) for cl in claims}
+        proposals = [fact for doc_id, doc in documents.items()
+                     for fact in lot_dossier_facts(doc, texts[doc_id], opportunity, self.config,
+                                                  documents=documents.values(), text_for=texts.get)
+                     if (fact.document_id, fact.judgment_key, util.norm_for_match(fact.quote)) not in prior]
+        if not proposals:
+            return
+        context = VerifyContext(run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date), config=self.config,
+                                store=self.store, opportunity=opportunity, entity=entity,
+                                documents=documents, texts=texts)
+        decisions = verify_batch(proposals, context, now=now)
+        inserted: list[Claim] = []
+        self.store.add_claims([d.claim for d in decisions if d.claim is not None], inserted_claims=inserted)
+        self._log_verification(run, opportunity, decisions, inserted, now=now)
+
+    def _persist_execution(self, result: Any, decisions: Sequence[ClaimDecision], run: Run,
+                           opportunity: Opportunity, round_index: int, *, now: str) -> list[Claim]:
+        observation = result.observation
+        checkpoint = Checkpoint(
+            checkpoint_id=util.make_id("CP", run.run_id, opportunity.opportunity_id,
+                                       round_index, observation.task_id),
+            run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+            stage="executing", state={"round_index": round_index,
+                                      "task_id": observation.task_id},
+            created_at=now)
+        observation.read_at = now
+        inserted_claims: list[Claim] = []
+        inserted = self.store.record_observation(
+            observation, result.documents, result.texts, checkpoint,
+            claims=[d.claim for d in decisions if d.claim is not None], inserted_claims=inserted_claims)
+        accepted = [claim for claim in inserted_claims if claim.status is ClaimStatus.ACCEPTED]
+        task = self.store.get_task(observation.task_id, run.run_id)
+        task.status = (TaskStatus.BLOCKED if observation.status is ObsStatus.BLOCKED
+                       else TaskStatus.DONE)
+        task.attempts = int(task.attempts or 0) + 1
+        task.updated_at = now
+        task.stop_reason = observation.stop_reason
+        self.store.update_task(task)
+        self.store.log_event(run.run_id, "executing", "observation", {
+            "task_id": task.task_id, "observation_id": observation.observation_id,
+            "tool": observation.tool, "status": observation.status.value,
+            "items": observation.item_count, "documents": list(observation.document_ids),
+            "per_source": observation.per_source, "requests": observation.request_count,
+            "retry_count": observation.retry_count, "claims_inserted": inserted,
+            "stop_reason": observation.stop_reason,
+            **{key: observation.actual_params[key]
+                                       for key in ("relevance_filtered", "relevance_rejected")
+               if key in observation.actual_params},
+        }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+        self._log_verification(run, opportunity, decisions, inserted_claims, now=now, observation=observation)
+        if origin_id := task.params.get("evidence_followup_search_task_id"):
+            origin = self.store.get_task(origin_id, run.run_id)
+            self.store.log_event(run.run_id, "verifying", EventType.EVIDENCE_FOLLOWUP_RESULT, {
+                "search_task_id": origin_id, "read_task_id": task.task_id,
+                "document_id": (origin.params.get("evidence_followup") or
+                                origin.params.get("academic_discovery") or {}).get("origin_document_id", ""),
+                "documents": list(observation.document_ids), "status": observation.status.value,
+                "accepted": len(accepted),
+                "reason": observation.stop_reason,
+            }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+        decision_task = task
+        if parent_id := (task.params.get("evidence_followup_search_task_id") or task.params.get("search_task_id")
+                         or task.params.get("article_search_task_id")):
+            try:
+                decision_task = self.store.get_task(parent_id, run.run_id)
+            except StoreError:
+                pass
+        if decision := decision_task.params.get("evidence_decision"):
+            self.store.log_event(run.run_id, "verifying", EventType.EVIDENCE_DECISION_RESULT, {
+                "decision_id": decision["decision_id"], "card_id": decision_task.card_id,
+                "search_task_id": decision_task.task_id, "tool": task.tool,
+                "status": observation.status.value, "items": observation.item_count,
+                "documents": list(observation.document_ids), "requests": observation.request_count,
+                "accepted": [{"claim_id": claim.claim_id, "judgment_key": claim.judgment_key,
+                              "support": claim.support.value, "document_id": claim.document_id,
+                              "fact": util.public_event_text(claim.fact, limit=145)} for claim in accepted],
+                "unaccepted": dict(Counter(d.reason_code for d in decisions if not d.accepted)),
+                "outcome": ("有新增已核事实" if accepted else "核验通过，无新增落账" if any(d.accepted for d in decisions)
+                            else "已读原件，关键结论仍待核" if observation.document_ids
+                            else "有候选，待回读核验" if observation.item_count else "当前入口未取得对应原件"),
+                "stop_reason": observation.stop_reason,
+            }, opportunity_id=opportunity.opportunity_id, task_id=task.task_id, now=now)
+        return accepted
+
+    # ------------------------------------------------------------------ #
+    # verification / window / lifecycle
+    # ------------------------------------------------------------------ #
+    def _verify_conflicts(self, opportunity: Opportunity, run_id: str, *,
+                          now: str) -> list[Claim]:
+        from ..evidence.verifier import detect_conflicts
+
+        claims = self.store.list_claims(opportunity.opportunity_id, run_id)
+        documents = self._documents(run_id)
+        conflicts = detect_conflicts(opportunity.opportunity_id, claims, documents,
+                                     run_id=run_id, now=now)
+        for conflict in conflicts:
+            if conflict.status == "open" and self.store.find_conflict(conflict.conflict_id, run_id):
+                continue
+            self.store.add_conflict(conflict)
+            for claim_id in conflict.claim_ids:
+                claim = self.store.find_claim(claim_id, run_id)
+                if claim is None:
+                    continue
+                claim.status = ClaimStatus.CONFLICT
+                if RC.R_CONFLICT not in claim.reasons:
+                    claim.reasons = tuple(claim.reasons) + (RC.R_CONFLICT,)
+                claim.reason_code = RC.R_CONFLICT
+                self.store.update_claim(claim)
+            self.store.log_event(run_id, "verifying", "conflict", {
+                "conflict_id": conflict.conflict_id,
+                "judgment_key": conflict.judgment_key,
+                "claim_ids": list(conflict.claim_ids),
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+        return self.store.list_claims(opportunity.opportunity_id, run_id)
+
+    def _update_window(self, opportunity: Opportunity, claims: Sequence[Claim], *,
+                       now: str, cutoff: str | None = None) -> Opportunity | None:
+        """Apply procurement / research lifecycle facts to *this* opportunity."""
+        window_map = self.config.thresholds.get("window_event_map", {}) or {}
+        willingness_map = self.config.thresholds.get("window_willingness_map", {}) or {}
+        documents = self._documents(opportunity.run_id)
+        academic_entity = (self.store.get_entity(opportunity.entity_id, opportunity.run_id)
+                           if opportunity.track is Track.ACADEMIC else None)
+        events: list[tuple[str, str, str, str | None]] = []  # date,status,claim,deadline
+        procurement_events: list[tuple[str, str, str, str | None]] = []
+        ignored = 0
+        for claim in claims:
+            if claim.status is not ClaimStatus.ACCEPTED:
+                continue
+            if claim.support is Support.BACKGROUND:
+                continue
+            is_procurement = claim.fact_class == "willingness.procurement_event"
+            if is_procurement:
+                status = window_map.get(claim.judgment_key)
+                if not status:
+                    continue
+                if not self._window_claim_matches(opportunity, claim):
+                    if claim.support is not Support.BACKGROUND:
+                        claim.support = Support.BACKGROUND
+                        claim.reasons = tuple(claim.reasons) + ("N_WINDOW_UNMATCHED_SCOPE",)
+                        self.store.update_claim(claim)
+                    ignored += 1
+                    continue
+            else:
+                status = willingness_map.get(claim.fact_class)
+                if not status or (claim.validated_anchor or 0) < 3:
+                    continue
+            doc = documents.get(claim.document_id)
+            if (not is_procurement and academic_entity and doc and workflow_enabled(self.config, Track.ACADEMIC)
+                    and academic_construction_background(doc, self.store.get_document_text(claim.document_id) or "",
+                                                         claim, academic_entity)):
+                continue
+            if not is_procurement and opportunity.track == Track.INDUSTRY and workflow_enabled(self.config, Track.INDUSTRY):
+                if industry_construction_scope(opportunity, doc, claim, cutoff) is None:
+                    continue
+                status = WindowStatus.INTENT.value
+            date = util.iso_date(doc.publish_date) if doc else None
+            if not date or (cutoff and date > cutoff):
+                continue
+            cited_deadlines = ({day for citation in claim.citations
+                                if (day := util.extract_deadline(citation.quote))}
+                               if status not in TERMINAL_WINDOWS else set())
+            if len(cited_deadlines) > 1:
+                continue
+            deadline = next(iter(cited_deadlines), None)
+            if (opportunity.opportunity_type == "procurement_lot" and is_procurement
+                    and status == "open_solicitation" and not deadline):
+                deadline = util.extract_deadline(self.store.get_document_text(claim.document_id) or "")
+                if not deadline:
+                    continue
+            event = (date, str(status), claim.claim_id, deadline)
+            (procurement_events if is_procurement else events).append(event)
+        if ignored:
+            self.store.log_event(opportunity.run_id, "verifying", "window_event_unmatched", {
+                "reason": "机会未绑定同一项目/标包，不据此关闭本机会",
+                "ignored_claims": ignored,
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+        events = procurement_events or events
+        if not events:
+            return None
+
+        terminal = [event for event in events if event[1] in TERMINAL_WINDOWS]
+        latest_date = max(event[0] for event in terminal or events)
+        same_day = [event for event in events if event[0] == latest_date]
+        statuses = {event[1] for event in same_day}
+        ambiguous_deadline = self._apply_deadline(opportunity, events, now=now)
+        _date, new_status, claim_id, _deadline = sorted(same_day)[-1]
+        if len(statuses) > 1:
+            self.store.log_event(opportunity.run_id, "verifying", "window_ambiguous", {
+                "date": latest_date, "statuses": sorted(statuses),
+                "claim_ids": [event[2] for event in same_day],
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+            parsed = WindowStatus.UNKNOWN
+        elif (opportunity.window_status.terminal_for_new_purchase
+              and opportunity.opportunity_type != "procurement_lot"):
+            return self._maybe_followup(opportunity, claims, now=now)
+        elif ambiguous_deadline:
+            parsed = WindowStatus.UNKNOWN
+        else:
+            try:
+                parsed = WindowStatus(new_status)
+            except ValueError:
+                return None
+            if (parsed in PROCUREMENT_DEADLINE_WINDOWS
+                    and util.deadline_state(opportunity.window_deadline, cutoff) == "expired"):
+                parsed = WindowStatus.CLOSED_PENDING_RESULT
+        if opportunity.window_status is not parsed:
+            old = opportunity.window_status
+            opportunity.window_status = parsed
+            opportunity.updated_at = now
+            self.store.update_opportunity(opportunity)
+            self.store.log_event(opportunity.run_id, "verifying", "window_event", {
+                "from": old.value, "to": parsed.value, "claim_id": claim_id,
+                "terminal": parsed.terminal_for_new_purchase,
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+        if parsed.terminal_for_new_purchase:
+            return self._maybe_followup(opportunity, claims, now=now)
+        return None
+
+    def _apply_deadline(self, opportunity: Opportunity,
+                        events: Sequence[tuple[str, str, str, str | None]], *, now: str) -> bool:
+        dated = [event for event in events if event[3]]
+        if not dated:
+            return False
+        notice_date = max(event[0] for event in dated)
+        latest = [event for event in dated if event[0] == notice_date]
+        deadlines = {event[3] for event in latest}
+        if len(deadlines) > 1:
+            self.store.log_event(opportunity.run_id, "verifying", "window_ambiguous", {
+                "date": notice_date, "deadlines": sorted(deadlines),
+                "claim_ids": [event[2] for event in latest],
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+        deadline = next(iter(deadlines)) if len(deadlines) == 1 else None
+        if opportunity.window_deadline == deadline:
+            return len(deadlines) > 1
+        opportunity.window_deadline = deadline
+        opportunity.updated_at = now
+        self.store.update_opportunity(opportunity)
+        self.store.log_event(opportunity.run_id, "verifying", "window_deadline", {
+            "window_deadline": deadline, "window_tz": opportunity.window_tz,
+            "notice_date": notice_date, "claim_ids": [event[2] for event in latest],
+        }, opportunity_id=opportunity.opportunity_id, now=now)
+        return len(deadlines) > 1
+
+    def _maybe_followup(self, opportunity: Opportunity, claims: Sequence[Claim], *,
+                        now: str) -> Opportunity | None:
+        if opportunity.window_status not in TERMINAL_WINDOWS:
+            return None
+        for claim in claims:
+            if claim.status is not ClaimStatus.ACCEPTED or claim.support is not Support.SUPPORT:
+                continue
+            if claim.fact_class not in {"willingness.owned_task",
+                                        "willingness.timeline_hint",
+                                        "willingness.formal_active"}:
+                continue
+            references = {ref for citation in claim.citations if (ref := util.extract_project_ref(citation.quote))}
+            if len(references) != 1:
+                continue
+            reference = references.pop()
+            if not reference or reference == (opportunity.project_ref or ""):
+                continue
+            existing = [o for o in self.store.list_opportunities(opportunity.run_id)
+                        if o.entity_id == opportunity.entity_id
+                        and (o.project_ref or "") == reference]
+            if existing:
+                continue
+            seq = self.store.next_opportunity_seq(opportunity.run_id, opportunity.entity_id)
+            suffix = opportunity.entity_id.split("-", 1)[-1]
+            child = Opportunity(
+                opportunity_id=f"O-{suffix}-{seq:02d}",
+                run_id=opportunity.run_id, entity_id=opportunity.entity_id,
+                track=opportunity.track, execution_unit=opportunity.execution_unit,
+                experiment_stage=opportunity.experiment_stage,
+                opportunity_type="followup_task", buyer=opportunity.buyer,
+                project_ref=reference, parent_opportunity_id=opportunity.opportunity_id,
+                title=f"{opportunity.execution_unit}：独立后续机会（{reference}）",
+                site=opportunity.site, usage_department=opportunity.usage_department,
+                instrument_manager=opportunity.instrument_manager,
+                budget_owner=opportunity.budget_owner,
+                security_reviewer=opportunity.security_reviewer,
+                stage="attribution", research_status=ResearchStatus.QUEUED,
+                window_status=WindowStatus.UNKNOWN,
+                window_tz=opportunity.window_tz,
+                notes=(f"由父机会 {opportunity.opportunity_id} 关闭窗口后的独立任务证据创建："
+                       f"{claim.claim_id}"),
+                created_at=now, updated_at=now)
+            self.store.add_opportunity(child)
+            self.store.log_event(opportunity.run_id, "verifying", "followup_opportunity", {
+                "parent": opportunity.opportunity_id, "child": child.opportunity_id,
+                "project_ref": reference, "claim_id": claim.claim_id,
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+            return child
+        return None
+
+    @staticmethod
+    def _window_claim_matches(opportunity: Opportunity, claim: Claim) -> bool:
+        quotes = [part.quote for part in claim.citations]
+        return (util.citations_match_project_ref(quotes, opportunity.project_ref)
+                and (not opportunity.lot_ref or labelled_lot_refs("\n".join(quotes)) == {opportunity.lot_ref.casefold()}))
+
+    @staticmethod
+    def _has_ban(claims: Sequence[Claim]) -> bool:
+        return any(c.status is ClaimStatus.ACCEPTED
+                   and c.fact_class == "compliance.rebuttal_blocked" for c in claims)
+
+    # ------------------------------------------------------------------ #
+    # stop condition helpers
+    # ------------------------------------------------------------------ #
+    @staticmethod
+    def _procurement_deadline_expired(run: Run, opportunity: Opportunity) -> bool:
+        return (opportunity.window_status in PROCUREMENT_DEADLINE_WINDOWS
+                and util.deadline_state(opportunity.window_deadline, run.cutoff_date) == "expired")
+
+    def _deadline_reached(self, run: Run, now: str) -> bool:
+        """Batch wall-clock budget, measured from the actual batch start."""
+        minutes = self.config.thresholds.budgets.get("wall_clock_minutes")
+        started = util.parse_datetime(self._batch_started_at) if self._batch_started_at else None
+        current = util.parse_datetime(now)
+        if not minutes or started is None or current is None:
+            return False
+        return current > started + _dt.timedelta(minutes=int(minutes))
+
+    @staticmethod
+    def _lead_keys(observations: Sequence[ToolObservation]) -> set[str]:
+        """Distinct URLs and exact references already surfaced for this opportunity."""
+        keys: set[str] = set()
+        for observation in observations or ():
+            for item in observation.items or ():
+                key = util.url_key(item.url) or str(item.url or "")
+                if key:
+                    keys.add(key)
+            for lead in getattr(observation, "article_reading", {}).get("leads", ()):
+                keys.add(f'article:{lead["document_id"]}:{lead["kind"]}:{lead["value"].casefold()}')
+        return keys
+
+    def _record_card_once(self, run_id: str, opportunity_id: str, *, card_id: str) -> None:
+        """卡只在首次发出时计入卡预算；同卡重试只消耗请求次数。
+
+        约定：调用方必须先把任务写入账本再调用本方法（现有 6 处调用都遵循），
+        这样"该卡的第一个任务"就是账本里计数为 1 的那一次。
+        """
+        if not card_id:
+            return
+        tasks = self.store.list_tasks(opportunity_id, run_id)
+        if sum(1 for task in tasks if task.card_id == card_id) <= 1:
+            self.enforcer.record_card(run_id, opportunity_id)
+
+    def _queue_transient_retries(self, run: Run, opportunity: Opportunity, *,
+                                 now: str, limit: int = 2) -> list[QueryTask]:
+        """把"暂时性失败"的任务原样重排一次（异常/限流/超时）。
+
+        零命中属于查询问题，必须换查询词或换入口，交给规划器按 ``card_state``
+        重写；这里只处理不换查询就能救回来的那类，避免同一张卡被无声丢弃。
+        """
+        tasks = self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+        observations = {observation.task_id: observation for observation in
+                        self.store.list_observations(run.run_id, opportunity.opportunity_id)}
+        if self.enforcer.budget(run.run_id, opportunity.opportunity_id).requests_remaining <= 0:
+            return []
+        attempts = attempts_by_card(tasks)
+        pending = {task.card_id for task in tasks if task.status is TaskStatus.QUEUED}
+        # 同一张卡只要有一次可用观察，就不再为它的其它失败尝试排队重试。
+        usable_cards = {
+            task.card_id for task in tasks
+            if (observation := observations.get(task.task_id)) is not None
+            and observation.status.usable
+        }
+        queued: list[QueryTask] = []
+        for task in tasks:
+            if len(queued) >= limit:
+                break
+            if self._is_evidence_followup(task) or task.params.get("experiment_probe"):
+                continue
+            if task.status not in (TaskStatus.FAILED, TaskStatus.DONE):
+                continue
+            if not task.card_id or task.card_id in pending or task.card_id == "READ":
+                continue
+            if task.card_id in usable_cards:
+                continue
+            observation = observations.get(task.task_id)
+            if observation is None:
+                continue
+            kind, hint = classify_failure(
+                status=observation.status.value,
+                stop_reason=str(observation.stop_reason or ""),
+                error=str(observation.error or ""),
+                items=len(observation.items or ()),
+                documents=len(observation.document_ids or ()),
+            )
+            if kind != RETRY_SAME or attempts.get(task.card_id, 0) >= self.enforcer.card_attempts_max:
+                continue
+            version = int(task.query_version or 1) + 1
+            key = util.digest_obj({"run": run.run_id, "opportunity": opportunity.opportunity_id,
+                                   "retry_of": task.task_id, "version": version})
+            if self.store.find_task_by_key(run.run_id, key) is not None:
+                continue
+            retry = QueryTask(
+                task_id=util.make_id("QT", run.run_id, opportunity.opportunity_id,
+                                     task.card_id, "RETRY", version),
+                run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
+                card_id=task.card_id, target_gap=task.target_gap, tool=task.tool,
+                sources=task.sources, params=dict(task.params or {}),
+                depends_on=task.depends_on, budget_requests=1, query_version=version,
+                idempotency_key=key, status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+            )
+            self.store.add_task(retry)
+            self._record_card_once(run.run_id, opportunity.opportunity_id, card_id=task.card_id)
+            self.store.log_event(run.run_id, "planning", "card_retry_planned", {
+                "card_id": task.card_id, "retry_of": task.task_id, "task_id": retry.task_id,
+                "attempt": int(task.query_version or 1) + 1, "hint": hint,
+            }, opportunity_id=opportunity.opportunity_id, task_id=retry.task_id, now=now)
+            queued.append(retry)
+        return queued
+
+    def _repeat_source_hit(self, run_id: str, opportunity_id: str) -> bool:
+        limit = int(self.config.thresholds.stop_conditions.get("repeat_source_limit", 2))
+        zeros: Counter[str] = Counter()
+        for observation in self.store.list_observations(run_id, opportunity_id):
+            if observation.items:
+                continue
+            for source_id, status in (observation.per_source or {}).items():
+                value = status.get("status") if isinstance(status, Mapping) else None
+                if value in (None, "empty", "blocked", "unknown_empty", "degraded"):
+                    zeros[str(source_id)] += 1
+        return any(count >= limit for count in zeros.values())
+
+    # ------------------------------------------------------------------ #
+    # helpers
+    # ------------------------------------------------------------------ #
+    def _documents(self, run_id: str) -> dict[str, DocumentVersion]:
+        return {doc.document_id: doc for doc in self.store.list_documents(run_id)}
+
+    def _sanitize_query(self, params: dict, proposal, run: Run, opportunity: Opportunity,
+                        entity: Entity, card_id: str, *, now: str,
+                        rejection: list[str] | None = None) -> dict | None:
+        """Repair obviously-unusable search text before it reaches a provider.
+
+        A rendered template with an empty slot (``“”``) or a query without the
+        target's name recalls only unit-level pages, which the relevance gate
+        then rejects wholesale.  Returning ``None`` marks the action invalid so
+        the round can spend its card somewhere useful instead.
+        """
+        query = params.get("query")
+        is_search = (proposal.action.value == "search"
+                     or str(proposal.tool or "").startswith("search"))
+        if not isinstance(query, str) or not is_search:
+            return params
+        names = (entity.canonical_name, *(entity.aliases or ()))
+        cleaned, tags = sanitize_search_query(
+            query, names=names,
+            unit=str(entity.primary_unit or opportunity.execution_unit or ""),
+        )
+        if cleaned == query:
+            return params
+        self.store.log_event(run.run_id, "planning", "query_sanitized", {
+            "card_id": card_id, "tags": list(tags),
+            "before": util.clip(util.redact_pii(query), 200),
+            "after": util.clip(util.redact_pii(cleaned), 200),
+        }, opportunity_id=opportunity.opportunity_id, now=now)
+        if not cleaned:
+            if rejection is not None:
+                rejection.append(RC.P_ACTION_INVALID + ":query_empty")
+            return None
+        params["query"] = cleaned
+        return params
+
+    def _build_task(self, proposal, run: Run, opportunity: Opportunity,
+                    entity: Entity, now: str,
+                    rejection: list[str] | None = None, *, experiment_probe: bool = False) -> QueryTask | None:
+        params = json.loads(util.canonical_json(proposal.params or {}))
+        for field in ("evidence_followup", "evidence_followup_search_task_id", "evidence_decision",
+                      "institution_procurement_search_task_id", "procurement_scope", "procurement_stage",
+                      "experiment_attachment_exploration"):
+            params.pop(field, None)
+        if not experiment_probe:
+            params.pop("experiment_probe", None)
+        if proposal.expected_evidence:
+            params.setdefault("expected_evidence", list(proposal.expected_evidence))
+        card_id = proposal.card_id or ""
+        card = self.config.cards.get(card_id)
+        if card and card.source_queries and proposal.action.value == "search" and not experiment_probe:
+            sources = params.get("sources") or card.source_ids
+            params["sources"] = util.distinct_ordered((*sources, *card.source_queries))
+        if (opportunity.opportunity_type == "site_research" and opportunity.origin_document_id
+                and card_id in {"Q08", "Q12", "Q14", "Q16", "Q26"}):
+            query = str(params.get("query") or "")
+            site_names = (opportunity.execution_unit, *opportunity.unit_aliases)
+            if all(util.norm_for_match(name) not in util.norm_for_match(query) for name in site_names):
+                query = f'"{opportunity.execution_unit}" {query}'.strip()
+            if re.search(r"(?:平台|工程|项目|产线|生产线)$", opportunity.title):
+                params.setdefault("filters", {}).setdefault("project_title", opportunity.title)
+                if card_id in {"Q12", "Q14"} and opportunity.title not in query:
+                    query = f'"{opportunity.title}" {query}'
+            params["query"] = query
+        if not experiment_probe:
+            params = self._sanitize_query(params, proposal, run, opportunity, entity,
+                                          card_id, now=now, rejection=rejection)
+        if params is None:
+            return None
+        existing = [t for t in self.store.list_tasks(opportunity.opportunity_id, run.run_id)
+                    if t.card_id == card_id]
+        observed = {observation.task_id: observation for observation in
+                    self.store.list_observations(run.run_id, opportunity.opportunity_id)}
+        for task in existing:
+            if util.canonical_json(task.params) != util.canonical_json(params):
+                continue
+            previous = observed.get(task.task_id)
+            # 同样参数已经产出了可用观察，才算重复；上次失败/零命中允许作为重试再发
+            # （查询版本 +1），这样"同一张卡重试"不会被去重逻辑吃掉。
+            if previous is None or previous.status.usable:
+                return None
+        version = (max((t.query_version for t in existing), default=0) + 1)
+        task_id = util.make_id("QT", run.run_id, opportunity.opportunity_id, card_id,
+                               version, util.canonical_json(params))
+        idempotency_key = util.digest_obj({
+            "run": run.run_id, "opportunity": opportunity.opportunity_id,
+            "card": card_id, "version": version, "params": params,
+        })
+        return QueryTask(
+            task_id=task_id, run_id=run.run_id,
+            opportunity_id=opportunity.opportunity_id, card_id=card_id,
+            target_gap=proposal.target_gap, tool=proposal.tool or "search_records",
+            sources=tuple(params.get("sources") or ()), params=params,
+            depends_on=tuple(proposal.depends_on), budget_requests=1,
+            query_version=version, idempotency_key=idempotency_key,
+            status=TaskStatus.QUEUED, created_at=now, updated_at=now,
+        )
+
+    def _evaluate(self, opportunity: Opportunity, claims: Sequence[Claim],
+                  documents: Mapping[str, DocumentVersion], *,
+                  cutoff: str) -> OpportunityScore | None:
+        try:
+            from ..decision.scoring import evaluate_opportunity
+            entity = self.store.get_entity(opportunity.entity_id, opportunity.run_id)
+            return evaluate_opportunity(opportunity, list(claims), documents, self.config,
+                                        now=self.clock(), entity=entity, cutoff=cutoff)
+        except Exception as exc:
+            self.store.log_event(opportunity.run_id, "gap_check", "evaluate_error", {
+                "error": str(exc)[:300]}, opportunity_id=opportunity.opportunity_id,
+                now=self.clock())
+            return None
+
+    def _build_gaps(self, opportunity: Opportunity, score: OpportunityScore | None,
+                    claims: Sequence[Claim], run_id: str, *, now: str) -> list[Gap]:
+        try:
+            from ..evidence.gap import build_gaps
+            self.store.close_gaps(opportunity.opportunity_id, run_id)
+            gaps = build_gaps(opportunity, score, list(claims), self.config, run_id=run_id)
+            self.store.save_gaps(gaps)
+            self.store.log_event(run_id, "gap_check", "gaps", {
+                "gap_ids": [g.gap_id for g in gaps],
+                "reasons": sorted({g.reason_code for g in gaps}),
+            }, opportunity_id=opportunity.opportunity_id, now=now)
+            return gaps
+        except Exception as exc:
+            self.store.log_event(run_id, "gap_check", "gap_error", {
+                "error": str(exc)[:300]}, opportunity_id=opportunity.opportunity_id, now=now)
+            return []
+
+    # ------------------------------------------------------------------ #
+    # freeze / snapshot
+    # ------------------------------------------------------------------ #
+    def _freeze(self, run: Run, opportunity: Opportunity, entity: Entity, *,
+                stop_reason: str, rounds: int, errors: list[str]) -> OpportunityRunResult:
+        now = self.clock()
+        run_id = run.run_id
+        claims = self.store.list_claims(opportunity.opportunity_id, run_id)
+        documents = self._documents(run_id)
+        from ..decision.scoring import evaluate_opportunity
+        from ..decision.tiers import tier_for
+        score = evaluate_opportunity(opportunity, claims, documents, self.config,
+                                     now=now, entity=entity, cutoff=run.cutoff_date)
+        try:
+            score.tier = tier_for(score, opportunity, claims, self.config, cutoff=run.cutoff_date)
+        except Exception as exc:
+            score.tier = None
+            self.store.log_event(run_id, "freezing", "tier_error", {
+                "error": str(exc)[:300]}, opportunity_id=opportunity.opportunity_id, now=now)
+        self.store.save_score(score)
+        lot_closed = (opportunity.opportunity_type == "procurement_lot"
+                      and opportunity.window_status.terminal_for_new_purchase)
+        if lot_closed:
+            self.store.close_gaps(opportunity_id=opportunity.opportunity_id, run_id=run_id)
+            gaps = []
+        else:
+            gaps = self._build_gaps(opportunity, score, claims, run_id, now=now)
+        self._set_stage(opportunity, "freezing", now=now)
+        workflow = score.business_workflow
+        workflow_finished = workflow is None or workflow.need.status == "passed"
+        workflow_stopped = workflow is not None and workflow.stopped
+        opportunity.research_status = (
+            ResearchStatus.FROZEN if (score.complete and workflow_finished) or lot_closed or workflow_stopped
+            else ResearchStatus.PARTIAL)
+        opportunity.updated_at = now
+        self.store.update_opportunity(opportunity)
+        accepted = sum(1 for c in claims if c.status is ClaimStatus.ACCEPTED)
+        observations = self.store.conn.execute(
+            "SELECT COUNT(*) FROM observations WHERE run_id=? AND opportunity_id=?",
+            (run_id, opportunity.opportunity_id)).fetchone()[0]
+        budget = self.enforcer.budget(run_id, opportunity.opportunity_id)
+        self.store.log_event(run_id, "freezing", "score", {
+            "s": score.s, "l": score.l, "u": score.u, "coverage": score.coverage,
+            "confidence": score.confidence.value if score.confidence else None,
+            "tier": score.tier.value if score.tier else None,
+            "complete": score.complete,
+            "dimensions": {k: v.anchor for k, v in score.dimensions.items()},
+            "evidence_digest": score.evidence_digest,
+            "stop_reason": stop_reason,
+            "rounds": rounds, "requests_used": budget.requests_used,
+            "model_calls_used": budget.model_calls_used,
+            **({f"{opportunity.track.value}_workflow": workflow.to_dict()} if workflow is not None else {}),
+        }, opportunity_id=opportunity.opportunity_id, now=now)
+        self.store.save_checkpoint(Checkpoint(
+            checkpoint_id=util.make_id("CP", run_id, opportunity.opportunity_id, "final"),
+            run_id=run_id, opportunity_id=opportunity.opportunity_id, stage="freezing",
+            state={"stop_reason": stop_reason, "rounds": rounds,
+                   "score_id": score.score_id,
+                   "research_status": opportunity.research_status.value},
+            created_at=now))
+        return OpportunityRunResult(
+            opportunity_id=opportunity.opportunity_id,
+            research_status=opportunity.research_status.value,
+            stop_reason=stop_reason, rounds=rounds, claims_accepted=accepted,
+            observations=int(observations), score=score,
+            gap_ids=tuple(g.gap_id for g in gaps), errors=tuple(errors))
+
+    def _freeze_snapshot(self, run_id: str, *, now: str) -> Snapshot:
+        run = self.store.get_run(run_id)
+        evidence_digest = self.store.evidence_digest(run_id)
+        scores = self.store.list_scores(run_id)
+        by_tier: dict[str, dict[str, list[str]]] = {}
+        for score in scores:
+            track = score.track.value
+            tier = score.tier.value if score.tier else "unranked"
+            by_tier.setdefault(track, {}).setdefault(tier, []).append(score.opportunity_id)
+        snapshot = Snapshot(
+            snapshot_id=util.make_id("SN", run_id, evidence_digest, run.config_digest),
+            run_id=run_id, created_at=now, config_digest=run.config_digest,
+            evidence_digest=evidence_digest,
+            payload={
+                "run": run.to_dict(),
+                "receipt": self.store.get_receipt(run_id),
+                "counts": self.store.counts(run_id),
+                "tiers": by_tier,
+                "scores": [s.to_dict() for s in scores],
+                "config_digest": run.config_digest,
+                "evidence_digest": evidence_digest,
+                "device_table_version": run.device_table_version,
+            })
+        self.store.save_snapshot(snapshot)
+        return snapshot

@@ -1,0 +1,1170 @@
+{
+  "version": "1.1.2",
+  "rule": "evidence_bound_anchors_v1",
+  "evidence_rule": "每个分值至少绑定本机会、同一维度的有效记录。0 分必须绑定已核反证；缺证保留空值，不用推断补分。集团口径材料只能用于资格门槛，不能直接计入基地购买力或痛点。",
+  "device_table_rule": "无公司设备表时，可凭客户侧实物、载具和接口证据把集成项评至 3 分。评 4 分须绑定相同机会的设备表版本、行号、双方接口和文档依据；评 5 分还须有联合验证记录。标准协议、演示视频和品牌名称不能代替这一步。",
+  "dimensions": {
+    "direction": {
+      "label_cn": "方向契合度",
+      "label_en": "Direction fit",
+      "basis": "该执行单元的材料、方法与实物任务是否可归属；计算筛选与外协实测分别标注。"
+    },
+    "pain": {
+      "label_cn": "痛点强度",
+      "label_en": "Pain intensity",
+      "basis": "样品产生、制样、候机、测量、解析、签核中的可验证受阻环节与影响量；规则与须知只证明规则。"
+    },
+    "purchasing_power": {
+      "label_cn": "购买力",
+      "label_en": "Purchasing power",
+      "basis": "执行单位可对应的项目或研发经费、金额口径、预算归口；集团规模只作资格门槛。"
+    },
+    "automation": {
+      "label_cn": "自动化与数字化基础",
+      "label_en": "Automation & digital base",
+      "basis": "条码、进样、ELN/LIMS、控制脚本、数据回传是否已用于相应环节并绑定执行单元。"
+    },
+    "willingness": {
+      "label_cn": "意愿与紧迫度",
+      "label_en": "Willingness & urgency",
+      "basis": "归属清楚的建设或改造任务、正式征集/建设文件、标的与有效期限。新闻与荣誉不算。"
+    },
+    "integration": {
+      "label_cn": "集成可行性",
+      "label_en": "Integration feasibility",
+      "basis": "客户样品、载具、接口与我方设备表版本；按 3/4/5 门槛与最弱必需环节取档。"
+    },
+    "compliance": {
+      "label_cn": "合规与数据安全",
+      "label_en": "Compliance & data security",
+      "basis": "数据归属、许可、部署边界、权限、留存、审计与安全责任；高分表示边界已被证据支持。"
+    }
+  },
+  "weights": {
+    "academic": {
+      "direction": 20,
+      "pain": 25,
+      "purchasing_power": 10,
+      "automation": 10,
+      "willingness": 20,
+      "integration": 10,
+      "compliance": 5
+    },
+    "industry": {
+      "direction": 15,
+      "pain": 25,
+      "purchasing_power": 15,
+      "automation": 10,
+      "willingness": 15,
+      "integration": 10,
+      "compliance": 10
+    }
+  },
+  "fact_classes": [
+    {
+      "fact_class": "direction.excluded",
+      "dimension": "direction",
+      "level_hint": 0,
+      "description": "目标任务与材料实验无交集（反证）"
+    },
+    {
+      "fact_class": "direction.identity",
+      "dimension": "direction",
+      "level_hint": 0,
+      "description": "主体身份、任职关系或法人归属（仅用于资格门槛，不计分）"
+    },
+    {
+      "fact_class": "direction.mention",
+      "dimension": "direction",
+      "level_hint": 1,
+      "description": "仅提及研究方向或称号，无实验任务证据"
+    },
+    {
+      "fact_class": "direction.partial",
+      "dimension": "direction",
+      "level_hint": 2,
+      "description": "方向与方法或任务之一可定位，实物承担方仍待核"
+    },
+    {
+      "fact_class": "direction.material_method_task",
+      "dimension": "direction",
+      "level_hint": 3,
+      "description": "该执行单元的材料、方法和实物任务均可定位"
+    },
+    {
+      "fact_class": "direction.batch_hint",
+      "dimension": "direction",
+      "level_hint": 4,
+      "description": "出现指向批量实验或批量表征的直接线索（高通量、批次、样品阵列等）"
+    },
+    {
+      "fact_class": "direction.in_period_batch_task",
+      "dimension": "direction",
+      "level_hint": 5,
+      "description": "在期任务明确要求该方向批量实验或表征"
+    },
+    {
+      "fact_class": "pain.rebuttal_capacity",
+      "dimension": "pain",
+      "level_hint": 0,
+      "description": "同口径基线显示该环节有余量且无对应困难（反证）"
+    },
+    {
+      "fact_class": "pain.claim_only",
+      "dimension": "pain",
+      "level_hint": 1,
+      "description": "仅规则、送样须知或宣传性描述"
+    },
+    {
+      "fact_class": "pain.partial_metric",
+      "dimension": "pain",
+      "level_hint": 2,
+      "description": "有单点统计或部分直接证据"
+    },
+    {
+      "fact_class": "pain.bottleneck_located",
+      "dimension": "pain",
+      "level_hint": 3,
+      "description": "已定位积压、重复操作、复测或可复现性问题"
+    },
+    {
+      "fact_class": "pain.quant_hint",
+      "dimension": "pain",
+      "level_hint": 4,
+      "description": "出现可量化的时长、批次或影响量线索"
+    },
+    {
+      "fact_class": "pain.baseline_deadline_impact_owner",
+      "dimension": "pain",
+      "level_hint": 5,
+      "description": "有基线、期限、影响量和责任单元，可计算改善空间"
+    },
+    {
+      "fact_class": "purchase.rebuttal_no_fund",
+      "dimension": "purchasing_power",
+      "level_hint": 0,
+      "description": "明确本期无适用资金或采购资格（反证）"
+    },
+    {
+      "fact_class": "purchase.group_revenue",
+      "dimension": "purchasing_power",
+      "level_hint": 0,
+      "description": "集团或单体营收、财年、币种与口径（仅用于资格门槛，不计分）"
+    },
+    {
+      "fact_class": "purchase.weak_signal",
+      "dimension": "purchasing_power",
+      "level_hint": 1,
+      "description": "集团规模、融资或注册资本等弱信号"
+    },
+    {
+      "fact_class": "purchase.project_fund_general",
+      "dimension": "purchasing_power",
+      "level_hint": 2,
+      "description": "有可对应执行单位的相关项目或研发经费的部分证据"
+    },
+    {
+      "fact_class": "purchase.unit_project_fund",
+      "dimension": "purchasing_power",
+      "level_hint": 3,
+      "description": "执行单位有可对应的项目或研发经费"
+    },
+    {
+      "fact_class": "purchase.amount_or_owner",
+      "dimension": "purchasing_power",
+      "level_hint": 4,
+      "description": "金额/口径或预算归口之一有据"
+    },
+    {
+      "fact_class": "purchase.special_purpose_amount_owner_window",
+      "dimension": "purchasing_power",
+      "level_hint": 5,
+      "description": "专项用途、金额口径、预算归口与采购窗口均有据"
+    },
+    {
+      "fact_class": "automation.rebuttal_manual",
+      "dimension": "automation",
+      "level_hint": 0,
+      "description": "已证实全手工且无相关数字记录（反证）"
+    },
+    {
+      "fact_class": "automation.mention",
+      "dimension": "automation",
+      "level_hint": 1,
+      "description": "仅提及自动化或数字化名词"
+    },
+    {
+      "fact_class": "automation.partial",
+      "dimension": "automation",
+      "level_hint": 2,
+      "description": "有部分系统或设备线索，责任单元未定"
+    },
+    {
+      "fact_class": "automation.in_use",
+      "dimension": "automation",
+      "level_hint": 3,
+      "description": "条码、进样、ELN/LIMS 或控制脚本已用于相应环节"
+    },
+    {
+      "fact_class": "automation.trace_hint",
+      "dimension": "automation",
+      "level_hint": 4,
+      "description": "出现样品 ID、仪器状态或数据回传等关联线索"
+    },
+    {
+      "fact_class": "automation.traceable",
+      "dimension": "automation",
+      "level_hint": 5,
+      "description": "现场样品 ID、仪器、数据回传和维护责任可追溯"
+    },
+    {
+      "fact_class": "willingness.rebuttal_cancelled",
+      "dimension": "willingness",
+      "level_hint": 0,
+      "description": "本机会已明确取消，或本期明确延期且无替代任务（反证）"
+    },
+    {
+      "fact_class": "willingness.generic_news",
+      "dimension": "willingness",
+      "level_hint": 1,
+      "description": "新闻或规划中明确提到建设、改造、试点或采购动作"
+    },
+    {
+      "fact_class": "willingness.partial_intent",
+      "dimension": "willingness",
+      "level_hint": 2,
+      "description": "有部分建设或改造意向证据，主体或时间未定"
+    },
+    {
+      "fact_class": "willingness.owned_task",
+      "dimension": "willingness",
+      "level_hint": 3,
+      "description": "有归属清楚的建设或改造任务"
+    },
+    {
+      "fact_class": "willingness.timeline_hint",
+      "dimension": "willingness",
+      "level_hint": 4,
+      "description": "任务含可核时间窗或责任主体"
+    },
+    {
+      "fact_class": "willingness.formal_active",
+      "dimension": "willingness",
+      "level_hint": 5,
+      "description": "仍有效的正式征集/建设文件给出标的、责任主体与时间"
+    },
+    {
+      "fact_class": "willingness.procurement_event",
+      "dimension": "willingness",
+      "level_hint": 0,
+      "description": "采购生命周期事件（意向/征集/更正/中标/终止/验收/投运），只更新机会窗口状态，不计分"
+    },
+    {
+      "fact_class": "integration.rebuttal_conflict",
+      "dimension": "integration",
+      "level_hint": 0,
+      "description": "关键载具、权限或接口有不可化解冲突（反证）"
+    },
+    {
+      "fact_class": "integration.generic",
+      "dimension": "integration",
+      "level_hint": 1,
+      "description": "仅有通用能力匹配或品牌假设"
+    },
+    {
+      "fact_class": "integration.partial",
+      "dimension": "integration",
+      "level_hint": 2,
+      "description": "客户侧样品或流程有部分资料"
+    },
+    {
+      "fact_class": "integration.customer_side_evidence",
+      "dimension": "integration",
+      "level_hint": 3,
+      "description": "客户样品、流程、接口有资料，可界定单步试点"
+    },
+    {
+      "fact_class": "integration.both_sides_docs",
+      "dimension": "integration",
+      "level_hint": 4,
+      "description": "设备表版本、行号、双方接口与文档依据可绑定"
+    },
+    {
+      "fact_class": "integration.joint_validation",
+      "dimension": "integration",
+      "level_hint": 5,
+      "description": "双方设备版本、授权、载具、联锁与数据通路经联合验证"
+    },
+    {
+      "fact_class": "compliance.rebuttal_blocked",
+      "dimension": "compliance",
+      "level_hint": 0,
+      "description": "存在已核实且不可化解的禁项或禁联（反证）"
+    },
+    {
+      "fact_class": "compliance.generic",
+      "dimension": "compliance",
+      "level_hint": 1,
+      "description": "仅有通用合规表述"
+    },
+    {
+      "fact_class": "compliance.partial",
+      "dimension": "compliance",
+      "level_hint": 2,
+      "description": "部分权限或部署信息可见"
+    },
+    {
+      "fact_class": "compliance.reviewable",
+      "dimension": "compliance",
+      "level_hint": 3,
+      "description": "数据归属、许可和部署边界可审查"
+    },
+    {
+      "fact_class": "compliance.control_hint",
+      "dimension": "compliance",
+      "level_hint": 4,
+      "description": "权限、留存、审计或部署之一有具体证据"
+    },
+    {
+      "fact_class": "compliance.controls_evidenced",
+      "dimension": "compliance",
+      "level_hint": 5,
+      "description": "权限、留存、审计、部署与安全责任均有证据，重大项关闭"
+    },
+    {
+      "fact_class": "integration.layer1_result_file",
+      "dimension": "integration",
+      "level_hint": 2,
+      "description": "接口第一层：可读取公开/授权的结果文件及方法版本（仅记录，不直接定档）"
+    },
+    {
+      "fact_class": "integration.layer2_status_query",
+      "dimension": "integration",
+      "level_hint": 2,
+      "description": "接口第二层：可查询仪器/任务状态"
+    },
+    {
+      "fact_class": "integration.layer3_work_order",
+      "dimension": "integration",
+      "level_hint": 2,
+      "description": "接口第三层：可下发获准工作序列并接收故障回执"
+    },
+    {
+      "fact_class": "integration.layer4_physical",
+      "dimension": "integration",
+      "level_hint": 2,
+      "description": "接口第四层：物理载具、样品交接与安全联锁已验证"
+    },
+    {
+      "fact_class": "pain.timestamp_prep",
+      "dimension": "pain",
+      "level_hint": 1,
+      "description": "时间戳：样品制备完成"
+    },
+    {
+      "fact_class": "pain.timestamp_handover",
+      "dimension": "pain",
+      "level_hint": 1,
+      "description": "时间戳：样品送达/交接完成"
+    },
+    {
+      "fact_class": "pain.timestamp_start",
+      "dimension": "pain",
+      "level_hint": 1,
+      "description": "时间戳：仪器开始测量"
+    },
+    {
+      "fact_class": "pain.timestamp_measure",
+      "dimension": "pain",
+      "level_hint": 1,
+      "description": "时间戳：测量完成"
+    },
+    {
+      "fact_class": "pain.timestamp_signoff",
+      "dimension": "pain",
+      "level_hint": 1,
+      "description": "时间戳：合格报告可用/签核完成"
+    }
+  ],
+  "judgment_keys": [
+    {
+      "key": "DIR-EXCLUDED",
+      "dimension": "direction",
+      "fact_class": "direction.excluded",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "已核目标与材料实验无交集"
+    },
+    {
+      "key": "DIR-IDENTITY",
+      "dimension": "direction",
+      "fact_class": "direction.identity",
+      "scope": "institution",
+      "base_anchor": 0,
+      "description": "身份与任职/法人归属核实（资格门槛）"
+    },
+    {
+      "key": "DIR-MENTION",
+      "dimension": "direction",
+      "fact_class": "direction.mention",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "研究方向提及但无实验任务"
+    },
+    {
+      "key": "DIR-PARTIAL",
+      "dimension": "direction",
+      "fact_class": "direction.partial",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "方向与方法或任务之一可定位"
+    },
+    {
+      "key": "DIR-MATERIAL-TASK",
+      "dimension": "direction",
+      "fact_class": "direction.material_method_task",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "材料、方法与实物任务均可定位"
+    },
+    {
+      "key": "DIR-BATCH-HINT",
+      "dimension": "direction",
+      "fact_class": "direction.batch_hint",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "批量实验或表征的直接线索"
+    },
+    {
+      "key": "DIR-IN-PERIOD-BATCH",
+      "dimension": "direction",
+      "fact_class": "direction.in_period_batch_task",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "在期任务要求批量实验或表征"
+    },
+    {
+      "key": "PAIN-CAPACITY-REBUTTAL",
+      "dimension": "pain",
+      "fact_class": "pain.rebuttal_capacity",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "同口径基线显示余量且无困难"
+    },
+    {
+      "key": "PAIN-RULE-ONLY",
+      "dimension": "pain",
+      "fact_class": "pain.claim_only",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "仅规则或须知性描述"
+    },
+    {
+      "key": "PAIN-PARTIAL-METRIC",
+      "dimension": "pain",
+      "fact_class": "pain.partial_metric",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "单点统计或部分直接证据"
+    },
+    {
+      "key": "PAIN-BOTTLENECK",
+      "dimension": "pain",
+      "fact_class": "pain.bottleneck_located",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "已定位积压、重复或复测问题"
+    },
+    {
+      "key": "PAIN-QUANT-HINT",
+      "dimension": "pain",
+      "fact_class": "pain.quant_hint",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "可量化的时长/批次/影响量线索"
+    },
+    {
+      "key": "PAIN-BASELINE",
+      "dimension": "pain",
+      "fact_class": "pain.baseline_deadline_impact_owner",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "基线、期限、影响量与责任单元齐全"
+    },
+    {
+      "key": "PUR-NO-FUND",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.rebuttal_no_fund",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "本期无适用资金或资格"
+    },
+    {
+      "key": "PUR-GROUP-REVENUE",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.group_revenue",
+      "scope": "group",
+      "base_anchor": 0,
+      "description": "营收与口径（资格门槛，不计分）"
+    },
+    {
+      "key": "PUR-WEAK",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.weak_signal",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "规模/融资等弱信号"
+    },
+    {
+      "key": "PUR-PROJECT-FUND",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.project_fund_general",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "相关项目或研发经费的部分证据"
+    },
+    {
+      "key": "PUR-UNIT-FUND",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.unit_project_fund",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "执行单位有对应项目或研发经费"
+    },
+    {
+      "key": "PUR-AMOUNT-OWNER",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.amount_or_owner",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "金额口径或预算归口之一有据"
+    },
+    {
+      "key": "PUR-SPECIAL",
+      "dimension": "purchasing_power",
+      "fact_class": "purchase.special_purpose_amount_owner_window",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "专项用途、金额、归口与窗口齐全"
+    },
+    {
+      "key": "AUT-MANUAL",
+      "dimension": "automation",
+      "fact_class": "automation.rebuttal_manual",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "全手工且无数字记录"
+    },
+    {
+      "key": "AUT-MENTION",
+      "dimension": "automation",
+      "fact_class": "automation.mention",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "自动化名词提及"
+    },
+    {
+      "key": "AUT-PARTIAL",
+      "dimension": "automation",
+      "fact_class": "automation.partial",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "部分系统或设备线索"
+    },
+    {
+      "key": "AUT-IN-USE",
+      "dimension": "automation",
+      "fact_class": "automation.in_use",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "条码/进样/ELN/LIMS/脚本已用于相应环节"
+    },
+    {
+      "key": "AUT-TRACE-HINT",
+      "dimension": "automation",
+      "fact_class": "automation.trace_hint",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "样品 ID/仪器状态/数据回传线索"
+    },
+    {
+      "key": "AUT-TRACEABLE",
+      "dimension": "automation",
+      "fact_class": "automation.traceable",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "样品 ID、仪器、回传与维护责任可追溯"
+    },
+    {
+      "key": "WIL-CANCELLED",
+      "dimension": "willingness",
+      "fact_class": "willingness.rebuttal_cancelled",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "本机会取消失效"
+    },
+    {
+      "key": "WIL-NEWS",
+      "dimension": "willingness",
+      "fact_class": "willingness.generic_news",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "集团新闻或规划中的具体建设、改造、试点或采购动作"
+    },
+    {
+      "key": "WIL-PARTIAL",
+      "dimension": "willingness",
+      "fact_class": "willingness.partial_intent",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "部分建设或改造意向"
+    },
+    {
+      "key": "WIL-TASK",
+      "dimension": "willingness",
+      "fact_class": "willingness.owned_task",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "归属清楚的建设或改造任务"
+    },
+    {
+      "key": "WIL-TIMELINE",
+      "dimension": "willingness",
+      "fact_class": "willingness.timeline_hint",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "任务含时间窗或责任主体"
+    },
+    {
+      "key": "WIL-FORMAL",
+      "dimension": "willingness",
+      "fact_class": "willingness.formal_active",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "有效正式征集/建设文件"
+    },
+    {
+      "key": "WIL-PROC-INTENT",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "采购意向公开（只更新窗口=意向）"
+    },
+    {
+      "key": "WIL-PROC-OPEN",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "正式征集或招标公告（只更新窗口=开放征集）"
+    },
+    {
+      "key": "WIL-PROC-CLOSED-PENDING",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "已截止但结果未确认（只更新窗口=截止待结果）"
+    },
+    {
+      "key": "WIL-PROC-AWARDED",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "同包中标（关闭原新购窗口）"
+    },
+    {
+      "key": "WIL-PROC-TERMINATED",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "同包终止或废标（关闭原新购窗口）"
+    },
+    {
+      "key": "WIL-PROC-ACCEPTED",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "验收记录（关闭原交付窗口，可另建改造机会）"
+    },
+    {
+      "key": "WIL-PROC-OPERATIONAL",
+      "dimension": "willingness",
+      "fact_class": "willingness.procurement_event",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "投运记录（关闭原新购窗口，可另建扩容机会）"
+    },
+    {
+      "key": "INT-CONFLICT",
+      "dimension": "integration",
+      "fact_class": "integration.rebuttal_conflict",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "载具/权限/接口不可化解冲突"
+    },
+    {
+      "key": "INT-GENERIC",
+      "dimension": "integration",
+      "fact_class": "integration.generic",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "通用能力匹配"
+    },
+    {
+      "key": "INT-PARTIAL",
+      "dimension": "integration",
+      "fact_class": "integration.partial",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "客户样品或流程部分资料"
+    },
+    {
+      "key": "INT-CUSTOMER-EVIDENCE",
+      "dimension": "integration",
+      "fact_class": "integration.customer_side_evidence",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "客户侧证据可界定单步试点"
+    },
+    {
+      "key": "INT-BOTH-DOCS",
+      "dimension": "integration",
+      "fact_class": "integration.both_sides_docs",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "设备表版本/行号/双方接口绑定"
+    },
+    {
+      "key": "INT-JOINT",
+      "dimension": "integration",
+      "fact_class": "integration.joint_validation",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "联合验证记录"
+    },
+    {
+      "key": "COM-BLOCKED",
+      "dimension": "compliance",
+      "fact_class": "compliance.rebuttal_blocked",
+      "scope": "unit",
+      "base_anchor": 0,
+      "description": "已核禁项或禁联"
+    },
+    {
+      "key": "COM-GENERIC",
+      "dimension": "compliance",
+      "fact_class": "compliance.generic",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "通用合规表述"
+    },
+    {
+      "key": "COM-PARTIAL",
+      "dimension": "compliance",
+      "fact_class": "compliance.partial",
+      "scope": "unit",
+      "base_anchor": 2,
+      "description": "部分权限或部署信息"
+    },
+    {
+      "key": "COM-REVIEWABLE",
+      "dimension": "compliance",
+      "fact_class": "compliance.reviewable",
+      "scope": "unit",
+      "base_anchor": 3,
+      "description": "数据归属、许可与部署边界可审查"
+    },
+    {
+      "key": "COM-CONTROL-HINT",
+      "dimension": "compliance",
+      "fact_class": "compliance.control_hint",
+      "scope": "unit",
+      "base_anchor": 4,
+      "description": "权限/留存/审计/部署之一有证"
+    },
+    {
+      "key": "COM-CONTROLS",
+      "dimension": "compliance",
+      "fact_class": "compliance.controls_evidenced",
+      "scope": "unit",
+      "base_anchor": 5,
+      "description": "权限、留存、审计、部署与责任齐全"
+    },
+    {
+      "key": "INT-L1-RESULT",
+      "dimension": "integration",
+      "fact_class": "integration.layer1_result_file",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "接口第一层：结果文件可读"
+    },
+    {
+      "key": "INT-L2-STATUS",
+      "dimension": "integration",
+      "fact_class": "integration.layer2_status_query",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "接口第二层：状态/任务可查"
+    },
+    {
+      "key": "INT-L3-COMMAND",
+      "dimension": "integration",
+      "fact_class": "integration.layer3_work_order",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "接口第三层：工作序列/故障回执"
+    },
+    {
+      "key": "INT-L4-PHYSICAL",
+      "dimension": "integration",
+      "fact_class": "integration.layer4_physical",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "接口第四层：载具/交接/联锁验证"
+    },
+    {
+      "key": "PAIN-TS-PREP",
+      "dimension": "pain",
+      "fact_class": "pain.timestamp_prep",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "时间戳：制备完成"
+    },
+    {
+      "key": "PAIN-TS-HANDOVER",
+      "dimension": "pain",
+      "fact_class": "pain.timestamp_handover",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "时间戳：送达/交接"
+    },
+    {
+      "key": "PAIN-TS-START",
+      "dimension": "pain",
+      "fact_class": "pain.timestamp_start",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "时间戳：开始测量"
+    },
+    {
+      "key": "PAIN-TS-MEASURE",
+      "dimension": "pain",
+      "fact_class": "pain.timestamp_measure",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "时间戳：测量完成"
+    },
+    {
+      "key": "PAIN-TS-SIGNOFF",
+      "dimension": "pain",
+      "fact_class": "pain.timestamp_signoff",
+      "scope": "unit",
+      "base_anchor": 1,
+      "description": "时间戳：报告可用/签核"
+    }
+  ],
+  "anchors": {
+    "direction": {
+      "0": {
+        "fact_classes": [
+          "direction.excluded"
+        ],
+        "requires_rebuttal": true,
+        "notes": "已核目标任务与材料实验无交集"
+      },
+      "1": {
+        "fact_classes": [
+          "direction.mention"
+        ],
+        "notes": "仅有方向提及"
+      },
+      "2": {
+        "fact_classes": [
+          "direction.partial"
+        ],
+        "notes": "方向与方法或任务之一可定位"
+      },
+      "3": {
+        "fact_classes": [
+          "direction.material_method_task"
+        ],
+        "notes": "材料、方法、实物任务均可定位"
+      },
+      "4": {
+        "fact_classes": [
+          "direction.material_method_task"
+        ],
+        "any_of": [
+          "direction.batch_hint"
+        ],
+        "notes": "3 分条件 + 一项指向 5 分的直接证据"
+      },
+      "5": {
+        "fact_classes": [
+          "direction.in_period_batch_task"
+        ],
+        "notes": "在期任务明确要求批量实验或表征"
+      }
+    },
+    "pain": {
+      "0": {
+        "fact_classes": [
+          "pain.rebuttal_capacity"
+        ],
+        "requires_rebuttal": true,
+        "notes": "同口径基线有余量且无困难"
+      },
+      "1": {
+        "fact_classes": [
+          "pain.claim_only"
+        ],
+        "notes": "仅规则或宣传"
+      },
+      "2": {
+        "fact_classes": [
+          "pain.partial_metric"
+        ],
+        "notes": "单点统计或部分直接证据"
+      },
+      "3": {
+        "fact_classes": [
+          "pain.bottleneck_located"
+        ],
+        "notes": "已定位积压/重复/复测"
+      },
+      "4": {
+        "fact_classes": [
+          "pain.bottleneck_located"
+        ],
+        "any_of": [
+          "pain.quant_hint"
+        ],
+        "notes": "3 分条件 + 可量化线索"
+      },
+      "5": {
+        "fact_classes": [
+          "pain.baseline_deadline_impact_owner"
+        ],
+        "notes": "基线、期限、影响量与责任单元齐全"
+      }
+    },
+    "purchasing_power": {
+      "0": {
+        "fact_classes": [
+          "purchase.rebuttal_no_fund"
+        ],
+        "requires_rebuttal": true,
+        "notes": "本期无适用资金或资格"
+      },
+      "1": {
+        "fact_classes": [
+          "purchase.weak_signal"
+        ],
+        "notes": "规模/融资弱信号"
+      },
+      "2": {
+        "fact_classes": [
+          "purchase.project_fund_general"
+        ],
+        "notes": "相关项目或研发经费的部分证据"
+      },
+      "3": {
+        "fact_classes": [
+          "purchase.unit_project_fund"
+        ],
+        "notes": "执行单位有对应项目或研发经费"
+      },
+      "4": {
+        "fact_classes": [
+          "purchase.unit_project_fund"
+        ],
+        "any_of": [
+          "purchase.amount_or_owner"
+        ],
+        "notes": "3 分条件 + 金额或归口"
+      },
+      "5": {
+        "fact_classes": [
+          "purchase.special_purpose_amount_owner_window"
+        ],
+        "notes": "专项用途、金额、归口与窗口齐全"
+      }
+    },
+    "automation": {
+      "0": {
+        "fact_classes": [
+          "automation.rebuttal_manual"
+        ],
+        "requires_rebuttal": true,
+        "notes": "全手工且无数字记录"
+      },
+      "1": {
+        "fact_classes": [
+          "automation.mention"
+        ],
+        "notes": "自动化名词"
+      },
+      "2": {
+        "fact_classes": [
+          "automation.partial"
+        ],
+        "notes": "部分系统线索"
+      },
+      "3": {
+        "fact_classes": [
+          "automation.in_use"
+        ],
+        "notes": "已用于相应环节"
+      },
+      "4": {
+        "fact_classes": [
+          "automation.in_use"
+        ],
+        "any_of": [
+          "automation.trace_hint"
+        ],
+        "notes": "3 分条件 + 关联线索"
+      },
+      "5": {
+        "fact_classes": [
+          "automation.traceable"
+        ],
+        "notes": "样品 ID/仪器/回传/责任可追溯"
+      }
+    },
+    "willingness": {
+      "0": {
+        "fact_classes": [
+          "willingness.rebuttal_cancelled"
+        ],
+        "requires_rebuttal": true,
+        "notes": "本机会已取消"
+      },
+      "1": {
+        "fact_classes": [
+          "willingness.generic_news"
+        ],
+        "notes": "新闻/荣誉/规划"
+      },
+      "2": {
+        "fact_classes": [
+          "willingness.partial_intent"
+        ],
+        "notes": "部分意向"
+      },
+      "3": {
+        "fact_classes": [
+          "willingness.owned_task"
+        ],
+        "notes": "归属清楚的建设或改造任务"
+      },
+      "4": {
+        "fact_classes": [
+          "willingness.owned_task"
+        ],
+        "any_of": [
+          "willingness.timeline_hint"
+        ],
+        "notes": "3 分条件 + 时间窗"
+      },
+      "5": {
+        "fact_classes": [
+          "willingness.formal_active"
+        ],
+        "notes": "有效正式征集/建设文件"
+      }
+    },
+    "integration": {
+      "0": {
+        "fact_classes": [
+          "integration.rebuttal_conflict"
+        ],
+        "requires_rebuttal": true,
+        "notes": "载具/权限/接口冲突"
+      },
+      "1": {
+        "fact_classes": [
+          "integration.generic"
+        ],
+        "notes": "通用能力匹配"
+      },
+      "2": {
+        "fact_classes": [
+          "integration.partial"
+        ],
+        "notes": "部分客户侧资料"
+      },
+      "3": {
+        "fact_classes": [
+          "integration.customer_side_evidence"
+        ],
+        "device_table_level": 3,
+        "notes": "客户侧证据可界定单步试点"
+      },
+      "4": {
+        "fact_classes": [
+          "integration.customer_side_evidence"
+        ],
+        "any_of": [
+          "integration.both_sides_docs"
+        ],
+        "device_table_level": 4,
+        "notes": "须绑定设备表版本/行号/双方接口"
+      },
+      "5": {
+        "fact_classes": [
+          "integration.joint_validation"
+        ],
+        "device_table_level": 5,
+        "notes": "须有联合验证记录"
+      }
+    },
+    "compliance": {
+      "0": {
+        "fact_classes": [
+          "compliance.rebuttal_blocked"
+        ],
+        "requires_rebuttal": true,
+        "notes": "已核实且不可化解禁项"
+      },
+      "1": {
+        "fact_classes": [
+          "compliance.generic"
+        ],
+        "notes": "通用合规表述"
+      },
+      "2": {
+        "fact_classes": [
+          "compliance.partial"
+        ],
+        "notes": "部分权限/部署信息"
+      },
+      "3": {
+        "fact_classes": [
+          "compliance.reviewable"
+        ],
+        "notes": "边界可审查"
+      },
+      "4": {
+        "fact_classes": [
+          "compliance.reviewable"
+        ],
+        "any_of": [
+          "compliance.control_hint"
+        ],
+        "notes": "3 分条件 + 具体控制证据"
+      },
+      "5": {
+        "fact_classes": [
+          "compliance.controls_evidenced"
+        ],
+        "notes": "权限/留存/审计/部署/责任齐全"
+      }
+    }
+  }
+}

@@ -1,0 +1,539 @@
+"""Chainlit browser entry point for the local MCA research workflow."""
+
+import asyncio
+import ipaddress
+import logging
+import os
+import re
+import secrets
+import tempfile
+import time
+from collections.abc import Callable
+from datetime import timedelta, timezone
+from pathlib import Path
+from urllib.parse import quote
+from uuid import uuid4
+
+import chainlit as cl
+from chainlit.auth import get_current_user
+from chainlit.config import config
+from chainlit.context import context
+from chainlit.data import get_data_layer
+from chainlit.server import app as server, sio
+from chainlit.types import ThreadDict
+from chainlit.user import PersistedUser
+from fastapi import Depends, HTTPException
+from pydantic import BaseModel, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.requests import Request
+from starlette.responses import PlainTextResponse, Response
+
+from mca_harness import app, util
+from mca_harness.chainlit_conversation_evidence import answer_followup, compare_research_runs
+from mca_harness.chainlit_conversation_index import load_conversation_index
+from mca_harness.chainlit_conversation_input import EvaluationTurn, FollowupTurn, ResearchInput, parse_turn
+from mca_harness.chainlit_history_import import browser_report_markdown, import_run_history
+from mca_harness.chainlit_history_store import LocalHistoryDataLayer
+from mca_harness.chainlit_history_title_backfill import backfill_research_subjects, read_research_subject
+from mca_harness.chainlit_progress import ProgressLog
+from mca_harness.env import load_dotenv
+from mca_harness.errors import InputError
+from mca_harness.events import EventBus
+from mca_harness.run_lock import lock_run_dir
+from mca_harness.runtime.async_runtime import CancellationToken, RunCancelled
+
+load_dotenv()
+server.add_middleware(TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1"])
+# Chainlit delegates HTTP CORS to FastAPI. Apply the same origins to the socket.
+if config.run.port is not None:
+    scheme = "https" if config.run.ssl_cert else "http"
+    for host in ("localhost", "127.0.0.1"):
+        origin = f"{scheme}://{host}:{config.run.port}"
+        if origin not in config.project.allow_origins:
+            config.project.allow_origins.append(origin)
+sio.eio.cors_allowed_origins = config.project.allow_origins
+SOCKET_ORIGINS = " ".join(
+    origin.replace("https://", "wss://", 1).replace("http://", "ws://", 1)
+    for origin in config.project.allow_origins
+)
+LOCAL_PAGE_POLICY = (
+    "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; "
+    f"connect-src 'self' {SOCKET_ORIGINS}"
+)
+
+LOGGER = logging.getLogger(__name__)
+PROFILE_NAMES = {"live": "公开来源检索", "offline": "离线回放"}
+FROZEN_COMMAND = "冻结对照"
+LOCAL_USER = cl.User(identifier="mca-local", display_name="本机工作区")
+_active_research: dict[str, tuple[CancellationToken, asyncio.Task]] = {}
+_history_import_lock = asyncio.Lock()
+_history_refresh_at = 0.0
+
+
+def _history_dir() -> Path:
+    override = os.environ.get("MCA_CHAT_HISTORY_DIR")
+    return Path(override) if override else app.runs_root() / ".chat-history"
+
+
+def _configure_auth_secret(directory: Path) -> None:
+    if os.environ.get("CHAINLIT_AUTH_SECRET"):
+        return
+    directory.mkdir(parents=True, exist_ok=True)
+    key_path = directory / "auth.key"
+    if not key_path.exists():
+        # Publish a complete key atomically so two local server instances agree.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="ascii", dir=directory, delete=False) as key_file:
+            temporary = Path(key_file.name)
+            key_file.write(secrets.token_urlsafe(48))
+        try:
+            os.link(temporary, key_path)
+        except FileExistsError:
+            pass
+        finally:
+            temporary.unlink(missing_ok=True)
+    os.environ["CHAINLIT_AUTH_SECRET"] = key_path.read_text(encoding="ascii").strip()
+
+
+# The CLI checks the signing key as soon as the entry module has loaded.
+_configure_auth_secret(_history_dir())
+
+
+@server.middleware("http")
+async def local_page_resources(request: Request, call_next):
+    if request.client is None or not _is_loopback(request.client.host):
+        return PlainTextResponse("此服务仅接受本机访问。", status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        same_origin = f"{request.url.scheme}://{request.url.netloc}"
+        if (origin is not None and origin != same_origin) or request.headers.get("sec-fetch-site") in (
+            "same-site", "cross-site",
+        ):
+            return PlainTextResponse("此请求必须由本机研究界面发起。", status_code=403)
+    if request.url.path.endswith("/project/threads") and time.monotonic() >= _history_refresh_at:
+        await restore_run_history()
+    response = await call_next(request)
+    if response.headers.get("content-type", "").startswith("text/html"):
+        # Use the packaged frontend and system fonts when no network is available.
+        response.headers["Content-Security-Policy"] = LOCAL_PAGE_POLICY
+    return response
+
+
+def _is_loopback(host: str) -> bool:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+def _frozen_input(message: cl.Message) -> Path | None:
+    fields = [part.strip() for part in re.split(r"[|｜]", message.content)]
+    if fields[0] != FROZEN_COMMAND:
+        return None
+    if message.elements or len(fields) != 2 or not fields[1] or not fields[1].isprintable():
+        raise InputError("请输入「冻结对照 | runs/archive/批次目录」，使用已保存的运行账本做新旧版对照。")
+
+    root = app.runs_root().resolve()
+    path = Path(fields[1])
+    if not path.is_absolute():
+        if path.parts and path.parts[0].casefold() in {"runs", root.name.casefold()}:
+            path = Path(*path.parts[1:])
+        path = root / path
+    try:
+        if path.is_relative_to(root) and (directory := path.resolve()).is_relative_to(root):
+            ledger = (directory / "ledger.sqlite").resolve()
+            if ledger.is_relative_to(root) and ledger.is_file():
+                return directory
+    except (OSError, RuntimeError):
+        pass
+    raise InputError("请指定项目运行目录内含 ledger.sqlite 的批次目录。")
+
+
+def _research(request: ResearchInput, offline: bool, token: CancellationToken,
+              progress: ProgressLog, on_run_created: Callable[[str], None],
+              on_run_evaluated: Callable[[Path, str], None]) -> tuple[Path, Path, bool]:
+    token.check()
+    now = util.utc_now().astimezone(timezone(timedelta(hours=8)))
+    run_id = f"R-WEB-{now:%Y%m%d-%H%M%S}-{uuid4().hex[:8]}"
+    run = app.create_run(
+        text=request.text, track=request.track, cutoff=now.date().isoformat(),
+        run_id=run_id,
+        run_name=f"{request.name[:48]}-{now:%Y%m%d-%H%M%S}",
+    )
+    on_run_created(run_id)
+    if not run["opportunities"]:
+        raise InputError("没有识别出可评估的对象，请核对姓名、单位或企业全称。")
+
+    bus = EventBus()
+    bus.subscribe(progress.on_event)
+    try:
+        with lock_run_dir(run["run_dir"]):
+            token.check()
+            result = app.run_batch(
+                run["run_dir"], offline=offline, use_react=False if offline else None,
+                stream_model=not offline, event_bus=bus, cancel_token=token,
+            )
+            if result.get("cancelled"):
+                raise RunCancelled(token.reason)
+            on_run_evaluated(Path(run["run_dir"]), run_id)
+            token.check()
+            progress.reporting()
+            publication = app.generate_reports(run["run_dir"], cancel_token=token)
+    finally:
+        bus.close()
+
+    files = publication["files"]
+    return Path(files["summary"]), Path(files["report"]), bool(result.get("failed_opportunities"))
+
+
+def _browser_markdown(path: Path, *, brief: bool = False) -> str:
+    return browser_report_markdown(path.read_text(encoding="utf-8"), brief=brief)
+
+
+async def _refresh_stages(log: ProgressLog, parent: cl.Step, steps: dict[int, cl.Step],
+                          *, running: bool = True) -> None:
+    stages = log.changes(running=running)
+    if not stages:
+        return
+    now = util.utc_now_iso()
+    if parent.end is None:
+        parent.end = now
+        await parent.update()
+    for stage in stages:
+        end = None if stage.active else now
+        if (step := steps.get(stage.key)) is None:
+            step = cl.Step(name=stage.title, type="tool", parent_id=parent.id, default_open=True, show_input=False)
+            step.start = now
+            step.end = end
+            step.output = stage.content
+            steps[stage.key] = await step.send()
+        elif (step.name, step.output, step.end is None) != (stage.title, stage.content, stage.active):
+            step.name = stage.title
+            step.output = stage.content
+            step.end = end if stage.active or step.end is None else step.end
+            await step.update()
+
+
+async def _show_run(request: ResearchInput, offline: bool, token: CancellationToken) -> None:
+    loop = asyncio.get_running_loop()
+    session = context.session
+    store = get_data_layer()
+
+    def link_run(run_id: str) -> None:
+        if store is None or not isinstance(session.user, PersistedUser):
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                store.link_research_run(session.thread_id, session.user.id, run_id), loop,
+            )
+            future.result(timeout=10)
+        except Exception:
+            LOGGER.exception("Could not associate the run with its saved chat")
+
+    def update_title(run_dir: Path, run_id: str) -> None:
+        if store is None or not isinstance(session.user, PersistedUser):
+            return
+        try:
+            subject = read_research_subject(run_dir, run_id)
+            if subject is None:
+                return
+
+            async def update() -> None:
+                if await store.record_research_subject(session.thread_id, session.user.id, run_id, subject):
+                    await cl.send_window_message({"type": "mca:thread-title-updated", "threadId": session.thread_id})
+
+            asyncio.run_coroutine_threadsafe(update(), loop).result(timeout=10)
+        except Exception:
+            LOGGER.exception("Could not update the conversation title")
+
+    log = ProgressLog()
+    steps: dict[int, cl.Step] = {}
+    result = None
+    subject_name = util.public_event_text(request.name, limit=90)
+    async with cl.Step(name=f"运行过程 · {subject_name}", type="tool", default_open=True, show_input=False) as progress:
+        worker = asyncio.create_task(asyncio.to_thread(_research, request, offline, token, log, link_run, update_title))
+        try:
+            while not worker.done():
+                await asyncio.wait({worker}, timeout=0.3)
+                await _refresh_stages(log, progress, steps, running=not worker.done())
+            summary_path, report_path, partial = worker.result()
+            summary, detail = await asyncio.gather(
+                asyncio.to_thread(_browser_markdown, summary_path, brief=True),
+                asyncio.to_thread(_browser_markdown, report_path),
+            )
+            notices = []
+            if offline:
+                notices.append("**离线回放** · 以下评估使用项目内的测试资料。")
+            if partial:
+                notices.append("该对象有部分机会未完成，请查看详细报告。")
+            result = (
+                cl.Message(
+                    content="\n\n".join([*notices, summary]),
+                    elements=[cl.File(name="简洁版评估.md", path=str(summary_path), mime="text/markdown")],
+                ),
+                cl.Message(
+                    content="**详细版报告**\n\n阅读详细报告正文",
+                    elements=[
+                        cl.Text(name="阅读详细报告正文", content=detail, display="page"),
+                        cl.File(name="详细评估.md", path=str(report_path), mime="text/markdown"),
+                    ],
+                ),
+            )
+        except RunCancelled:
+            progress.output = "已停止评估。已经写入的批次记录仍保存在本地。"
+        except InputError as error:
+            progress.output = util.public_event_text(error.message)
+        except Exception:
+            LOGGER.exception("Chainlit research or report delivery failed")
+            progress.is_error = True
+            progress.output = "评估或报告传送未完成。可在本机服务日志查看原因。"
+        finally:
+            if not worker.done():
+                token.cancel("网页进度已中断")
+            await _refresh_stages(log, progress, steps, running=False)
+            # The root stops spinning when child stages start. Collapse it only on publication.
+            progress.auto_collapse = result is not None
+    if result is not None:
+        for message in result:
+            await message.send()
+
+
+async def _show_frozen_comparison(archive_dir: Path, token: CancellationToken) -> None:
+    loop = asyncio.get_running_loop()
+    updates: asyncio.Queue[tuple[str, str, str]] = asyncio.Queue()
+
+    def publish(title: str, detail: str) -> None:
+        loop.call_soon_threadsafe(updates.put_nowait, (title, detail, util.utc_now_iso()))
+
+    def run_comparison() -> dict:
+        from mca_harness.frozen_read_comparison import run_frozen_read_comparison
+
+        return run_frozen_read_comparison(archive_dir, progress=publish, cancel_token=token)
+
+    async def show_updates(parent: cl.Step) -> None:
+        while not updates.empty():
+            title, detail, timestamp = updates.get_nowait()
+            if parent.end is None:
+                parent.end = timestamp
+                await parent.update()
+            step = cl.Step(name=title, type="tool", parent_id=parent.id, show_input=False)
+            step.start = step.end = timestamp
+            step.output = detail
+            await step.send()
+
+    message = None
+    async with cl.Step(name="冻结原件对照过程", type="tool", default_open=True, show_input=False) as progress:
+        worker = asyncio.create_task(asyncio.to_thread(run_comparison))
+        try:
+            while not worker.done():
+                await asyncio.wait({worker}, timeout=0.3)
+                await show_updates(progress)
+            result = worker.result()
+            report = Path(result["report_md"])
+            analysis = Path(result["analysis_json"])
+            detail = await asyncio.to_thread(report.read_text, encoding="utf-8")
+            token.check()
+            if not analysis.is_file():
+                raise FileNotFoundError(analysis)
+            message = cl.Message(
+                content=("**冻结原件对照已完成**\n\n在上方可展开各步骤，在下方查阅证据入账、七维覆盖和关键缺口的变化。"
+                         "\n\n阅读详细报告正文"),
+                elements=[
+                    cl.Text(name="阅读详细报告正文", content=detail, display="page"),
+                    cl.File(name="冻结原件对照报告.md", path=str(report), mime="text/markdown"),
+                    cl.File(name="冻结原件对照数据.json", path=str(analysis), mime="application/json"),
+                ],
+            )
+        except RunCancelled:
+            progress.output = "已停止冻结对照。可以展开已结束的步骤。"
+        except InputError as error:
+            progress.output = util.public_event_text(error.message)
+            progress.is_error = True
+        except Exception:
+            LOGGER.exception("Chainlit frozen comparison or report delivery failed")
+            progress.output = "冻结对照未完成。可以展开已记录的步骤，具体错误保存在本机服务日志中。"
+            progress.is_error = True
+        finally:
+            if not worker.done():
+                token.cancel("网页进度已中断")
+            await show_updates(progress)
+    if message is not None:
+        await message.send()
+
+
+@cl.data_layer
+def conversation_data_layer() -> LocalHistoryDataLayer:
+    return LocalHistoryDataLayer(_history_dir() / "chat.sqlite")
+
+
+@cl.header_auth_callback
+async def local_workspace_user(_headers):
+    # The HTTP middleware confines this built-in sign-in to the local origin.
+    return LOCAL_USER
+
+
+@cl.on_app_startup
+async def restore_run_history() -> None:
+    global _history_refresh_at
+    async with _history_import_lock:
+        if time.monotonic() < _history_refresh_at:
+            return
+        try:
+            store = get_data_layer()
+            user = await store.create_user(LOCAL_USER)
+            root = app.runs_root()
+            count = await import_run_history(store, root, user.id)
+            if count:
+                LOGGER.info("Imported %d completed runs into the chat history", count)
+            backfilled = await backfill_research_subjects(store, root, user.id)
+            if backfilled:
+                LOGGER.info("Backfilled sidebar subjects from %d local ledgers", backfilled)
+        except Exception:
+            LOGGER.exception("Could not refresh local chat history")
+        finally:
+            _history_refresh_at = time.monotonic() + 30
+
+
+@cl.on_chat_resume
+async def restore_conversation(_thread: ThreadDict) -> None:
+    # Chainlit restores the persisted messages, steps, attachments, and profile.
+    pass
+
+
+@server.get("/mca-history/status", include_in_schema=False)
+async def local_service_status() -> dict[str, str]:
+    return {"service": "mca-research-chat"}
+
+
+@server.get("/mca-history/file/{thread_id}/{element_id}", include_in_schema=False)
+async def history_attachment(thread_id: str, element_id: str, user=Depends(get_current_user)) -> Response:
+    store = get_data_layer()
+    if not user or await store.get_thread_author(thread_id) != user.identifier:
+        raise HTTPException(status_code=404)
+    attachment = await store.get_attachment(thread_id, element_id)
+    if attachment is None:
+        raise HTTPException(status_code=404)
+    content, mime, name = attachment
+    return Response(content, media_type=mime, headers={
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(name, safe='')}",
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+class ThreadLabelsRequest(BaseModel):
+    thread_ids: list[str] = Field(min_length=1, max_length=150)
+
+
+@server.post("/mca-history/thread-labels", include_in_schema=False)
+async def history_thread_labels(payload: ThreadLabelsRequest, user=Depends(get_current_user)) -> dict[str, dict[str, str]]:
+    if not isinstance(user, PersistedUser):
+        raise HTTPException(status_code=401)
+    store = get_data_layer()
+    return await store.get_thread_labels(user.id, payload.thread_ids)
+
+
+# Put the local routes before Chainlit's existing SPA catch-all.
+local_routes = server.routes[-3:]
+del server.routes[-3:]
+server.routes[:0] = local_routes
+
+
+@cl.set_chat_profiles
+async def research_profiles(current_user: cl.User | None) -> list[cl.ChatProfile]:
+    return [
+        cl.ChatProfile(name="live", display_name=PROFILE_NAMES["live"],
+                       markdown_description="从配置的公开来源检索并生成评估报告。"),
+        cl.ChatProfile(name="offline", display_name=PROFILE_NAMES["offline"],
+                       markdown_description="研究使用本地测试资料，详细报告由智谱 API 撰写。"),
+    ]
+
+
+@cl.set_starters
+async def research_starters() -> list[cl.Starter]:
+    return [
+        cl.Starter(label="学者示例 · 姓名和单位",
+                   message="A. Cooper | University of Liverpool | 自主合成"),
+        cl.Starter(label="企业示例 · 企业全称",
+                   message="万华化学集团股份有限公司 | 聚氨酯 | 600309"),
+        cl.Starter(label="冻结原件对照 · 使用方法", message=FROZEN_COMMAND),
+    ]
+
+
+async def _process_turn(message: cl.Message, token: CancellationToken) -> None:
+    session = context.session
+    await cl.send_window_message({"type": "mca:current-thread", "threadId": session.thread_id})
+    try:
+        token.check()
+        if message.elements:
+            raise InputError("请直接在输入框中填写评估对象或指令。")
+        if (archive_dir := _frozen_input(message)) is not None:
+            await _show_frozen_comparison(archive_dir, token)
+            return
+
+        turn = parse_turn(message.content)
+        if isinstance(turn, EvaluationTurn):
+            offline = cl.user_session.get("chat_profile") == "offline"
+            for target in turn.targets:
+                if token.cancelled:
+                    break
+                await _show_run(target, offline, token)
+            return
+
+        store = get_data_layer()
+        if store is None or not isinstance(session.user, PersistedUser):
+            raise InputError("无法读取当前会话的本地评估记录。")
+        run_ids = await store.list_thread_research_run_ids(session.thread_id, session.user.id)
+        index = await asyncio.to_thread(load_conversation_index, app.runs_root(), run_ids)
+        token.check()
+        if isinstance(turn, FollowupTurn):
+            run = index.resolve(turn.target)
+            answer = await asyncio.to_thread(answer_followup, run.run_dir, run.run_id, turn.question)
+        else:
+            runs = [index.resolve(target) for target in turn.targets]
+            if len({run.run_id for run in runs}) != len(runs):
+                raise InputError("请选择至少两个不同的评估对象进行对比。")
+            answer = await asyncio.to_thread(compare_research_runs, [(run.run_dir, run.run_id) for run in runs])
+        token.check()
+        await cl.Message(content=answer).send()
+    except RunCancelled:
+        return
+    except InputError as error:
+        await cl.Message(content=error.message).send()
+    except Exception:
+        LOGGER.exception("Chainlit conversation turn failed")
+        await cl.Message(content="本次请求未能完成。可在本机服务日志查看原因。").send()
+
+
+@cl.on_message
+async def research(message: cl.Message) -> None:
+    thread_id = context.session.thread_id
+    active = _active_research.get(thread_id)
+    if active and not active[1].done():
+        await cl.Message(content="当前会话已有任务在运行。请等本次任务结束后再提交。").send()
+        return
+    token = CancellationToken()
+    # Reserve the conversation before the first await, including the browser announcement.
+    task = asyncio.create_task(_process_turn(message, token))
+    _active_research[thread_id] = (token, task)
+
+    def forget_work(completed: asyncio.Task) -> None:
+        if _active_research.get(thread_id) == (token, completed):
+            _active_research.pop(thread_id)
+
+    task.add_done_callback(forget_work)
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        token.cancel("浏览器会话停止")
+        raise
+
+
+@cl.on_stop
+async def stop() -> None:
+    active = _active_research.get(context.session.thread_id)
+    if active and not active[1].done():
+        active[0].cancel("浏览器请求停止")

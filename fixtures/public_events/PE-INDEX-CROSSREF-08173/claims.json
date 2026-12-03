@@ -1,0 +1,23 @@
+{
+  "event_id": "PE-INDEX-CROSSREF-08173",
+  "annotated_at": "2026-11-25",
+  "annotation_method": "offline_replay_reading",
+  "note": "候选事实由离线回放阅读步骤标注；核验器仍会逐项检查原文、主体、时间窗与独立性。",
+  "claims": [
+    {
+      "judgment_key": "DIR-MENTION",
+      "dimension": "direction",
+      "fact": "Crossref 元数据记录显示同一 DOI、标题、期刊与出版社；与 OpenAlex 记录同源。",
+      "quote": "Autonomous mobile robots for exploratory synthetic chemistry",
+      "locator": "p1",
+      "proposed_anchor": 1,
+      "applicable_unit": "University of Liverpool",
+      "claim_scope": "unit",
+      "fact_class": "direction.mention",
+      "support": "support",
+      "device_row": null,
+      "device_version": null,
+      "notes": "索引入口：与 OpenAlex 记录同源。"
+    }
+  ]
+}

@@ -1,0 +1,610 @@
+"""Context assembly and budget enforcement for model-backed planning/reading.
+
+The harness keeps the full evidence ledger; the model only ever receives a
+budgeted, provenance-preserving projection of that state.  This module is the
+single place that decides *what* is sent to a model and how it is trimmed:
+
+* no conversational history is compressed (this product is single-turn);
+* long tool observations / documents are selected and clipped, never rewritten;
+* every document / claim reference keeps its ledger id so the host can
+  re-validate quotes against the stored original;
+* clipping is deterministic and explicitly marked.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Iterable, Mapping, Sequence
+
+from ..domain import AccessLevel, Claim, ClaimStatus, DocumentVersion, ObservationItem, ToolObservation
+from ..runtime.context import PlanningContext, ReadingContext
+from .reading_passages import Passage, index_passages, rank_passages, select_passages
+
+TRUNCATION_MARKER = "\n…[上下文已裁剪]"
+
+
+def estimate_tokens(text: str) -> int:
+    """Cheap, dependency-free token estimate (CJK ~1 token/char; ASCII ~4:1)."""
+    if not text:
+        return 0
+    ascii_chars = sum(1 for char in text if ord(char) < 128)
+    other_chars = len(text) - ascii_chars
+    return max(1, other_chars + (ascii_chars + 3) // 4)
+
+
+def clip_text(text: str, max_chars: int) -> tuple[str, bool]:
+    raw = str(text or "")
+    limit = max(0, int(max_chars))
+    if limit <= 0:
+        return "", bool(raw)
+    if len(raw) <= limit:
+        return raw, False
+    if limit <= len(TRUNCATION_MARKER):
+        return raw[:limit], True
+    head = max(1, limit - len(TRUNCATION_MARKER))
+    return raw[:head] + TRUNCATION_MARKER, True
+
+
+def _clip(text: Any, limit: int) -> str:
+    return clip_text(str(text or ""), limit)[0]
+
+
+@dataclass(frozen=True)
+class ContextBudget:
+    max_chars: int = 24000
+    max_documents: int = 12
+    max_document_chars: int = 4000
+    max_observations: int = 8
+    max_observation_chars: int = 800
+    max_known_facts: int = 20
+    max_gap_items: int = 8
+    max_claim_quote_chars: int = 240
+
+    @classmethod
+    def from_config(cls, config: Any) -> "ContextBudget":
+        raw = {}
+        try:
+            raw = dict(config.thresholds.get("context", {}) or {})
+        except Exception:
+            raw = {}
+        defaults = cls()
+        return cls(
+            max_chars=int(raw.get("max_chars", defaults.max_chars)),
+            max_documents=int(raw.get("max_documents", defaults.max_documents)),
+            max_document_chars=int(raw.get("max_document_chars", defaults.max_document_chars)),
+            max_observations=int(raw.get("max_observations", defaults.max_observations)),
+            max_observation_chars=int(raw.get("max_observation_chars", defaults.max_observation_chars)),
+            max_known_facts=int(raw.get("max_known_facts", defaults.max_known_facts)),
+            max_gap_items=int(raw.get("max_gap_items", defaults.max_gap_items)),
+            max_claim_quote_chars=int(raw.get("max_claim_quote_chars",
+                                               defaults.max_claim_quote_chars)),
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "max_chars": self.max_chars,
+            "max_documents": self.max_documents,
+            "max_document_chars": self.max_document_chars,
+            "max_observations": self.max_observations,
+            "max_observation_chars": self.max_observation_chars,
+            "max_known_facts": self.max_known_facts,
+            "max_gap_items": self.max_gap_items,
+        }
+
+
+def _accepted_claims(claims: Sequence[Claim]) -> list[Claim]:
+    return [c for c in claims or () if c.status is ClaimStatus.ACCEPTED]
+
+
+def _observation_digest(observation: ToolObservation, budget: ContextBudget) -> dict:
+    items = list(observation.items or ())
+    titles = [_clip(item.title, 120) for item in items[:3]]
+    return {
+        "observation_id": observation.observation_id,
+        "task_id": observation.task_id,
+        "tool": observation.tool,
+        "status": observation.status.value,
+        "item_count": len(items),
+        "document_ids": list(observation.document_ids or ()),
+        "per_source": {
+            str(source): {
+                "status": str((status or {}).get("status", "")),
+                "count": int((status or {}).get("count", 0) or 0),
+                "error": _clip((status or {}).get("error", ""), 160),
+            }
+            for source, status in (observation.per_source or {}).items()
+        },
+        "titles": titles,
+        "error": _clip(observation.error, budget.max_observation_chars // 2),
+        "stop_reason": observation.stop_reason,
+    }
+
+
+def _known_fact_digest(claim: Claim, budget: ContextBudget) -> dict:
+    return {
+        "claim_id": claim.claim_id,
+        "judgment_key": claim.judgment_key,
+        "dimension": claim.dimension.value,
+        "fact": _clip(claim.fact, budget.max_observation_chars),
+        "quote": _clip(claim.quote, budget.max_claim_quote_chars),
+        "document_id": claim.document_id,
+        "confidence": claim.confidence.value,
+        "fact_class": claim.fact_class,
+    }
+
+
+def _trim_payload(payload: dict, budget: ContextBudget) -> tuple[dict, dict]:
+    """Trim optional lists until the serialized payload fits the character budget."""
+    import json
+
+    omitted = {"observations": 0, "known_facts": 0, "gaps": 0, "cards": 0}
+    for key, keep in (("recent_observations", 0), ("known_facts", 0), ("research_review", 1),
+                      ("comparison_followups", 0), ("pending_originals", 1), ("gaps", 1),
+                      ("available_cards", 1), ("research_review", 0), ("pending_originals", 0),
+                      ("gaps", 0), ("available_cards", 0)):
+        seq = payload.get(key)
+        if not isinstance(seq, list):
+            continue
+        while len(seq) > keep and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+            seq.pop()
+            omitted[key] = omitted.get(key, 0) + 1
+    # still too large: clip long fields in place
+    while len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+        changed = False
+        for key in ("known_facts", "recent_observations", "gaps"):
+            seq = payload.get(key)
+            if not isinstance(seq, list):
+                continue
+            for item in seq:
+                if not isinstance(item, dict):
+                    continue
+                for field_name in ("fact", "quote", "description", "error"):
+                    value = item.get(field_name)
+                    if isinstance(value, str) and len(value) > 40:
+                        item[field_name] = value[: max(20, len(value) // 2)] + "…"
+                        changed = True
+                        break
+                if changed:
+                    break
+            if changed:
+                break
+        if not changed:
+            break
+    return payload, omitted
+
+
+def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = None) -> dict:
+    """Build the bounded planning payload sent to a model-backed planner."""
+    budget = budget or ContextBudget()
+    entity = ctx.entity
+    opportunity = ctx.opportunity
+    accepted = _accepted_claims(ctx.claims)
+    today = ctx.run.cutoff_date or ""
+    payload: dict[str, Any] = {
+        "task": "继续一次单轮研究：根据缺口选择下一批受控动作，或结束并说明原因。",
+        "run": {"run_id": ctx.run.run_id, "cutoff_date": today,
+                "material_scope": list(ctx.run.material_scope or ())},
+        "stage": ctx.stage,
+        "round_index": ctx.round_index,
+        "entity": {
+            "entity_id": entity.entity_id,
+            "name": entity.canonical_name,
+            "unit": entity.primary_unit,
+            "group": entity.group_name,
+            "track": entity.track.value,
+            "identity_status": entity.identity_status,
+            "material_direction": entity.material_direction,
+            "title": entity.title_label,
+        },
+        "opportunity": {
+            "opportunity_id": opportunity.opportunity_id,
+            "execution_unit": opportunity.execution_unit,
+            "site": opportunity.site,
+            "site_title": opportunity.title if opportunity.origin_document_id else "",
+            "unit_aliases": list(opportunity.unit_aliases),
+            "experiment_stage": opportunity.experiment_stage,
+            "opportunity_type": opportunity.opportunity_type,
+            "buyer": opportunity.buyer,
+            "project_ref": opportunity.project_ref,
+            "window_status": opportunity.window_status.value,
+            "window_deadline": opportunity.window_deadline,
+            "stage": opportunity.stage,
+        },
+        "budget": ctx.budget.to_dict(),
+        "tried_cards": list(ctx.tried_cards),
+        "tried_tools": list(ctx.tried_tools),
+        "gaps": [
+            {
+                "reason_code": gap.reason_code,
+                "dimension": getattr(getattr(gap, "dimension", None), "value",
+                                     str(getattr(gap, "dimension", "") or "")),
+                "priority": gap.priority,
+                "description": _clip(gap.description, 240),
+                "suggested_cards": list(gap.suggested_cards or ()),
+            }
+            for gap in ctx.gaps[: budget.max_gap_items]
+        ],
+        "available_cards": [
+            {
+                "card_id": card.card_id,
+                "task": card.task,
+                "tool": (card.tool if isinstance(getattr(card, "tool", None), str) else ""),
+                "sources": list(card.source_ids or ()),
+                "target_gap": card.target_gap,
+                "expected_facts": list(card.expected_facts or ())[:4],
+            }
+            for card in ctx.available_cards
+        ],
+        "known_facts": [
+            _known_fact_digest(claim, budget)
+            for claim in accepted[-budget.max_known_facts:]
+        ],
+        "recent_observations": [
+            _observation_digest(observation, budget)
+            for observation in list(ctx.observations or ())[-budget.max_observations:]
+        ],
+        **({"experiment_review": {
+            **ctx.experiment_review,
+            "decision_rule": ("围绕同一篇论文、样品形态和执行方比较待核环节。"
+                              "工具成功只说明有返回。平台制度和同批次线索仍需原件验证。"
+                              "若未核实，结合下一入口与其余缺口决定继续补查或提出现场核验问题。"),
+        }} if ctx.experiment_review else {}),
+        "card_state": [
+            {
+                "card_id": state.get("card_id"),
+                "attempts": state.get("attempts"),
+                "attempts_max": state.get("attempts_max"),
+                "usable": state.get("usable"),
+                "last_status": state.get("last_status"),
+                "last_stop_reason": state.get("last_stop_reason"),
+                "last_query": state.get("last_query"),
+                "last_sources": list(state.get("last_sources") or ()),
+                "retry": state.get("retry"),
+                "hint": state.get("hint"),
+            }
+            for state in (ctx.card_states or ())
+            if state.get("retry") or state.get("attempts")
+        ],
+        "evidence_counts": {
+            "accepted_claims": len(accepted),
+            "documents": len(ctx.documents),
+            "conflicts": sum(1 for c in ctx.claims if c.status is ClaimStatus.CONFLICT),
+        },
+        "instructions": (
+            "只输出结构化动作 JSON；不得编造事实或引用不存在的证据；"
+            "工具错误/空结果应换来源、换卡，或按 card_state 的重试口径重试一次，而不是停止整批；"
+            "无进展时 finish 并说明停止原因。"
+        ),
+    }
+    if ctx.research_review:
+        payload["research_review"] = list(ctx.research_review)
+    if ctx.pending_originals:
+        payload["pending_originals"] = list(ctx.pending_originals)
+    if ctx.comparison_followups:
+        payload["comparison_followups"] = list(ctx.comparison_followups)
+    payload, omitted = _trim_payload(payload, budget)
+    navigation = {}
+    for observation in reversed(ctx.observations[-max(1, budget.max_observations):]):
+        for lead in observation.actual_params.get("relevance_rejected", ()):
+            if not isinstance(lead, Mapping) or lead.get("reason") != "issuer_alias_navigation_only":
+                continue
+            query = _clip(lead.get("official_query"), 160)
+            if query and len(navigation) < 3:
+                navigation.setdefault(query, {"query": query, "observation_id": observation.observation_id})
+    if navigation:
+        payload["issuer_original_lookups"] = list(navigation.values())
+        payload["instructions"] += "issuer_original_lookups 仅用于定位同代码官方披露，媒体线索不可当作事实。"
+        while payload["issuer_original_lookups"] and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+            payload["issuer_original_lookups"].pop()
+        if not payload["issuer_original_lookups"]:
+            payload.pop("issuer_original_lookups")
+    article_leads = _article_leads(ctx, budget)
+    if article_leads:
+        payload["article_leads"] = article_leads
+        payload["instructions"] += "article_leads 可用于构造定向查询或选择回读材料，仅作补证线索。"
+        while article_leads and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+            article_leads.pop()
+        if not article_leads:
+            payload.pop("article_leads")
+    pending_fields = []
+    seen_fields = set()
+    for observation in reversed(ctx.observations):
+        for field in observation.article_reading.get("missing_fields", ()):
+            key = (field.get("document_id"), field.get("field"))
+            if key in seen_fields or key[0] not in observation.document_ids or not key[1]:
+                continue
+            seen_fields.add(key)
+            pending_fields.append({"document_id": key[0], "field": _clip(key[1], 80),
+                                   "reason": _clip(field.get("reason"), 160)})
+            if len(pending_fields) >= 6:
+                break
+        if len(pending_fields) >= 6:
+            break
+    if pending_fields:
+        payload["unresolved_document_fields"] = pending_fields
+        while pending_fields and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+            pending_fields.pop()
+        if not pending_fields:
+            payload.pop("unresolved_document_fields")
+    payload["context_meta"] = {
+        "budget": budget.to_dict(),
+        "estimated_tokens": estimate_tokens(__import__("json").dumps(payload, ensure_ascii=False)),
+        "omitted": omitted,
+    }
+    return payload
+
+
+def _article_leads(ctx: PlanningContext, budget: ContextBudget) -> list[dict]:
+    document_ids = {document.document_id for document in ctx.documents}
+    seen = set()
+    leads = []
+    for observation in reversed(ctx.observations[-max(1, budget.max_observations):]):
+        reading = getattr(observation, "article_reading", {}) or {}
+        for lead in reading.get("leads", ()):
+            if not isinstance(lead, Mapping):
+                continue
+            document_id = str(lead.get("document_id") or "")
+            kind = str(lead.get("kind") or "")
+            value = str(lead.get("value") or "")
+            key = (document_id, kind, value)
+            if document_id not in document_ids or not kind or not value or len(value) > 600 or key in seen:
+                continue
+            seen.add(key)
+            leads.append({"document_id": document_id, "kind": kind[:60], "value": value,
+                          "quote": _clip(lead.get("quote"), budget.max_claim_quote_chars),
+                          "locator": _clip(lead.get("locator"), 180),
+                          "title": _clip(lead.get("title"), 200), "doi": str(lead.get("doi") or "")[:300]})
+            if len(leads) >= 8:
+                return leads
+    return leads
+
+
+def _select_documents(ctx: ReadingContext, budget: ContextBudget) -> list[DocumentVersion]:
+    documents = list(ctx.documents.values())
+    order: dict[str, int] = {}
+    for index, item in enumerate(ctx.items or ()):
+        doc = ctx.doc_for_item(item)
+        if doc is not None and doc.document_id not in order:
+            order[doc.document_id] = index
+
+    def sort_key(document: DocumentVersion):
+        return (order.get(document.document_id, 10_000),
+                _reverse_date(document.publish_date), document.document_id)
+
+    documents.sort(key=sort_key)
+    return documents[: budget.max_documents]
+
+
+def _reverse_date(raw: str | None) -> int:
+    # lower is better for newest date; invalid/empty dates go last
+    if not raw:
+        return 0
+    try:
+        digits = str(raw).replace("-", "")[:8]
+        return -int(digits) if digits else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def pack_reading_context(
+    ctx: ReadingContext, budget: ContextBudget | None = None, *, question: str = "",
+    requested_passages: Sequence[str] = (), seen_passages: Sequence[str] = (),
+    diversify_passages: bool = True,
+) -> dict:
+    """Build the bounded reading payload; quotes/document ids stay traceable."""
+    budget = budget or ContextBudget()
+    question = _clip(question, 400)
+    focused_reading = bool(question or requested_passages or seen_passages)
+    requested = set(requested_passages)
+    seen = set(seen_passages)
+    selected = _select_documents(ctx, budget)
+    documents: list[dict] = []
+    directory: dict[str, list[Passage]] = {}
+    for document in selected:
+        text = ctx.text_for(document.document_id)
+        identifiers = document.identifiers or {}
+        budget_pages = identifiers.get("pdf_budget_pages", [])
+        ranges = identifiers.get("pdf_page_ranges", [])
+        procurement_ranges = identifiers.get("procurement_excerpt_ranges", [])
+        excerpt_chars = budget.max_document_chars // 2 if budget_pages or procurement_ranges else 0
+        document_chars = budget.max_document_chars - excerpt_chars
+        clipped, truncated = clip_text(text, document_chars)
+        entry = {
+            "document_id": document.document_id,
+            "title": _clip(document.title, 200),
+            "publisher": _clip(document.publisher, 120),
+            "source_id": document.source_id,
+            "source_family": document.source_family,
+            "doc_type": document.doc_type.value,
+            "access_level": document.access_level.value,
+            "publish_date": document.publish_date,
+            "event_date": document.event_date,
+            "url": document.url,
+            "text": clipped,
+            "text_truncated": truncated,
+            "text_chars": len(text),
+        }
+        if focused_reading and document.access_level in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT} and text:
+            chunk_chars = max(1, min(1_500, document_chars // 3))
+            spans = index_passages(document.document_id, text, ranges, chunk_chars)
+            ranked = rank_passages(spans, text, question)
+            required_prefix = 1
+            if not requested and not seen and spans and spans[0].section == "页首" and text.startswith("题名："):
+                # The JATS preamble contains auditable author affiliation, not an abstract.
+                ranked = [spans[0], *(span for span in ranked if span is not spans[0])]
+                required_prefix = 2
+            directory[document.document_id] = ranked
+            if requested and not any(span.passage_id in requested for span in spans):
+                continue
+            if not requested and not seen and len(text) <= budget.max_document_chars:
+                entry["text"], entry["text_truncated"] = text, False
+                excerpt_chars = 0
+            elif document_chars > 0:
+                entry["text"] = ""
+                entry["text_truncated"] = True
+                eligible = [span for span in ranked if (span.passage_id in requested if requested
+                                                        else span.passage_id not in seen)]
+                diversity_question = question if diversify_passages and not (requested or seen) else ""
+                picked = select_passages(eligible, text, diversity_question,
+                                         document_chars, required_prefix=required_prefix)
+                entry["passages"] = [
+                    {
+                        **span.reference(document.document_id), "text": text[span.start:span.end],
+                    }
+                    for span in sorted(picked, key=lambda span: span.start)
+                ]
+        elif requested:
+            continue
+        if excerpt_chars:
+            focused = []
+            for page in budget_pages:
+                if not isinstance(page, int) or not 1 <= page <= len(ranges):
+                    continue
+                start, end = ranges[page - 1]
+                if not 0 <= start < end <= len(text):
+                    continue
+                excerpt, _ = clip_text(text[start:end], excerpt_chars)
+                focused.append({"pdf_page": page, "start": start,
+                                "end": start + len(excerpt.removesuffix(TRUNCATION_MARKER)), "text": excerpt})
+                excerpt_chars -= len(excerpt)
+                if excerpt_chars <= 0:
+                    break
+            if focused:
+                entry["project_budget_excerpts"] = focused
+        if procurement_ranges and excerpt_chars > 0:
+            focused_procurement = []
+            for selected_range in procurement_ranges:
+                if not isinstance(selected_range, dict):
+                    continue
+                start, end = selected_range.get("start"), selected_range.get("end")
+                if not isinstance(start, int) or not isinstance(end, int) or not 0 <= start < end <= len(text):
+                    continue
+                excerpt, _ = clip_text(text[start:end], excerpt_chars)
+                focused_procurement.append({"label": selected_range.get("label"), "start": start,
+                                            "end": start + len(excerpt.removesuffix(TRUNCATION_MARKER)),
+                                            "text": excerpt})
+                excerpt_chars -= len(excerpt)
+                if excerpt_chars <= 0:
+                    break
+            if focused_procurement:
+                entry["procurement_attachment_excerpts"] = focused_procurement
+        documents.append(entry)
+    items = [
+        {
+            "item_id": item.item_id,
+            "title": _clip(item.title, 200),
+            "url": item.url,
+            "source_id": item.source_id,
+            "publish_date": item.publish_date,
+            "doc_type": item.doc_type,
+            "snippet": _clip(item.snippet, 300),
+            "document_id": (ctx.doc_for_item(item).document_id
+                            if ctx.doc_for_item(item) is not None else ""),
+        }
+        for item in list(ctx.items or ())[: budget.max_documents]
+    ]
+    accepted = _accepted_claims(ctx.claims)
+    payload: dict[str, Any] = {
+        "task": "从下列已读原件中提出可核事实；同一原件的多处依据分别摘录并定位。",
+        "run": {"run_id": ctx.run.run_id, "cutoff_date": ctx.run.cutoff_date},
+        "opportunity": {
+            "opportunity_id": ctx.opportunity.opportunity_id,
+            "execution_unit": ctx.opportunity.execution_unit,
+            "site": ctx.opportunity.site,
+            "site_title": ctx.opportunity.title if ctx.opportunity.origin_document_id else "",
+            "unit_aliases": list(ctx.opportunity.unit_aliases),
+            "buyer": ctx.opportunity.buyer,
+            "project_ref": ctx.opportunity.project_ref,
+            "track": ctx.opportunity.track.value,
+        },
+        "entity": {
+            "name": ctx.entity.canonical_name,
+            "unit": ctx.entity.primary_unit,
+            "material_direction": ctx.entity.material_direction,
+        },
+        "documents": documents,
+        "items": items,
+        "known_claims": [
+            {
+                "claim_id": claim.claim_id,
+                "judgment_key": claim.judgment_key,
+                "document_id": claim.document_id,
+                "quote": _clip(claim.quote, budget.max_claim_quote_chars),
+            }
+            for claim in accepted[-budget.max_known_facts:]
+        ],
+        "instructions": (
+            "quote 必须逐字来自对应 document.text、project_budget_excerpts 或 procurement_attachment_excerpts；"
+            "同一原件的其他位置单列 additional_citations，无法定位的细节省略；"
+            "文档被标记 truncated 时不要引用被裁剪掉的尾部内容；"
+            "每个事实只写一条，事实与推断分开。"
+        ),
+    }
+    if focused_reading:
+        payload["question"] = question
+        payload["unread_passages"] = []
+        payload["instructions"] += (
+            "document.passages 也是可引原文。按当前问题研读，"
+            "可用 unread_passages 的 passage_id 继续回读同一份已保存原件。"
+        )
+
+    limit = budget.max_chars - min(400, budget.max_chars // 10) if focused_reading else budget.max_chars
+    while len(json.dumps(payload, ensure_ascii=False)) > limit and documents:
+        # shrink text tails deterministically before dropping documents
+        changed = False
+        if focused_reading and payload["items"]:
+            payload["items"].pop()
+            continue
+        for document in documents:
+            if document["text"] and len(document["text"]) > 400:
+                document["text"] = document["text"][: max(200, len(document["text"]) // 2)] + TRUNCATION_MARKER
+                document["text_truncated"] = True
+                changed = True
+                if len(json.dumps(payload, ensure_ascii=False)) <= limit:
+                    break
+        if not changed:
+            if focused_reading:
+                passage_document = next((doc for doc in reversed(documents) if len(doc.get("passages", ())) > 1), None)
+                if passage_document is not None:
+                    passage_document["passages"].pop()
+                    continue
+            removed = documents.pop()
+            payload["omitted_documents"] = payload.get("omitted_documents", 0) + 1
+            payload["items"] = [item for item in items
+                                if item.get("document_id") != removed.get("document_id")]
+    if focused_reading:
+        unread = payload["unread_passages"]
+        for document in documents:
+            document_id = document["document_id"]
+            prefix = document["text"].removesuffix(TRUNCATION_MARKER)
+            inspected = seen | {span["passage_id"] for span in document.get("passages", ())}
+            for span in directory.get(document_id, ()):
+                if span.end <= len(prefix) or span.passage_id in inspected:
+                    continue
+                unread.append(span.reference(document_id))
+                if len(json.dumps(payload, ensure_ascii=False)) > limit:
+                    unread.pop()
+                    break
+                if len(unread) >= 16:
+                    break
+            if len(unread) >= 16:
+                break
+    payload["context_meta"] = {
+        "budget": budget.to_dict(),
+        "estimated_tokens": estimate_tokens(json.dumps(payload, ensure_ascii=False)),
+        "documents_included": len(documents),
+        "documents_seen": len(selected),
+        "truncated_documents": [d["document_id"] for d in documents if d["text_truncated"]],
+    }
+    return payload
+
+
+__all__ = [
+    "ContextBudget",
+    "TRUNCATION_MARKER",
+    "clip_text",
+    "estimate_tokens",
+    "pack_planning_context",
+    "pack_reading_context",
+]

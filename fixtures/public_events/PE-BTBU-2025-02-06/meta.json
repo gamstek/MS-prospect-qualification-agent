@@ -1,0 +1,43 @@
+{
+  "event_id": "PE-BTBU-2025-02-06",
+  "source_id": "S08",
+  "url": "https://www.btbu.edu.cn/pub/bjgsdx/xygg/a8da59fcea6c4049a98fdfbfdacf4f52.htm",
+  "publisher": "北京工商大学",
+  "title": "大型仪器设备共享中心X射线衍射仪开放试运行通知",
+  "doc_type": "facility_notice",
+  "publish_date": "2025-02-06",
+  "event_date": "2025-02-10",
+  "access_level": "full_text",
+  "source_family": "btbu:facility-center:xrd-trial",
+  "language": "zh",
+  "locator_kind": "paragraph",
+  "fetched_at": "2026-11-25T06:41:35Z",
+  "http_status": 200,
+  "content_type": "text/html",
+  "raw_sha256": "c03534b305cef05cdda9c034dd60ad97ec0ada1c6d6f52606e47b5b24a09f1a4",
+  "raw_file": "raw/response.bin",
+  "keywords": [
+    "北京工商大学",
+    "X射线衍射仪",
+    "XRD",
+    "共享中心",
+    "试运行",
+    "预约",
+    "送样",
+    "大型仪器设备共享中心"
+  ],
+  "entities": [
+    {
+      "name": "北京工商大学",
+      "role": "publisher",
+      "track": "academic"
+    }
+  ],
+  "related_event_ids": [],
+  "notes": "校级共享中心通知：拟于 2 月 10 日对校内开放试运行，送样须至少提前 3 天预约。预约规则只证明规则，不能当作实际积压或某位 PI 自有仪器。",
+  "transcription_note": "",
+  "base_revision": "2026-11-25",
+  "text_file": "text.txt",
+  "claims_file": "claims.json",
+  "text_chars": 600
+}
