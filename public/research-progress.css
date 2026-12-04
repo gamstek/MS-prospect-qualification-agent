@@ -44,7 +44,7 @@
   color: var(--research-ink);
 }
 
-.dark .research-history[data-sidebar="sidebar"] {
+.dark :is(.research-history[data-sidebar="sidebar"], .research-report-open, .research-report-download, .research-report-reader) {
   --research-accent: hsl(var(--muted-foreground));
   --research-surface: hsl(var(--background));
   --research-border: hsl(var(--input));
@@ -333,14 +333,25 @@ a.research-report-open {
 
 a.research-report-open {
   padding: 0.34rem 0.7rem;
-  border: 1px solid var(--research-accent);
-  border-radius: 0.5rem;
-  background: var(--research-surface);
+  border: 1px solid var(--research-border);
+  border-radius: 0.6rem;
+  background: hsl(var(--background));
+  font-weight: 650;
 }
 
-a.research-report-download:hover,
 a.research-report-open:hover {
+  border-color: var(--research-accent);
+  background: var(--research-border);
+}
+
+:is(a.research-report-download, #research-report-back, #research-report-toc button):hover {
   text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+:is(a.research-report-open, a.research-report-download, #research-report-back, #research-report-toc button):focus-visible {
+  outline: 2px solid var(--research-accent);
+  outline-offset: 2px;
 }
 
 [id^="step-运行过程"] {
@@ -411,6 +422,7 @@ a.research-report-open:hover {
   padding-block: 0.6rem;
   border-bottom: 1px solid var(--research-border);
   background: hsl(var(--background));
+  color: hsl(var(--foreground));
 }
 
 #research-report-back {
@@ -430,6 +442,7 @@ a.research-report-open:hover {
 
 #research-report-toc > p {
   margin-block-end: 0.3rem;
+  color: hsl(var(--foreground));
   font-weight: 650;
 }
 
@@ -446,14 +459,15 @@ a.research-report-open:hover {
   text-align: start;
 }
 
-#research-report-toc button:hover {
-  text-decoration: underline;
-}
-
 .research-report-reader .page-text {
   max-width: 100%;
   line-height: 1.78;
   overflow-wrap: anywhere;
+}
+
+.research-report-reader .page-text a {
+  color: var(--research-accent);
+  text-underline-offset: 0.15em;
 }
 
 .research-report-reader h2 {
