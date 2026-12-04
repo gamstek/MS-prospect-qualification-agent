@@ -141,14 +141,17 @@ _DOCUMENT_SYSTEM = _FOCUSED_READ_SYSTEM + """
 - 输出 JSON，例如 {"claims": [], "leads": [], "read_passages": [], "retain_quotes": [], "missing_fields": []}。
 """
 
-_EVIDENCE_REVIEW_SYSTEM = _READ_SYSTEM + """
-这是对同一机会的多份已存原件做综合复核。先比较它们是否对应同一执行方、任务、项目或材料批次，再判断哪条原文能回答仍待核的维度。
-留意不同文档互相支持、限制或冲突的地方，以及原来的单文档阅读可能漏掉的证据。按原件决定可支持到哪一级。
-提交能改变判断、先前尚未登记的 claims，每条只引用对应 document_id 的可见原句。关联仍待核的线索写进摘要，
-说明缺哪份原件或哪个可核字段。用 decision_summary 简述最有用的发现及后续查证方向。
-verification_feedback 是此前没通过的候选和原因。重新看原文，若只能支持较低的判断键或背景，按实际口径收窄。
-若材料无法补足维度，允许 claims 为空。不要为了覆盖率把假说、资历背景或未来计划当成实测或已落实预算。
-"""
+_EVIDENCE_REVIEW_SYSTEM = """对同一评估机会的已读正文和摘要做综合复核。question 给出尚缺证据的维度，known_claims 是账本已有证据。
+比较已读原件的主体、任务、动作和阶段，优先补缺。已覆盖的判断有独立证据可纠正或加强时，也可重新提交。
+原文能证实局部能力、研究方向或已报告的方法时，从 judgment_keys 选实际支持的档位，单独提交事实和引文。
+摘要报告的材料、方法和结果以论文工作表述；作者和单位可核论文归属，具体由谁制样或测试需另有分工证据。
+如果摘要要说某原件支持某项判断，应同时提交该项的原文候选。背景、计划和需要拼接才能成立的结论用于确定下一份待查原件。
+verification_feedback 是此前未通过的候选和原因。先回原件判断失败点；若较高判断证据不足，把引文能独立支持的较低档事实重新提交。
+每条 fact 只写一件可核事实，分工等未核事项单列在 decision_summary。主引文引用支持该事实的原句，归属佐证可另引。
+引文逐字取自对应 document_id 的可见原文。注明实际主体和范围，可使用包中的 execution_unit 表示已对应的执行单位。
+缺少可引用原文时允许 claims 为空。decision_summary 简述能证实的内容与下一步的验证目标，核验结果由系统给出。
+只输出 JSON，例如 {"claims":[{"judgment_key":"DIR-MENTION","document_id":"实际 ID",
+"fact":"可核事实","quote":"连续原句","support":"support"}],"decision_summary":"最有用的发现和待查原件"}。"""
 
 _WEBSITE_LEAD_KINDS = frozenset({"testing_lab", "research_topic", "instrument_name", "test_method", "project_title",
                                  "project_number", "website_link", "search_term"})
@@ -589,11 +592,13 @@ class ReActPlanner(LlmPlanner):
     def review_evidence(self, ctx: ReadingContext) -> ArticleReading:
         declined = [claim for claim in ctx.claims if claim.document_id in ctx.documents
                     and claim.status in {ClaimStatus.REJECTED, ClaimStatus.GAP}]
+        declined.sort(key=lambda claim: ctx.documents[claim.document_id].access_level is AccessLevel.ABSTRACT)
         extra = {
             "judgment_keys": {key: spec.description for key, spec in self.config.rubric.judgment_keys.items()},
             "verification_feedback": [
                 {"document_id": claim.document_id, "judgment_key": claim.judgment_key,
-                 "candidate": util.public_event_text(claim.fact, 140), "code": claim.reason_code,
+                 "candidate": util.public_event_text(claim.fact, 140),
+                 "prior_quote": util.public_event_text(claim.quote, 350), "code": claim.reason_code,
                  "reason": util.public_event_text(" ".join(claim.reasons), 180)}
                 for claim in declined[-6:]],
         }

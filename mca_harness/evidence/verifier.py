@@ -111,6 +111,11 @@ _PHYSICAL_EXPERIMENT = re.compile(
     r"(?:was|were)\s+(?:tested|measured)\b",
     re.I,
 )
+_REPORTED_FABRICATION = re.compile(
+    r"\b(?:was|were)\s+fabricated\s+(?:by|via|using)\b[^;!?]{0,160}"
+    r"\b(?:at|under)\s+\d+(?:\.\d+)?\s*(?:°\s*C|℃|[kMG]?Pa)(?![A-Za-z])",
+    re.I,
+)
 _PHYSICAL_EXPERIMENT_ASSERTION = re.compile(
     r"(?:含|包含|完成|开展|进行|给出|已)实测|实测(?:了|测得|得出|结果(?:显示|表明)|验证)|"
     r"(?:实际|实物)(?:制样|制备|实验|试验|测试|表征|测量)|"
@@ -119,12 +124,22 @@ _PHYSICAL_EXPERIMENT_ASSERTION = re.compile(
     r"(?:实验|试验)(?:测得|观测到)|\b(?:measured experimentally|experimentally measured)\b",
     re.I,
 )
+_EXPERIMENT_DENIAL = re.compile(
+    r"(?:未|没有)(?:进行|开展|实施|完成|做)(?:任何)?(?:实物|物理|实际)?(?:实验|试验|制样|测试|测量)|"
+    r"仅(?:用|采用|通过)[^。；,]{0,18}(?:计算|模拟|仿真)|"
+    r"\b(?:no (?:physical |laboratory )?(?:tests?|experiments?) (?:was|were) (?:performed|conducted|carried out)|"
+    r"no\s+(?:(?!(?:when|while|after|before|once|as|because|although|if|that|where|which|was|were)\b)[\w-]+\s+){1,8}"
+    r"(?:was|were)\s+(?:fabricated|prepared|cast|synthesi[sz]ed)|"
+    r"(?:was|were)\s+(?:not|never)\s+(?:fabricated|prepared|cast|synthesi[sz]ed|tested|measured|performed)|"
+    r"(?:fabricated|prepared|tested)\s+(?:by|using|via|in)\s+(?:finite[- ]element |numerical )?simulations?)\b",
+    re.I,
+)
 _EXPERIMENT_NOT_OBSERVED = re.compile(
     r"(?:(?<!模)拟|计划|尚未|未能|未曾|将要|将于|需要|待)[^。；,]{0,18}"
     r"(?:实测|(?:实施|进行|开展|完成)[^。；,]{0,14}(?:试验|实验|表征|测量))|"
-    r"虚拟(?:试样|样品|试件)|仅(?:用|采用|通过)[^。；,]{0,18}(?:计算|模拟|仿真)|"
+    r"虚拟(?:试样|样品|试件)|"
     r"\b(?:virtual specimens?|virtual samples?|simulated (?:uniaxial |triaxial )?(?:compression )?tests?|"
-    r"no (?:physical |laboratory )?(?:tests?|experiments?)|planned (?:tests?|experiments?))\b",
+    r"no (?:physical |laboratory )?(?:tests?|experiments?)|planned (?:tests?|experiments?))\b|" + _EXPERIMENT_DENIAL.pattern,
     re.I,
 )
 _UNREPORTED_OBSERVATION = re.compile(
@@ -286,6 +301,15 @@ _PROJECT_ACTIVITY = re.compile(
 # --------------------------------------------------------------------------- #
 # context
 # --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class ExperimentReview:
+    """Semantic review of one exact proposal. A missing citation means the proposal was unsupported."""
+
+    proposal: ClaimProposal
+    citation: CitationExcerpt | None
+    reason: str
+
+
 @dataclass
 class VerifyContext:
     """Everything the verifier may read; no network, no implicit clock."""
@@ -298,6 +322,7 @@ class VerifyContext:
     entity: Entity
     documents: Mapping[str, Any] = field(default_factory=dict)
     texts: Mapping[str, str] = field(default_factory=dict)
+    experiment_reviews: tuple[ExperimentReview, ...] = ()
 
 
 # --------------------------------------------------------------------------- #
@@ -422,25 +447,48 @@ def citation_issue(doc: Any, text: str, citations: Sequence[CitationExcerpt], mi
     return "", ""
 
 
+def requires_experiment_evidence(doc: Any, dimension: Dimension, level: int, fact: str) -> bool:
+    is_paper = _value(_attr(doc, "doc_type", "")) == DocType.PAPER.value
+    asserted = _UNREPORTED_OBSERVATION.sub("", fact)
+    return dimension is Dimension.DIRECTION and (
+        (level >= 3 and is_paper) or bool(_PHYSICAL_EXPERIMENT_ASSERTION.search(asserted))
+    )
+
+
+def _has_observed_experiment(quote: str) -> bool:
+    for clause in re.split(r"[。；;!?！？]|(?<=\w)\.(?=\s)", quote):
+        if _EXPERIMENT_NOT_OBSERVED.search(clause):
+            continue
+        observed = _UNREPORTED_OBSERVATION.sub("", clause)
+        if _PHYSICAL_EXPERIMENT.search(observed) or (
+                _REPORTED_FABRICATION.search(observed) and not _COMPUTATIONAL_EVIDENCE.search(observed)):
+            return True
+    return False
+
+
+def _experiment_grounding_issue(quote: str, review: ExperimentReview | None, *, scoring: bool) -> str:
+    if review is not None:
+        if review.citation is None:
+            return f"语义复核未支持此档实物任务。{review.reason}"
+        quote = review.citation.quote
+    quote = " ".join(quote.split())
+    if _EXPERIMENT_DENIAL.search(quote):
+        if not _has_observed_experiment(quote):
+            return "实物任务引文明确说明未开展相关实验或相关动作只发生于模拟中"
+    elif scoring and review is None and not _has_observed_experiment(quote):
+        return "实物任务或实测结论需引用实际制样、试验、测量或表征的记录；署名只证明作者归属"
+    return ""
+
+
 def _anchor_grounding_issue(doc: Any, dimension: Dimension, level: int,
                             quote: str, fact: str, *, evidenced_resources: bool = False,
                             project_progress: bool = False) -> str:
     """Keep known non-supporting excerpts at the level their content establishes."""
     measured_pain = dimension is Dimension.PAIN and level >= 2
-    physical_task = dimension is Dimension.DIRECTION and level >= 3
     quote = " ".join(quote.split())
     observed = _UNREPORTED_OBSERVATION.sub("", quote)
     is_paper = _value(_attr(doc, "doc_type", "")) == DocType.PAPER.value
     asserted = _UNREPORTED_OBSERVATION.sub("", fact)
-    if dimension is Dimension.DIRECTION and (
-        (physical_task and is_paper) or _PHYSICAL_EXPERIMENT_ASSERTION.search(asserted)
-    ):
-        has_experiment = any(
-            _PHYSICAL_EXPERIMENT.search(clause) and not _EXPERIMENT_NOT_OBSERVED.search(clause)
-            for clause in re.split(r"[。；;!?！？]|(?<=\w)\.(?=\s)", observed)
-        )
-        if not has_experiment:
-            return "实物任务或实测结论需引用实际制样、试验、测量或表征的记录；署名只证明作者归属"
     if (measured_pain and is_paper and _COMPUTATIONAL_EVIDENCE.search(quote)
             and not _OBSERVED_PAIN.search(observed)):
         return "引文仅定位到计算或模拟，缺少实物实验或实测记录"
@@ -1354,6 +1402,13 @@ def verify_claim(
                        ("机构层面的运行说明可作背景，需定位所述对象或课题。",), now, doc)
 
     # -- step 3: dates / window -------------------------------------------- #
+    experiment_candidate = support == Support.SUPPORT.value and requires_experiment_evidence(
+        doc, dim, int(fc.level_hint), fact)
+    experiment_review = None
+    if experiment_candidate:
+        # Match the original proposal before an undated profile can be recorded as background.
+        experiment_review = next((review for review in ctx.experiment_reviews if review.proposal == proposal
+                                  and (review.citation is None or review.citation in proposal.citations)), None)
     publish = util.parse_date(_attr(doc, "publish_date", None))
     cutoff = _cutoff(ctx)
     profile_snapshot = False
@@ -1387,6 +1442,11 @@ def verify_claim(
                              and _official_historical_context(doc, ctx, quote_norm, judgment_key))
     if outside_window and not historical_background:
         return _reject(proposal, ctx, dim, RC.R_DATE_OUT_OF_WINDOW, (), now, doc)
+
+    if experiment_candidate:
+        issue = _experiment_grounding_issue(quote_norm, experiment_review, scoring=support == Support.SUPPORT.value)
+        if issue:
+            return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED, (issue,), now, doc)
 
     if lab_operation and is_scored_fact and support != Support.BACKGROUND.value and dim is Dimension.PAIN:
         observed = _UNREPORTED_OBSERVATION.sub("", quote_norm)
@@ -1557,6 +1617,8 @@ def verify_claim(
     else:
         validated_anchor = None
     reasons: list[str] = []
+    if experiment_review is not None and support == Support.SUPPORT.value:
+        reasons.append("EXPERIMENT_SEMANTIC_SUPPORTED")
     if proposed_anchor is not None and int(proposed_anchor) != validated_anchor:
         reasons.append(_N_ANCHOR_CLAMPED)
     if fact_class == WINDOW_EVENT_FACT_CLASS:

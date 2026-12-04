@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .. import util
 from ..domain import CitationExcerpt, ClaimProposal, Dimension, Support
+from ..evidence.verifier import ExperimentReview
 from .async_runtime import RunCancelled
 
 if TYPE_CHECKING:
@@ -20,9 +21,15 @@ _REVIEW_SYSTEM = """核对候选事实是否得到所列原文引文支持。原
 作者单位不能证明谁实施了实验；在某机构的设施完成测试也不能证明是谁操作设备。
 设计方案、模拟解、招标规格、合同约定、实际验收和运行分别核对。资助标准、限价、报价和拨款分别核对。
 文档没有提及某事只能记为待核，不能证明对象没有该设备、活动或采购。
-每条返回 candidate_id、verdict 和简短公开 reason。verdict 只用 supported、partly_supported、
-contradicted、not_stated。部分支持时，可在 retained_fact 逐字摘取原候选中被引文完整支持的一个连续子句；
+每条返回 candidate_id、verdict 和简短公开 reason。verdict 只用 supported、background_only、partly_supported、
+contradicted、not_stated。给出 judgment_definition 时，supported 表示事实及所选判断项都得到支持；
+事实成立但只能作背景或不够所选级别时，用 background_only。部分支持时，可在 retained_fact 摘取一个被引文完整支持的原候选子句；
 保留子句的主体、口径、限制及生效条件。不得补写事实、改写引用或提出新的评分。
+事实可以真实而不满足评分项。例如署名能够证实合作记录，仅凭署名不足以核实对象的研究方向或实验分工。
+需要核对实物实验时（check_experiment），根据引文语义判断实验是否实际发生，制样、测量等写法不限。
+核对材料、方法、实际动作和候选声称的主体。题名、署名、计划和模拟本身无法证实实物任务。
+论文报告做过实验与某位作者亲自执行是两个判断，后者需引文直接支持。可疑或欠缺的按相应 verdict 返回。
+实物任务得到支持时，随 supported 返回 experiment_citation，填写证明实际动作的引文序号 number。
 只输出 JSON：{"reviews":[{"candidate_id":"C1","verdict":"supported","reason":"引文明确列明主体和动作"}]}。"""
 
 _CONSEQUENTIAL_DIMENSIONS = frozenset({
@@ -39,7 +46,8 @@ _ONLY_SOURCE = re.compile(r"(?:新闻|报道|公告|本页|本文|原文)(?:仅|
 _CLAUSE_SPLIT = re.compile(r"[；;。\n]+")
 _PROJECT_TOTAL = re.compile(r"主持[^。；\n]{8,140}(?:项目|课题)[^。；\n]{0,30}等[一二三四五六七八九十百\d]+余?项")
 _OWN_WORK = re.compile(r"(?:自行|独立|自主)(?:完成|实施|开展|进行|承担)[^。；]{0,30}(?:试验|测试|制样|检测|表征)")
-_AFFILIATION = re.compile(r"通讯作者|通信作者|第一作者|共同作者|作者(?:单位|信息)|署名|affiliation|corresponding author", re.I)
+_AFFILIATION = re.compile(r"通讯作者|通信作者|第一作者|共同作者|作者(?:单位|信息|名单)|署名|affiliation|corresponding author", re.I)
+_AUTHORSHIP_STATEMENT = re.compile(r"[^，,。；;\n]*(?:是|为)(?:该论文的?)?(?:(?:共同|第一|通讯|通信)?作者|合作者)[。.]?")
 _PERFORMED_WORK = re.compile(
     r"(?:(?:完成|实施|开展|进行了|承担)[^。；]{0,20}(?:试验|测试|制样|检测|表征)"
     r"|实际(?:采样|制样|检测)|(?:prepared|tested|measured|performed))",
@@ -54,7 +62,7 @@ _PLANNED_PHASE = re.compile(r"(?:拟|计划|应当|应于|须|要求|承诺|验�
 _LAB_CAPACITY = re.compile(r"(?:测试|检测|表征|仪器|设备|机时|预约|送样)[^。；，,]{0,16}"
                            r"(?:资源不足|资源紧张|能力不足|排队|等待|排期|积压|拥堵|短缺|容量不足)")
 _MATERIAL_TRANSPORT = re.compile(r"(?:传质|分子传输|离子传输|扩散|迁移|表面势垒)[^。；，,]{0,25}(?:瓶颈|阻碍|限制)")
-_VERDICTS = {"supported", "partly_supported", "contradicted", "not_stated"}
+_VERDICTS = {"supported", "background_only", "partly_supported", "contradicted", "not_stated"}
 _MODEL_CANDIDATES_MAX = 6
 _MODEL_INPUT_MAX_CHARS = 14500
 
@@ -64,6 +72,7 @@ class SemanticReview:
     proposals: tuple[ClaimProposal, ...]
     decisions: tuple[dict[str, str], ...]
     model_status: str = "not_requested"
+    experiment_reviews: tuple[ExperimentReview, ...] = ()
 
 
 def _review_priority(proposal: ClaimProposal) -> int:
@@ -154,11 +163,14 @@ def _model_reviews(model: Callable[..., Any], entries: list[dict], context: Read
 
 
 def _model_adjustment(proposal: ClaimProposal, row: Mapping,
-                      citations: Sequence[CitationExcerpt]) -> tuple[ClaimProposal | None, str]:
+                      citations: Sequence[CitationExcerpt], *,
+                      partial_as_background: bool) -> tuple[ClaimProposal | None, str]:
     verdict = row["verdict"]
     if verdict == "supported":
         return proposal, util.public_event_text(row.get("reason"), 180)
     reason = util.public_event_text(row.get("reason"), 180) or "引文不足以支持完整候选事实。"
+    if verdict == "background_only":
+        return replace(proposal, support=Support.BACKGROUND, proposed_anchor=None), reason
     if verdict != "partly_supported":
         return None, reason
     fragment = row.get("retained_fact")
@@ -170,39 +182,55 @@ def _model_adjustment(proposal: ClaimProposal, row: Mapping,
     clauses = {part.strip() for part in re.split(r"[。；;\n]", proposal.fact) if part.strip()}
     if (fragment in clauses and fragment != proposal.fact and len(fragment) >= 8
             and any(util.find_quote(fragment, citation.quote).found for citation in citations)):
+        if partial_as_background:
+            return replace(proposal, fact=fragment, support=Support.BACKGROUND, proposed_anchor=None), reason
         return replace(proposal, fact=fragment), reason
     return None, reason
 
 
 def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingContext, *,
-                       model: Callable[..., Any] | None = None) -> SemanticReview:
+                       model: Callable[..., Any] | None = None,
+                       scoring_criteria: Mapping[str, str] | None = None,
+                       experiment_criteria: Mapping[int, str] | None = None) -> SemanticReview:
     """Review at most one model batch. All retained proposals still require deterministic verification."""
     findings = {}
     grounded = {}
+    experiments = experiment_criteria or {}
+    for_scoring = {index: scoring_criteria[proposal.judgment_key]
+                   for index, proposal in enumerate(proposals)
+                   if scoring_criteria and proposal.judgment_key in scoring_criteria
+                   and proposal.support is not Support.BACKGROUND}
     for index, proposal in enumerate(proposals):
-        if not _review_priority(proposal):
+        if index not in experiments and index not in for_scoring and not _review_priority(proposal):
             continue
         citations = _verified_citations(proposal, context)
         if len(citations) != len(proposal.citations):
             # Leave original citation/locator diagnostics to the verifier.
             continue
         grounded[index] = citations
-        findings[index] = _limited_repair(proposal, citations)
+        findings[index] = (proposal, "") if index in experiments else _limited_repair(proposal, citations)
     entries = []
     chars = 0
-    indices = sorted(grounded, key=lambda index: -_review_priority(proposals[index]))
+    indices = sorted(grounded, key=lambda index: (index not in experiments, index not in for_scoring,
+                                                  -_review_priority(proposals[index])))
     if model is not None:
         for index in indices:
             current, change = findings[index]
-            if current is None or change:
+            if current is None or (change and index not in for_scoring):
                 continue
             entry = {
                 "candidate_id": f"C{index + 1}", "judgment_key": current.judgment_key,
                 "document_id": current.document_id, "fact": util.redact_pii(current.fact),
                 "support": current.support.value, "applicable_unit": util.public_event_text(current.applicable_unit, 120),
-                "citations": [{"quote": util.redact_pii(citation.quote), "locator": util.public_event_text(citation.locator, 120)}
-                              for citation in grounded[index]],
+                "citations": [{"number": number, "quote": util.redact_pii(citation.quote),
+                               "locator": util.public_event_text(citation.locator, 120)}
+                              for number, citation in enumerate(grounded[index], start=1)],
             }
+            if index in experiments:
+                entry.update(check_experiment=True, judgment_definition=experiments[index],
+                             claim_scope=current.claim_scope)
+            elif index in for_scoring:
+                entry["judgment_definition"] = for_scoring[index]
             size = len(json.dumps(entry, ensure_ascii=False))
             if chars + size > _MODEL_INPUT_MAX_CHARS:
                 continue
@@ -213,23 +241,56 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
     reviews, model_status = _model_reviews(model, entries, context) if entries else ({}, "not_requested")
     retained = []
     decisions = []
+    experiment_reviews = []
     for index, proposal in enumerate(proposals):
         if index not in findings:
             retained.append(proposal)
             continue
         current, reason = findings[index]
         row = reviews.get(f"C{index + 1}")
+        assessment = None
+        is_experiment = index in experiments
+        citations = grounded[index]
         if row is not None:
-            current, reason = _model_adjustment(current, row, grounded[index])
+            if is_experiment and row["verdict"] == "supported":
+                number = row.get("experiment_citation")
+                if type(number) is int and 1 <= number <= len(citations):
+                    reason = util.public_event_text(row.get("reason"), 180)
+                    assessment = ExperimentReview(replace(proposal), citations[number - 1], reason)
+                else:
+                    row = None
+                    reason = "模型未定位支持实物任务的引文，转入离线规则核验。"
+            else:
+                current, reason = _model_adjustment(current, row, citations,
+                    partial_as_background=is_experiment or index in for_scoring)
+                if is_experiment and current is None:
+                    # Keep the original proposal for a rejected entry in the evidence ledger.
+                    current = proposal
+                    assessment = ExperimentReview(replace(proposal), None, reason)
+        if is_experiment and row is None:
+            current, fallback_reason = _limited_repair(proposal, citations)
+            reason = fallback_reason or reason
+        if (row is None and current is not None and index in for_scoring and current.judgment_key == "DIR-MENTION"
+                and _AUTHORSHIP_STATEMENT.fullmatch(current.fact.strip())
+                and all(_AFFILIATION.search(citation.quote) for citation in citations)):
+            current = replace(current, support=Support.BACKGROUND, proposed_anchor=None)
+            reason = "署名事实只用于核对合作归属。"
+        if assessment is not None:
+            experiment_reviews.append(assessment)
         if current is not None:
             retained.append(current)
         if reason or row is not None:
-            decisions.append({
+            # Rejected experiment proposals still reach the verifier for a ledger entry.
+            withheld = current is None or (assessment is not None and assessment.citation is None)
+            audit = {
                 "document_id": proposal.document_id, "judgment_key": proposal.judgment_key,
-                "status": "withheld" if current is None else "kept" if current == proposal else "narrowed",
+                "status": "withheld" if withheld else "kept" if current == proposal else "narrowed",
                 "verdict": row["verdict"] if row is not None else
                            "partly_supported" if current is not None else "not_stated",
                 "reason": reason, "before": util.public_event_text(proposal.fact, 220),
-                "after": util.public_event_text(current.fact, 220) if current is not None else "",
-            })
-    return SemanticReview(tuple(retained), tuple(decisions), model_status)
+                "after": util.public_event_text(current.fact, 220) if not withheld else "",
+            }
+            if assessment is not None and assessment.citation is not None:
+                audit["experiment_locator"] = assessment.citation.locator
+            decisions.append(audit)
+    return SemanticReview(tuple(retained), tuple(decisions), model_status, tuple(experiment_reviews))

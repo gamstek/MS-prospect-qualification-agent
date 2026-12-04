@@ -27,6 +27,43 @@ def _proposal(fact, quote, *, key="DIR-MENTION", dimension=Dimension.DIRECTION):
 
 
 class SemanticReviewTests(unittest.TestCase):
+    def test_verified_authorship_in_review_can_remain_background_without_scoring_direction(self):
+        quote = "该论文作者名单列有测试对象和其他机构合作者。"
+        proposal = _proposal("原文能够核实测试对象是共同作者。", quote)
+        criteria = {"DIR-MENTION": "研究方向提及但无实验任务"}
+        calls = []
+
+        def model(_, encoded):
+            calls.append(json.loads(encoded))
+            return {"reviews": [{"candidate_id": "C1", "verdict": "background_only",
+                                 "reason": "引文支持署名，研究方向仍待核实。"}]}
+
+        result = review_high_impact([proposal], _context(quote), model=model, scoring_criteria=criteria)
+        self.assertEqual(calls[0]["candidates"][0]["judgment_definition"], criteria["DIR-MENTION"])
+        self.assertEqual(result.proposals[0].fact, proposal.fact)
+        self.assertIs(result.proposals[0].support, Support.BACKGROUND)
+        self.assertIsNone(result.proposals[0].proposed_anchor)
+        offline = review_high_impact([proposal], _context(quote), scoring_criteria=criteria)
+        self.assertIs(offline.proposals[0].support, Support.BACKGROUND)
+
+    def test_scoring_candidates_keep_their_support_when_no_review_row_is_available(self):
+        quotes = [f"本研究报告了第 {index} 种金属薄膜的光学特性。" for index in range(7)]
+        proposals = [_proposal(quote, quote) for quote in quotes]
+        context = _context("\n".join(quotes))
+        criteria = {"DIR-MENTION": "可定位的研究方向"}
+
+        def model(_, encoded):
+            candidates = json.loads(encoded)["candidates"]
+            self.assertEqual([item["candidate_id"] for item in candidates], [f"C{i}" for i in range(1, 7)])
+            return {"reviews": [{"candidate_id": "C1", "verdict": "supported"}]}
+
+        result = review_high_impact(proposals, context, model=model, scoring_criteria=criteria)
+        self.assertEqual(result.model_status, "used")
+        self.assertEqual(result.proposals, tuple(proposals))
+        invalid = review_high_impact(proposals, context, model=lambda *_: {}, scoring_criteria=criteria)
+        self.assertEqual(invalid.model_status, "invalid")
+        self.assertEqual(invalid.proposals, tuple(proposals))
+
     def test_material_transport_bottleneck_does_not_prove_instrument_wait(self):
         quote = "原位观察显示表面势垒引起的分子传输瓶颈。"
         proposal = _proposal("课题组测试资源不足，预约等待时间长", quote,

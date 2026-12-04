@@ -41,7 +41,7 @@ from ..academic_papers import indexed_paper_method_fact, joint_paper_evidence, p
 from ..config import Config
 from ..decision.workflow import academic_construction_background, industry_construction_scope, parallel_workflow_enabled, workflow_enabled
 from ..domain import (
-    PROCUREMENT_DEADLINE_WINDOWS, RC, AccessLevel, ActionName, ActionProposal, Checkpoint, Claim, ClaimDecision,
+    PROCUREMENT_DEADLINE_WINDOWS, RC, AccessLevel, ActionName, ActionProposal, Checkpoint, Claim, ClaimDecision, ClaimProposal,
     ClaimStatus, Conflict, Dimension, DocType, DocumentVersion, Entity, Gap,
     ObsStatus, ObservationItem, Opportunity, OpportunityScore, QueryTask,
     ResearchStatus, Run, RunStatus, Snapshot, Support, TaskStatus, Track,
@@ -50,6 +50,7 @@ from ..domain import (
 from ..errors import McaError, StoreError
 from ..evidence.gap import G_WINDOW_UNKNOWN
 from ..evidence.procurement import academic_procurement_followup_stages, official_academic_lot_event, official_lot_event
+from ..evidence.verifier import ExperimentReview, requires_experiment_evidence
 from ..events import Event, EventType
 from ..experiment_review import PROBE_CARD, experiment_review, find_experiment_focus, new_timeline_stages, probe_item_state
 from ..store import Store
@@ -78,7 +79,7 @@ from .policy import PolicyEnforcer
 from .query_guard import sanitize_search_query
 from .read_ranking import reorder_read_candidates
 from .retry_policy import RETRY_SAME, attempts_by_card, classify_failure
-from .semantic_review import needs_semantic_review, review_high_impact
+from .semantic_review import SemanticReview, needs_semantic_review, review_high_impact
 from .stop_rules import academic_progress, academic_progress_delta, made_progress, reached_no_new_fact, stale_rounds_after
 
 TERMINAL_WINDOWS = {"awarded", "terminated", "accepted", "operational"}
@@ -787,7 +788,7 @@ class ResearchRunner:
                 json.dumps(payload, ensure_ascii=False), now=now)
 
         use_model = (callable(chat) and scope not in self._evidence_model_rounds
-                     and all(option.estimated_requests > 0 for option in options)
+                     and any(option.estimated_requests > 0 for option in options)
                      and budget.model_calls_used + 2 < self.enforcer.model_calls_per_opportunity)
         weights = {gap.dimension.value: self.config.rubric.weight(opportunity.track.value, gap.dimension.value)
                    for gap in gaps if gap.reason_code == "G_MISSING_DIMENSION" and gap.dimension is not None}
@@ -974,8 +975,8 @@ class ResearchRunner:
                 documents=documents, texts=texts, claims=claims,
                 question=self._reading_question(run.run_id, observation))
             proposals, article_reading = self._read_original(reading_ctx, allow_additional=False, now=now)
-            proposals = self._review_reading_proposals(reading_ctx, proposals, now=now, allow_model=False)
-            if not proposals:
+            review = self._review_reading_proposals(reading_ctx, proposals, now=now)
+            if not review.proposals:
                 self.store.mark_observation_read(run.run_id, observation.observation_id, now=now,
                                                  article_reading=article_reading)
                 continue
@@ -984,8 +985,8 @@ class ResearchRunner:
             context = VerifyContext(
                 run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date), config=self.config,
                 store=self.store, opportunity=opportunity, entity=entity,
-                documents=all_documents, texts=all_texts)
-            decisions = verify_batch(proposals, context, now=now)
+                documents=all_documents, texts=all_texts, experiment_reviews=review.experiment_reviews)
+            decisions = verify_batch(review.proposals, context, now=now)
             batch = [d.claim for d in decisions if d.claim is not None]
             inserted_claims: list[Claim] = []
             inserted = self.store.add_claims(batch, inserted_claims=inserted_claims)
@@ -3595,15 +3596,26 @@ class ResearchRunner:
             self.store.log_event(run_id, "verifying", EventType.LLM_FALLBACK, details, **scope, now=self.clock())
         return proposals, article_reading
 
-    def _review_reading_proposals(self, context: ReadingContext, proposals: Sequence[Any], *,
-                                  now: str, allow_model: bool = True) -> Sequence[Any]:
-        if not needs_semantic_review(proposals):
-            return proposals
+    def _review_reading_proposals(self, context: ReadingContext, proposals: Sequence[ClaimProposal], *,
+                                  now: str, allow_model: bool = True, check_scoring: bool = False) -> SemanticReview:
+        rubric = self.config.rubric
+        experiments = {}
+        if allow_model:
+            for index, proposal in enumerate(proposals):
+                if proposal.dimension is not Dimension.DIRECTION or proposal.support is not Support.SUPPORT:
+                    continue
+                key = rubric.judgment_keys.get(proposal.judgment_key)
+                doc = context.documents.get(proposal.document_id)
+                if key is not None and doc is not None and requires_experiment_evidence(
+                        doc, proposal.dimension, rubric.fact_classes[key.fact_class].level_hint, proposal.fact):
+                    experiments[index] = key.description
+        if not proposals or (not experiments and not check_scoring and not needs_semantic_review(proposals)):
+            return SemanticReview(tuple(proposals), ())
         run, opportunity = context.run, context.opportunity
         scope = (run.run_id, opportunity.opportunity_id)
         chat = getattr(self.planner, "_chat_claims", None)
         budget = self.enforcer.budget(*scope)
-        use_model = (allow_model and callable(chat) and scope not in self._semantic_model_used
+        use_model = (allow_model and callable(chat) and (experiments or check_scoring or scope not in self._semantic_model_used)
                      and budget.model_calls_used + 2 < self.enforcer.model_calls_per_opportunity)
         task_id = context.observation.task_id
 
@@ -3612,7 +3624,10 @@ class ResearchRunner:
             return self._auxiliary_model_call(run, opportunity, "semantic_review", chat, system,
                                                payload, now=now, task_id=task_id)
 
-        review = review_high_impact(proposals, context, model=model if use_model else None)
+        criteria = ({key: spec.description for key, spec in rubric.judgment_keys.items()}
+                    if check_scoring else None)
+        review = review_high_impact(proposals, context, model=model if use_model else None,
+                                    scoring_criteria=criteria, experiment_criteria=experiments)
         if review.model_status in {"unavailable", "invalid"}:
             self.store.log_event(run.run_id, "verifying", EventType.LLM_FALLBACK, {
                 "kind": "semantic_review", "impact": "rules_review",
@@ -3623,12 +3638,12 @@ class ResearchRunner:
                 "narrowed": sum(row["status"] == "narrowed" for row in review.decisions),
                 "withheld": sum(row["status"] == "withheld" for row in review.decisions),
             }, opportunity_id=opportunity.opportunity_id, task_id=task_id, now=now)
-        return review.proposals
+        return review
 
     def _saved_evidence_review(self, run_id: str, opportunity_id: str) -> dict:
-        rows = self.store.list_events(run_id, limit=1, opportunity_id=opportunity_id,
+        rows = self.store.list_events(run_id, opportunity_id=opportunity_id,
                                       event_type=EventType.EVIDENCE_REVIEW.value)
-        return rows[0]["payload"] if rows else {}
+        return rows[-1]["payload"] if rows else {}
 
     def _review_saved_evidence(self, run: Run, opportunity: Opportunity, entity: Entity,
                                score: OpportunityScore | None, *, now: str) -> int:
@@ -3638,22 +3653,43 @@ class ResearchRunner:
                 or self._deadline_reached(run, self.clock())):
             return 0
         run_id, oid = run.run_id, opportunity.opportunity_id
-        if (self.enforcer.budget(run_id, oid).model_calls_used >= self.enforcer.model_calls_per_opportunity
-                or self._saved_evidence_review(run_id, oid)):
+        if self.enforcer.budget(run_id, oid).model_calls_used >= self.enforcer.model_calls_per_opportunity:
+            return 0
+        previous_review = self._saved_evidence_review(run_id, oid)
+        reviewed_ids = previous_review.get("document_ids") or ()
+        # A one-document review is an abstract recovery. A later packet of originals can still be reviewed.
+        if previous_review and len(reviewed_ids) != 1:
             return 0
 
         observations = self.store.list_observations(run_id, oid)
         available = self._documents(run_id)
-        document_ids = dict.fromkeys(filter(None, (opportunity.origin_document_id,
-            *(doc_id for observation in reversed(observations) for doc_id in observation.document_ids))))
+        claims = self.store.list_claims(oid, run_id)
+        anchors = {item.dimension: item.anchor for item in score.dimensions.values()}
+        document_ids = tuple(dict.fromkeys(filter(None, (opportunity.origin_document_id,
+            *(doc_id for observation in reversed(observations) for doc_id in observation.document_ids)))))
+        abstract_cap = self.config.thresholds.get("access_levels.anchor_caps.abstract", 5)
+        judgments = self.config.rubric.judgment_keys
+        rejected_ids = {claim.document_id for claim in claims
+                        if claim.status in {ClaimStatus.REJECTED, ClaimStatus.GAP}
+                        and claim.reason_code in {RC.R_ANCHOR_UNSUPPORTED, RC.R_ACCESS_LEVEL_INSUFFICIENT}
+                        and (judgment := judgments.get(claim.judgment_key)) is not None
+                        and min(abstract_cap, judgment.base_anchor) > (anchors.get(claim.dimension) or 0)}
+        recheck_abstracts = [doc_id for doc_id in document_ids if doc_id in rejected_ids and doc_id not in reviewed_ids
+                             and doc_id in available and available[doc_id].access_level is AccessLevel.ABSTRACT]
         documents, texts, fingerprints = {}, {}, set()
         limit = min(4, getattr(getattr(self.planner, "context_budget", None), "max_documents", 4))
-        if limit < 2:
+        if limit < 1:
             return 0
-        for doc_id in document_ids:
+        abstract_included = False
+        for doc_id in (*recheck_abstracts, *document_ids):
             document = available.get(doc_id)
-            if (document is None or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
-                    or document.content_fingerprint in fingerprints):
+            if document is None or document.content_fingerprint in fingerprints:
+                continue
+            is_abstract = document.access_level is AccessLevel.ABSTRACT
+            if is_abstract:
+                if abstract_included or doc_id not in recheck_abstracts:
+                    continue
+            elif document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}:
                 continue
             try:
                 text = self.store.get_verified_document_text(doc_id)
@@ -3663,19 +3699,19 @@ class ResearchRunner:
                 continue
             documents[doc_id], texts[doc_id] = document, text
             fingerprints.add(document.content_fingerprint)
+            abstract_included = abstract_included or is_abstract
             if len(documents) >= limit:
                 break
-        if len(documents) < 2:
+        if len(documents) < 2 and (previous_review or not abstract_included):
             return 0
 
         from ..evidence.verifier import VerifyContext, verify_batch
 
-        claims = self.store.list_claims(oid, run_id)
-        missing = [item.dimension.value_cn for item in score.dimensions.values() if item.anchor is None]
-        observation = ToolObservation(util.make_id("OBS", run_id, oid, "evidence_review"),
+        missing_labels = [dimension.value_cn for dimension, anchor in anchors.items() if anchor is None]
+        observation = ToolObservation(util.make_id("OBS", run_id, oid, "evidence_review", *documents),
                                       run_id, oid, "", "read_document", document_ids=tuple(documents), request_count=0)
         reading = build_reading_context(run=run, opportunity=opportunity, entity=entity, observation=observation,
-            documents=documents, texts=texts, claims=claims, question=f"综合核对尚缺证据的维度，包括{'、'.join(missing)}。")
+            documents=documents, texts=texts, claims=claims, question=f"综合核对尚缺证据的维度，包括{'、'.join(missing_labels)}。")
         proposals, review = self._read_original(reading, allow_additional=False, now=now, review=True)
         self.cancel_token.check()
         prior = {(claim.document_id, claim.judgment_key, claim.support,
@@ -3684,10 +3720,11 @@ class ResearchRunner:
         proposals = [proposal for proposal in proposals if (
             proposal.document_id, proposal.judgment_key, proposal.support,
             tuple(util.norm_for_match(citation.quote) for citation in proposal.citations)) not in prior]
-        proposals = self._review_reading_proposals(reading, proposals, now=now)
+        semantic = self._review_reading_proposals(reading, proposals, now=now, check_scoring=True)
         verification = VerifyContext(run_id=run_id, cutoff=util.parse_date(run.cutoff_date), config=self.config,
-            store=self.store, opportunity=opportunity, entity=entity, documents=documents, texts=texts)
-        decisions = verify_batch(proposals, verification, now=now)
+            store=self.store, opportunity=opportunity, entity=entity, documents=documents, texts=texts,
+            experiment_reviews=semantic.experiment_reviews)
+        decisions = verify_batch(semantic.proposals, verification, now=now)
         inserted: list[Claim] = []
         self.store.add_claims([item.claim for item in decisions if item.claim is not None], inserted_claims=inserted)
         accepted = [claim for claim in inserted if claim.status is ClaimStatus.ACCEPTED]
@@ -3697,6 +3734,7 @@ class ResearchRunner:
             "proposed": len(decisions), "accepted": len(accepted),
             "claim_ids": [claim.claim_id for claim in accepted],
             "reason_counts": dict(Counter(item.reason_code for item in decisions)),
+            "claim_rejections": review.get("claim_rejections", {}),
         }, opportunity_id=oid, now=now)
         return len(accepted)
 
@@ -3755,14 +3793,16 @@ class ResearchRunner:
         for (position, execution, context), (proposals, article_reading) in zip(targets, readings):
             if article_reading:
                 execution.observation.article_reading = article_reading
-            proposals = self._review_reading_proposals(context, proposals, now=now)
+            review = self._review_reading_proposals(context, proposals, now=now)
             results[position] = self._claims_for_execution(
-                run, opportunity, entity, execution, now=now, proposals=proposals)
+                run, opportunity, entity, execution, now=now, proposals=review.proposals,
+                experiment_reviews=review.experiment_reviews)
         return results
 
     def _claims_for_execution(self, run: Run, opportunity: Opportunity, entity: Entity,
                               result: Any, *, now: str,
                                proposals: Sequence[Any],
+                              experiment_reviews: tuple[ExperimentReview, ...] = (),
                                submission_trace: list[tuple[str, Any]] | None = None) -> list[ClaimDecision]:
         from ..evidence.verifier import (VerifyContext, procurement_attachment_facts, public_grant_facts,
                                          shared_inventory_facts, verified_grant_award_fact, verify_batch)
@@ -3845,7 +3885,7 @@ class ResearchRunner:
         context = VerifyContext(
             run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date), config=self.config,
             store=self.store, opportunity=opportunity, entity=entity,
-            documents=all_documents, texts=all_texts)
+            documents=all_documents, texts=all_texts, experiment_reviews=experiment_reviews)
         return verify_batch(proposals, context, now=now)
 
     def _log_verification(self, run: Run, opportunity: Opportunity, decisions: Sequence[ClaimDecision],

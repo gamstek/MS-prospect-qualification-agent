@@ -643,6 +643,83 @@ class VerifierAnchorGroundingTest(unittest.TestCase):
                                  fact_class="direction.material_method_task", quote=quote)
         self.assertTrue(verifier.verify_claim(proposal, ctx, now=NOW).accepted)
 
+    def test_abstract_fabrication_can_name_the_material_instead_of_a_specimen(self):
+        reported = "Porous membranes were fabricated by hot pressing at 160°C and their permeability was tested."
+        no_defects = "No cracks appeared when porous membranes were fabricated by hot pressing at 160°C."
+        simulated = "Porous membranes were fabricated using finite-element simulations at 160°C."
+        planned = "Porous membranes could be fabricated by hot pressing at 160°C."
+        document = make_doc(doc_type=DocType.PAPER, access_level=AccessLevel.ABSTRACT)
+        ctx = make_ctx(documents={"D-1": document}, texts={"D-1": "\n".join((reported, no_defects, simulated, planned))})
+        proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.material_method_task", quote=reported,
+                                 fact="该论文报告了多孔膜热压制备。")
+        for quote in (reported, no_defects):
+            with self.subTest(quote=quote):
+                result = verifier.verify_claim(dataclasses.replace(proposal, quote=quote), ctx, now=NOW)
+                self.assertEqual(result.claim.validated_anchor, 3)
+        for quote in (simulated, planned):
+            with self.subTest(quote=quote):
+                result = verifier.verify_claim(dataclasses.replace(proposal, quote=quote), ctx, now=NOW)
+                self.assertEqual(result.reason_code, "R_ANCHOR_UNSUPPORTED")
+
+    def test_explicit_denial_overrides_both_fabrication_pattern_and_semantic_support(self):
+        document = make_doc(doc_type=DocType.PAPER, access_level=AccessLevel.ABSTRACT)
+        for quote in (
+            "No porous membranes were fabricated by hot pressing at 160°C.",
+            "No physical experiments were performed; we used density functional theory.",
+            "Porous membranes were fabricated using finite-element simulations at 160°C.",
+            "本研究没有进行实物实验，相关制备过程仅用数值模拟分析。",
+        ):
+            ctx = make_ctx(documents={"D-1": document}, texts={"D-1": quote})
+            proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                     fact_class="direction.material_method_task", quote=quote,
+                                     fact="该论文报告了多孔膜的实际制备。")
+            review = verifier.ExperimentReview(proposal, proposal.citations[0], "模型标为支持")
+            for reviews in ((), (review,)):
+                with self.subTest(quote=quote, semantic_review=bool(reviews)):
+                    result = verifier.verify_claim(proposal, dataclasses.replace(ctx, experiment_reviews=reviews), now=NOW)
+                    self.assertEqual(result.reason_code, "R_ANCHOR_UNSUPPORTED")
+
+    def test_semantic_experiment_support_is_scoped_to_the_selected_citation(self):
+        observation = ("A spinning copper wheel quenched the molten alloy into thin ribbons. "
+                       "The comparison used virtual specimens.")
+        denial = "No physical experiments were performed for the computational comparison."
+        document = make_doc(doc_type=DocType.PAPER, access_level=AccessLevel.ABSTRACT)
+        ctx = make_ctx(documents={"D-1": document}, texts={"D-1": f"{observation}\n{denial}"})
+        proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.material_method_task", quote=observation,
+                                 fact="该论文报告了用铜轮甩带制备合金。",
+                                 additional_citations=(CitationExcerpt(denial, "摘要第二段"),))
+        for citation, expected in zip(proposal.citations, ("OK_ACCEPTED", "R_ANCHOR_UNSUPPORTED")):
+            with self.subTest(citation=citation):
+                review = verifier.ExperimentReview(proposal, citation, "模型标为支持")
+                result = verifier.verify_claim(proposal, dataclasses.replace(ctx, experiment_reviews=(review,)), now=NOW)
+                self.assertEqual(result.reason_code, expected)
+
+    def test_undated_official_context_cannot_book_a_rejected_experiment(self):
+        identity = "姓名：林华"
+        direction = "林华的团队研究多孔薄膜。"
+        denial = "本研究没有进行实物实验，相关制备过程仅用数值模拟分析。"
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="林华", primary_unit="东川大学")
+        opportunity = make_opp(entity, execution_unit="东川大学", project_ref=None, opportunity_type="research_task")
+        document = make_doc(source_id="S29", url="https://people.sample.edu.cn/lin", publisher="东川大学",
+                            title="林华 · 东川大学材料学院", doc_type=DocType.NEWS, publish_date=None)
+        ctx = make_ctx(entity=entity, opportunity=opportunity, documents={"D-1": document},
+                       texts={"D-1": f"{identity}\n{direction}\n{denial}"})
+        proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.material_method_task", quote=denial,
+                                 fact="林华课题组完成了试样的实际制备。", applicable_unit="东川大学")
+        profile = dataclasses.replace(proposal, judgment_key="DIR-MENTION", fact_class="direction.mention",
+                                      quote=direction, fact=direction)
+        proved = verifier.verify_claim(profile, ctx, now=NOW)
+        self.assertTrue(proved.accepted)
+        self.assertIs(proved.claim.support, Support.BACKGROUND)
+        for reviews in ((), (verifier.ExperimentReview(proposal, None, "原文明确否定"),)):
+            with self.subTest(semantic_review=bool(reviews)):
+                decision = verifier.verify_claim(proposal, dataclasses.replace(ctx, experiment_reviews=reviews), now=NOW)
+                self.assertEqual(decision.reason_code, "R_ANCHOR_UNSUPPORTED")
+                self.assertIs(decision.status, ClaimStatus.REJECTED)
+
     def test_affiliation_does_not_support_physical_experiment(self):
         affiliation = "署名：Guorui Feng | 作者单位：Taiyuan University of Technology"
         actual_test = (

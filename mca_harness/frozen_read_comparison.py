@@ -217,7 +217,7 @@ class _Arm:
         model_valid = planner.response_received and not model_event.get("fallback") and not model_event.get("error")
         retained_first_read = planner.response_received and reading.get("impact") == "kept_first_read"
         native_proposals = proposals if model_valid or retained_first_read else ()
-        reviewed = runner._review_reading_proposals(context, native_proposals, now=now, allow_model=False)
+        reviewed = runner._review_reading_proposals(context, native_proposals, now=now, allow_model=False).proposals
         spans = _spans(planner, document_id, execution.texts[document_id])
         receipt = {"document_id": document_id, "question": context.question,
                           "model_attempts": planner.attempts, "model_valid": model_valid, "model_event": model_event,
