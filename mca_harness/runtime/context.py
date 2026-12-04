@@ -59,12 +59,18 @@ class PlanningContext:
     research_review: tuple[dict, ...] = ()
     pending_originals: tuple[dict, ...] = ()
     comparison_followups: tuple[dict, ...] = ()
+    evidence_review: str = ""
 
     def card_ids(self) -> list[str]:
         return [c.card_id for c in self.available_cards]
 
     def gap_keys(self) -> list[str]:
         return [g.judgment_key or g.reason_code for g in self.gaps]
+
+    @property
+    def has_supplied_academic_target(self) -> bool:
+        return (self.opportunity.track.value == "academic" and self.entity.identity_status != "ambiguous"
+                and bool(self.entity.canonical_name and self.entity.primary_unit))
 
     def evidence_refs(self) -> tuple[str, ...]:
         claims = tuple(dict.fromkeys(claim.claim_id for claim in self.claims if claim.status is ClaimStatus.ACCEPTED))[-4:]
@@ -213,6 +219,7 @@ def context_summary(ctx: PlanningContext) -> dict[str, Any]:
         "card_state": [state for state in ctx.card_states if state.get("retry")],
         "budget": ctx.budget.to_dict(),
         "claims_accepted": sum(1 for c in ctx.claims if c.status.value == "accepted"),
+        "subject_given": ctx.has_supplied_academic_target,
         "documents": len(ctx.documents),
         "observations": len(ctx.observations),
     }

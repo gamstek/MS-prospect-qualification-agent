@@ -1,6 +1,7 @@
 """Narrow facts that can be retained from exact university originals."""
 
 import re
+from datetime import date, timedelta, timezone
 
 from .. import util
 from ..domain import AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, Support
@@ -36,6 +37,73 @@ _EXPERIMENT_METHOD = re.compile(
     r"(?:原子力|扫描电子|透射电子)显微镜|拉伸试验|压缩试验|疲劳试验|力学性能测试|金相分析|"
     r"\b(?:SEM|TEM|STEM|XRD|Raman|FTIR|DSC|TGA|AFM|ICP-MS)\b)", re.I,
 )
+PROFILE_SNAPSHOT = "ACADEMIC_PROFILE_SNAPSHOT"
+
+
+def university_original_matches(document, text, entity, config) -> bool:
+    """Check that a public original is published by the scholar's institution."""
+    from ..tools.connectors.academic_portal import campus_root, publisher_matches
+
+    return (document.run_id == entity.run_id
+            and document.source_id in {"S29", "S33"}
+            and document.access_level in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            and bool(entity.primary_unit)
+            and bool(campus_root(document.url, config.policy))
+            and publisher_matches(entity.primary_unit, document.title, text, document.publisher))
+
+
+def _academic_fetch_day(document) -> date | None:
+    fetched = util.parse_datetime(getattr(document, "fetched_at", None))
+    if fetched is None or fetched.tzinfo is None:
+        return None
+    return fetched.astimezone(timezone(timedelta(hours=8))).date()
+
+
+def academic_snapshot_available(document, cutoff: str | date | None) -> bool:
+    deadline = util.parse_date(cutoff)
+    day = util.parse_date(getattr(document, "publish_date", None)) or _academic_fetch_day(document)
+    return not (deadline and day and day > deadline)
+
+
+def academic_snapshot_day(document, cutoff: str | date | None) -> date | None:
+    return _academic_fetch_day(document) if academic_snapshot_available(document, cutoff) else None
+
+
+def academic_profile_has_subject(document, original, entity) -> bool:
+    """Check that a profile's heading identifies the scholar whose details are being read."""
+    if document.doc_type not in {DocType.NEWS, DocType.OTHER}:
+        return False
+    names = {util.norm_for_match(name).casefold() for name in (entity.canonical_name, *entity.aliases) if name}
+    title = util.norm_for_match(document.title or "").casefold()
+    for line in original.splitlines()[:45]:
+        field, colon, label = util.nfkc(line).partition(":")
+        if colon and field.strip() in {"姓名", "教师姓名"}:
+            return util.norm_for_match(label).casefold() in names
+        if util.norm_for_match(field).casefold() in names:
+            return True
+    return any(name and title.startswith(name) and name in util.norm_for_match(original[:2000]).casefold()
+               for name in names)
+
+
+def faculty_research_link(document, original, entity, config, *, cutoff, value: str, quote: str) -> str:
+    """Allow a campus link quoted verbatim from the scholar's own official profile."""
+    from ..tools.connectors.academic_portal import campus_root
+    from ..runtime.academic_seeds import grant_campus_entry_url
+
+    if (entity is None or not isinstance(value, str) or not isinstance(quote, str) or not value or len(value) > 300
+            or len(quote) > 600 or quote not in original
+            or not academic_snapshot_available(document, cutoff)
+            or not university_original_matches(document, original, entity, config)
+            or not academic_profile_has_subject(document, original, entity)):
+        return ""
+    if not any(match.rstrip(".,;)）]") == value
+               for match in re.findall(r"https?://[^\s<>'\"，。；、]+", quote)):
+        return ""
+    url = grant_campus_entry_url(value, config.policy)
+    if (url and util.url_key(url) != util.url_key(document.url)
+            and campus_root(url, config.policy) == campus_root(document.url, config.policy)):
+        return url
+    return ""
 
 
 def _team_on_university_original(document, text, entity, opportunity, config):

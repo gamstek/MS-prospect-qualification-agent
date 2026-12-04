@@ -69,6 +69,14 @@ _FUNDING_CLAUSE_BOUNDARY = re.compile(r"[)）；;。!?！？]|(?:\r?\n[ \t]*){2,
 _AWARD_LABEL = re.compile(r"(?:grant|award|project|contract|funding)\s*(?:no(?:s\.?|\.)?|number(?:s)?|id)s?\s*[:：.#]?"
                           r"|(?:项目|课题|基金|资助)(?:编号|号|代码)|批准号", re.I)
 _AWARD_TOKEN = re.compile(r"[A-Za-z0-9](?:[-A-Za-z0-9/_.]{2,38})[A-Za-z0-9]")
+_PROFILE_PROJECT_HEADING = re.compile(r"(?:科研项目|研究项目|承担.{0,12}项目|主持.{0,12}项目)(?:\s*[(（][^()（）]*[)）])?\s*[:：]?")
+_PROFILE_PROJECT_NUMBER = re.compile(r"(?<![A-Za-z0-9.-])(?:\d{8,12}|(?:\d{4})?[A-Z]{2,5}-?\d{5,12})(?![A-Za-z0-9.-])")
+_PROFILE_PROJECT_OWNER = re.compile(
+    r"(?:负责人|主持人|牵头人)\s*(?:[:=]|为|是)\s*(?P<labelled>[^,。;:()，；（）]{2,36})"
+    r"|(?:项目(?:共同)?负责人|课题负责人|主持人|牵头人)\s*(?P<adjacent>[\u3400-\u9fff]{2,8})(?=[,。;()]|$)"
+    r"|由\s*(?P<acting>[^,。;:()，；（）]{2,36}?)\s*(?:主持|牵头|负责)(?=[,。;()]|$)"
+)
+_PROFILE_OWNER_TITLE = re.compile(r"(?:副?教授|副?研究员|(?:高级)?工程师|博士|院士|老师)$")
 _INSTRUMENT_TOPICS = (
     (re.compile(r"electron\s*microscop(?:y|e)|电子显微(?:镜|成像|表征)|电子显微学", re.I), "电子显微镜"),
     (re.compile(r"x[- ]?ray\s+diffraction|X射线衍射", re.I), "X射线衍射仪"),
@@ -146,11 +154,13 @@ def academic_funding_programs(document, original: str, *, entity, opportunity, c
     unit, name = (entity.primary_unit if entity else ""), (entity.canonical_name if entity else "")
     if (not unit or not name or not opportunity or opportunity.track is not Track.ACADEMIC
             or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
-            or not document.publish_date or document.publish_date > cutoff
+            or (document.publish_date and document.publish_date > cutoff)
             or not (campus_root(document.url, config.policy)
                     or (util.official_cn_domain_rank(document.url) == 0 and config.policy.domain_allowed(document.url)))):
         return ()
     result = {}
+    if not document.publish_date:
+        return ()
     for line_number, line in enumerate(original.splitlines(), 1):
         if name not in line or not institution_mentioned(unit, line):
             continue
@@ -235,6 +245,68 @@ def paper_funding_seeds(document: DocumentVersion, original: str) -> tuple[Paper
                 if prior is None or (seed.recipient_hint and not prior.recipient_hint):
                     seeds[code.casefold()] = seed
     return tuple(seeds.values())
+
+
+def profile_funding_seeds(document: DocumentVersion, original: str, *, entity: Entity,
+                          config: Config, cutoff: str) -> tuple[PaperGrantSeed, ...]:
+    """Recover project numbers from the target's own profile section for lookup only."""
+    if (not entity.primary_unit or document.doc_type not in {DocType.NEWS, DocType.OTHER, DocType.PROJECT_RECORD}
+            or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            or (document.publish_date and document.publish_date > cutoff)
+            or not campus_root(document.url, config.policy)
+            or not publisher_matches(entity.primary_unit, document.title, original, document.publisher)):
+        return ()
+    names = {util.norm_for_match(name).casefold() for name in (entity.canonical_name, *entity.aliases) if name}
+    lines = original.splitlines()
+    sections = enumerate(lines[:65], start=1)
+    for heading_line, line in sections:
+        if _profile_project_heading(line):
+            break
+        if re.match(r"\s*(?:其他成员|团队成员|通讯地址|联系方式|邮箱|电子邮件)\s*[:：]?", line):
+            return ()
+    else:
+        return ()
+    labels = (*re.split(r"[-—–_|｜·]", document.title), *lines[:min(6, heading_line - 1)])
+    if not names.intersection(util.norm_for_match(label).casefold() for label in labels):
+        return ()
+
+    seeds: dict[str, PaperGrantSeed] = {}
+    for line_number, line in sections:
+        line = line.strip()
+        if not line:
+            continue
+        normalized = util.nfkc(line)
+        if (_profile_project_heading(normalized) or re.match(
+                r"(?:通讯地址|联系方式|邮箱|电子邮件|团队成员|其他成员|代表性(?:论文|成果)|主要(?:论文|成果))",
+                normalized)):
+            break
+        if (len(normalized) > 300 or not re.search(r"基金|专项|计划|项目|课题", normalized)
+                or not re.search(r"主持|负责人|牵头", normalized)
+                or re.search(r"拟申报|拟立项|尚未获批|未获资助", normalized)
+                or not _profile_project_owner_matches(normalized, names)):
+            continue
+        numbers = _PROFILE_PROJECT_NUMBER.findall(normalized)
+        if len(numbers) == 1:
+            number = numbers[0]
+            context = normalized[:normalized.index(number)].strip(" ,:，：")
+            seeds.setdefault(number.casefold(), PaperGrantSeed(
+                number, line, f"项目列表 · 第 {line_number} 行", line_number, context, entity.canonical_name))
+    return tuple(seeds.values())
+
+
+def _profile_project_heading(line: str) -> bool:
+    return bool(len(line) < 45 and _PROFILE_PROJECT_HEADING.search(line)
+                and not _PROFILE_PROJECT_NUMBER.search(line))
+
+
+def _profile_project_owner_matches(line: str, names: set[str]) -> bool:
+    for match in _PROFILE_PROJECT_OWNER.finditer(line):
+        value = next(part for part in match.groups() if part is not None)
+        owners = {util.norm_for_match(_PROFILE_OWNER_TITLE.sub("", part.strip())).casefold()
+                  for part in re.split(r"[、/&]|\s+and\s+", value, flags=re.I)}
+        if "本人" not in owners and not names.intersection(owners):
+            return False
+    return True
 
 
 def grant_lead_priority(seed: PaperGrantSeed, document: DocumentVersion, entity: Entity) -> int:

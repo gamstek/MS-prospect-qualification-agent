@@ -49,8 +49,10 @@ def evaluate_academic_workflow(
     tasks = tuple(claim.claim_id for claim in scoped if claim.status == ClaimStatus.ACCEPTED
                   and claim.support == Support.SUPPORT and claim.fact_class in task_classes)
     scope_bound = _bound_scope(opportunity, entity, scoped, documents, score, task_classes) if parallel else None
-    if score.qualification.get("status") != "pass" or scope_bound is False:
+    if score.qualification.get("status") != "pass":
         association = WorkflowStep("pending", "学者身份待消歧，需核姓名、单位或正式任职原件")
+    elif scope_bound is False:
+        association = WorkflowStep("pending", "已定位学者，需核实材料任务实际由哪个执行团队承担")
     elif not tasks:
         association = WorkflowStep("pending", "需用可定位原件把材料实物实验或平台任务对应到本人及执行单元")
     else:

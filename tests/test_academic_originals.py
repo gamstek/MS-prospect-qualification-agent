@@ -1,14 +1,115 @@
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 
 from mca_harness import domain
 from mca_harness.evidence.academic_originals import (
+    PROFILE_SNAPSHOT,
+    faculty_research_link,
     is_university_research_funding_fact,
     is_university_sample_method_fact,
     university_research_funding_fact,
     university_sample_method_fact,
 )
+from mca_harness.reporting.publish import check_original_evidence
+from mca_harness.runtime.planner import LlmConfig
+from mca_harness.runtime.react import ReActPlanner
+from mca_harness.runtime.runner import ResearchRunner
+from mca_harness.tools.base import ExecutionResult
 from tests.test_acceptance import AcceptanceBase
+
+
+class UniversityFacultySnapshotTests(AcceptanceBase):
+    def setUp(self):
+        super().setUp()
+        self.entity, self.opportunity = self.add_entity(name="林华", unit="东川大学", identity="pending")
+        self.identity = "林华任东川大学材料学院教授，主持该实验组的日常工作。"
+        self.transfer = "实验组与合作方采用双签交割单，样品离开实验室前由双方复核。"
+        self.funding = "项目合作依托先进陶瓷产业协同计划。"
+        self.original = "\n".join(("实验组工作手记", self.identity, self.transfer, self.funding,
+                                    "版权所有:东川大学 陕ICP备05001571号"))
+        self.doc = self.add_document(text=self.original, title="实验组工作手记", publisher="",
+                                     url="https://people.sample.edu.cn/lin/team", publish_date=None,
+                                     source_id="S29", doc_type=domain.DocType.NEWS,
+                                     access_level=domain.AccessLevel.ARTICLE_TEXT)
+        self.documents = {self.doc.document_id: self.doc}
+        self.texts = {self.doc.document_id: self.original}
+
+    def test_keeps_model_selected_background_and_followup_from_unstructured_webpage(self):
+        observation = domain.ToolObservation("OBS-profile", self.run.run_id, self.opportunity.opportunity_id,
+                                             "T-profile", "read_document", document_ids=(self.doc.document_id,))
+        execution = ExecutionResult(observation, (self.doc,), self.texts)
+        planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "test"))
+        self.addCleanup(planner.close)
+        response = {"claims": []}
+
+        def read_original(system, user):
+            self.assertIn("保留有价值的意外发现", system)
+            self.assertEqual(json.loads(user)["documents"][0]["text"], self.original)
+            return response
+
+        planner._chat = read_original
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=object(), planner=planner)
+        def evaluate():
+            return runner._claims_for_executions(self.run, self.opportunity, self.entity, [execution],
+                                                 now=self.doc.fetched_at)[0]
+        self.assertEqual(evaluate(), [])
+        response["claims"] = [
+            {"judgment_key": "DIR-IDENTITY", "fact": "林华任东川大学材料学院教授。", "quote": self.identity,
+             "document_id": self.doc.document_id, "locator": "正文第一段"},
+            {"judgment_key": "COM-GENERIC", "support": "background", "fact": self.transfer, "quote": self.transfer,
+             "document_id": self.doc.document_id, "locator": "正文第二段",
+             "additional_citations": [{"quote": self.identity, "locator": "正文第一段"}]},
+        ]
+        response["leads"] = [{"kind": "search_term", "value": "先进陶瓷产业协同计划",
+                              "document_id": self.doc.document_id, "quote": self.funding}]
+        decisions = evaluate()
+        self.assertEqual(len(decisions), 2)
+        self.assertTrue(all(decision.accepted for decision in decisions),
+                        [(decision.reason_code, decision.reasons) for decision in decisions])
+        claims = [decision.claim for decision in decisions]
+        self.assertTrue(all(PROFILE_SNAPSHOT in claim.reasons and claim.validated_anchor is None for claim in claims))
+        self.assertEqual([lead["value"] for lead in observation.article_reading["leads"]], ["先进陶瓷产业协同计划"])
+        issues, ids = check_original_evidence(claims, self.documents, read_text=self.ledger.get_verified_document_text,
+                                              min_quote=8, cutoff=self.run.cutoff_date)
+        self.assertEqual(issues, [])
+        self.assertEqual(len(ids), len(claims))
+
+    def test_undated_context_requires_subject_publisher_and_project_claim_still_needs_date(self):
+        proposal = domain.ClaimProposal(
+            "PUR-WEAK", domain.Dimension.PURCHASING_POWER, self.funding, self.funding, "正文第三段",
+            self.doc.document_id, applicable_unit=self.opportunity.execution_unit, support=domain.Support.BACKGROUND,
+            additional_citations=(domain.CitationExcerpt(self.identity, "正文第一段"),))
+        profile = replace(self.doc, title="林华 · 实验组工作手记")
+        from_profile = replace(proposal, support=domain.Support.SUPPORT, additional_citations=())
+        decision, = self.verify(self.entity, self.opportunity, [from_profile],
+                                {profile.document_id: profile}, self.texts)
+        self.assertTrue(decision.accepted)
+        self.assertIs(decision.claim.support, domain.Support.BACKGROUND)
+        self.assertIsNone(decision.claim.validated_anchor)
+        for doc, edit in (
+            (self.doc, replace(proposal, additional_citations=())),
+            (replace(self.doc, url="https://people.sample.edu.cn.other.cn/lin/team"), proposal),
+            (replace(self.doc, doc_type=domain.DocType.PAPER), proposal),
+            (replace(self.doc, fetched_at="2026-11-26T00:00:00Z"), proposal),
+        ):
+            with self.subTest(url=doc.url, edit=edit.support, time=doc.fetched_at, citations=len(edit.citations)):
+                decision, = self.verify(self.entity, self.opportunity, [edit], {doc.document_id: doc}, self.texts)
+                self.assertFalse(decision.accepted)
+
+    def test_static_homepage_does_not_need_a_publication_date_or_fetch_timestamp(self):
+        profile = replace(self.doc, title="林华 · 实验组工作手记", fetched_at=None)
+        proposal = domain.ClaimProposal(
+            "DIR-MENTION", domain.Dimension.DIRECTION, self.transfer, self.transfer, "正文第二段",
+            profile.document_id, applicable_unit=self.opportunity.execution_unit)
+        decision, = self.verify(self.entity, self.opportunity, [proposal], {profile.document_id: profile}, self.texts)
+        self.assertTrue(decision.accepted)
+        self.assertIs(decision.claim.support, domain.Support.BACKGROUND)
+        issues, ids = check_original_evidence([decision.claim], {profile.document_id: profile},
+                                              read_text=self.ledger.get_verified_document_text,
+                                              min_quote=8, cutoff=self.run.cutoff_date)
+        self.assertEqual(issues, [])
+        self.assertEqual(ids, {decision.claim.claim_id})
 
 
 class UniversityResearchFundingTests(AcceptanceBase):

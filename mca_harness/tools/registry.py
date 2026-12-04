@@ -337,8 +337,10 @@ class ToolRegistry:
         institution_scope = {}
         followup = params.get("evidence_followup")
         kind = str(followup.get("kind") or "") if isinstance(followup, Mapping) else ""
+        funding_profile = kind == "project_number" and followup.get("funding_profile") is True
         work_scope = {}
-        followup_original = (self._linked_original(task, followup.get("origin_document_id"))
+        followup_original = (self._linked_original(task, followup.get("origin_document_id"),
+                                                   allow_undated=funding_profile)
                              if task.sources and card.card_id in {"Q03", "Q04", "Q05", "Q14", "Q27"}
                              and isinstance(followup, Mapping) else None)
         if kind in _ACADEMIC_WORK_CARDS:
@@ -380,14 +382,14 @@ class ToolRegistry:
         grant_campus = {}
         grant_institution = {}
         if card.card_id == "Q05" and kind == "project_number":
-            grant_reference, grant_publisher = self._verified_paper_grant(
-                followup, followup_original, entity=entity,
+            grant_reference, grant_publisher = self._verified_grant_reference(
+                task, followup, followup_original, entity=entity,
                 route_publisher=(not self.offline_only and followup.get("stage") != "grant_institution"
                                  and "S29" in (task.sources or ())
                                  and self.config.thresholds.get("qualification.official_grant_routing", False)),
             )
             if not grant_reference:
-                raise PolicyDenied("资助编号补查需要在本机会回读论文的同一原文段中核实编号",
+                raise PolicyDenied("资助编号补查需要本机会已回读原件中的同一项目编号",
                                    detail={"reason_code": RC.P_DEPENDENCY_UNMET})
             if followup.get("stage") == "grant_campus":
                 grant_campus = self._verified_grant_campus(task, followup, grant_reference, opportunity, entity)
@@ -428,6 +430,10 @@ class ToolRegistry:
                 raise PolicyDenied("Q15 需要先核实采购人和项目或包号",
                                    detail={"reason_code": RC.P_DEPENDENCY_UNMET})
         sources = ("S29",) if institution_scope else tuple(task.sources or card.source_ids or ())
+        if (not (self.offline_only or exact_evidence_followup) and card.card_id == "Q14"
+                and str(getattr(opportunity, "track", "")) == "academic" and "S29" in card.source_ids
+                and sources and set(sources) <= {"S34", "S35", "S37"}):
+            sources = ("S29",)
         regional_project = ""
         named_grants = (not (self.offline_only or exact_evidence_followup)
                         and str(getattr(opportunity, "track", "")) == "academic" and card.card_id == "Q05"
@@ -446,7 +452,7 @@ class ToolRegistry:
             regional_project = project_hint(self._as_dict(entity).get("material_direction"))
             if regional_project:
                 sources = ("S43",)
-            elif not named_grants and (not task.sources or "S38" not in task.sources):
+            elif named_grants or not task.sources or "S38" not in task.sources:
                 sources = tuple(dict.fromkeys((*sources, "S43")))
         traced_scope = {}
         if "S41" in sources or ("S42" in sources and not lot_scope):
@@ -599,10 +605,24 @@ class ToolRegistry:
                 request.entity["attrs"] = {**(request.entity.get("attrs") or {}), "stock_code": industry_route["stock_code"]}
         for key in ("academic_named_grants", "verified_profile_recovery_host", "academic_reference_title",
                     "academic_material_topic", "verified_academic_construction", "verified_academic_funding_program",
-                    "verified_profile_campus_entries", "funding_annual_queries"):
+                    "verified_profile_campus_entries", "funding_annual_queries",
+                    "academic_regional_grant_discovery", "verified_grant_discovery_hosts"):
             request.filters.pop(key, None)
         if named_grants:
             request.filters["academic_named_grants"] = True
+            request.filters["academic_regional_grant_discovery"] = not regional_project
+            if self.store:
+                from ..runtime.academic_seeds import verified_grant_campuses
+
+                observations = self.store.list_observations(task.run_id, task.opportunity_id)
+                documents = {document_id: self.store.find_document(document_id)
+                             for observation in observations if observation.tool == TOOL_READ_DOCUMENT
+                             for document_id in observation.document_ids}
+                roots = verified_grant_campuses(observations, documents, self.store.get_document_text,
+                                               entity=entity, config=self.config,
+                                               cutoff=self.store.get_run(task.run_id).cutoff_date)
+                if roots:
+                    request.filters["verified_grant_discovery_hosts"] = tuple(roots)[:2]
         if discovery_kind:
             self._bind_academic_discovery(task, card.card_id, request, discovery)
         if exact_evidence_followup:
@@ -760,10 +780,9 @@ class ToolRegistry:
             return None
         return document
 
-    def _verified_paper_grant(self, followup: Mapping[str, Any], document,
-                             *, route_publisher: bool = False, entity=None) -> tuple[str, str]:
-        if (document is None or document.doc_type != DocType.PAPER
-                or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)):
+    def _verified_grant_reference(self, task: QueryTask, followup: Mapping[str, Any], document,
+                                  *, route_publisher: bool = False, entity=None) -> tuple[str, str]:
+        if document is None or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT):
             return "", ""
         reference = str(followup.get("identifier") or "")
         if not re.fullmatch(r"[A-Za-z0-9][-A-Za-z0-9/_.]{3,39}", reference):
@@ -772,6 +791,18 @@ class ToolRegistry:
         if not isinstance(quotes, (list, tuple)):
             return "", ""
         original = self.store.get_document_text(document.document_id) or ""
+        if followup.get("funding_profile") is True:
+            from ..runtime.academic_seeds import paper_grant_publisher, profile_funding_seeds
+
+            if entity is None:
+                return "", ""
+            cutoff = self.store.get_run(task.run_id).cutoff_date
+            for seed in profile_funding_seeds(document, original, entity=entity, config=self.config, cutoff=cutoff):
+                if seed.identifier == reference and seed.quote in quotes:
+                    return reference, paper_grant_publisher(seed, self.config, entity) if route_publisher else ""
+            return "", ""
+        if document.doc_type != DocType.PAPER:
+            return "", ""
         if followup.get("funding_acknowledgment") is True:
             from ..runtime.academic_seeds import paper_funding_seeds, paper_grant_publisher
 
@@ -959,7 +990,9 @@ class ToolRegistry:
         followup = search.params.get("evidence_followup")
         if not isinstance(followup, Mapping):
             return {}
-        original = self._linked_original(task, followup.get("origin_document_id"))
+        original = self._linked_original(task, followup.get("origin_document_id"),
+                                         allow_undated=(followup.get("kind") == "project_number"
+                                                        and followup.get("funding_profile") is True))
         campus_route = followup.get("stage") == "grant_campus"
         institution_scope = followup.get("stage") == "grant_institution" and bool(followup.get("campus_document_id"))
         source = "S33" if campus_route else "S29"
@@ -988,7 +1021,8 @@ class ToolRegistry:
                                    detail={"reason_code": RC.P_DEPENDENCY_UNMET})
             return {"kind": "funding_program", "program": program, "search_task_id": search_id,
                     "origin_document_id": original.document_id, "person": entity.canonical_name}
-        reference, _ = self._verified_paper_grant(followup, original) if kind == "project_number" else ("", "")
+        reference, _ = (self._verified_grant_reference(task, followup, original, entity=entity)
+                        if kind == "project_number" else ("", ""))
         if not reference or not any(item.identifiers.get("grant_reference") == reference for item in candidates):
             raise PolicyDenied("资助项目补查回读须关联同编号的已执行检索",
                                detail={"reason_code": RC.P_DEPENDENCY_UNMET})
@@ -1058,6 +1092,17 @@ class ToolRegistry:
             raise PolicyDenied(
                 f"来源不在本批配置: {source_id}",
                 detail={"reason_code": RC.P_POLICY_DENIED})
+        if profile_id := params.get("faculty_link_origin_id"):
+            from ..evidence.academic_originals import faculty_research_link
+
+            origin = self._linked_original(task, profile_id, allow_undated=True)
+            if (source_id != "S29" or origin is None
+                    or faculty_research_link(origin, self.store.get_document_text(origin.document_id) or "", entity,
+                                             self.config, cutoff=self.store.get_run(task.run_id).cutoff_date,
+                                             quote=str(params.get("faculty_link_quote") or ""),
+                                             value=str(params.get("faculty_link_value") or "")) != url):
+                raise PolicyDenied("团队或实验室入口须来自本机会已回读的同校官网原文",
+                                   detail={"reason_code": RC.P_DEPENDENCY_UNMET})
         if source_id == "S40" and url and not self.offline_only:
             from .connectors.lab_operations import official_lab_url
 

@@ -45,6 +45,7 @@ from ..domain import (
     Conflict,
     Dimension,
     DocType,
+    DocumentVersion,
     Entity,
     Opportunity,
     RC,
@@ -750,7 +751,9 @@ def _academic_procurement_scope(doc: Any, text: str, ctx: VerifyContext) -> bool
     if _attr(ctx.opportunity, "track", None) != Track.ACADEMIC:
         return False
     identifiers = _attr(doc, "identifiers", {}) or {}
-    if identifiers.get("institution_procurement"):
+    if (identifiers.get("institution_procurement")
+            or (identifiers.get("candidate_scope") == "institution_lead"
+                and _attr(doc, "doc_type", None) == DocType.PROCUREMENT_NOTICE)):
         return True
     # First-pass web search can label an official correction as news.
     from ..tools.connectors.procurement import institution_procurement_anchor
@@ -1214,7 +1217,8 @@ def verify_claim(
     if issue:
         return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED, (issue,), now, doc)
     cap = _anchor_cap(config, doc)
-    if int(fc.level_hint) > cap:
+    context_only = support == Support.BACKGROUND.value and _access(doc) in {"abstract", "article_text", "full_text"}
+    if int(fc.level_hint) > cap and not context_only:
         return _reject(proposal, ctx, dim, RC.R_ACCESS_LEVEL_INSUFFICIENT, (), now, doc)
 
     # -- step 2: subject / unit / scope ------------------------------------ #
@@ -1352,14 +1356,33 @@ def verify_claim(
     # -- step 3: dates / window -------------------------------------------- #
     publish = util.parse_date(_attr(doc, "publish_date", None))
     cutoff = _cutoff(ctx)
+    profile_snapshot = False
+    months = window_months_for(fact_class, config, support=support)
+    outside_window = bool(publish and not util.in_window(publish, cutoff, months))
+    if (publish is None and isinstance(doc, DocumentVersion) and isinstance(entity, Entity)
+            and isinstance(ctx.opportunity, Opportunity) and ctx.opportunity.track is Track.ACADEMIC
+            and entity.identity_status != "ambiguous"
+            and doc.doc_type in {DocType.NEWS, DocType.OTHER, DocType.FACILITY_NOTICE}
+            and support in {Support.SUPPORT.value, Support.BACKGROUND.value}):
+        from .academic_originals import academic_profile_has_subject, academic_snapshot_available, university_original_matches
+
+        excerpt = util.norm_for_match(quote_norm).casefold()
+        profile_snapshot = (
+            academic_snapshot_available(doc, cutoff)
+            and university_original_matches(doc, text, entity, config)
+            and (academic_profile_has_subject(doc, text, entity)
+                 or any(util.norm_for_match(name).casefold() in excerpt
+                        for name in (entity.canonical_name, *entity.aliases) if name and util.norm_for_match(name)))
+        )
+        if profile_snapshot and judgment_key != "DIR-IDENTITY":
+            support = Support.BACKGROUND.value
+            proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
     if publish is None:
-        if not (shared_inventory and _inventory_read_day(doc) == cutoff
-                and _access(doc) in {"full_text", "article_text"}):
+        if not profile_snapshot and not (shared_inventory and _inventory_read_day(doc) == cutoff
+                                         and _access(doc) in {"full_text", "article_text"}):
             return _reject(proposal, ctx, dim, RC.R_DATE_MISSING, (), now, doc)
     elif publish > cutoff:
         return _reject(proposal, ctx, dim, RC.R_DATE_AFTER_CUTOFF, (), now, doc)
-    months = window_months_for(fact_class, config, support=support)
-    outside_window = bool(publish and not util.in_window(publish, cutoff, months))
     historical_background = (outside_window and support == Support.BACKGROUND.value
                              and _official_historical_context(doc, ctx, quote_norm, judgment_key))
     if outside_window and not historical_background:
@@ -1529,7 +1552,7 @@ def verify_claim(
         validated_anchor: int | None = None
     elif support == Support.REBUTTAL.value:
         validated_anchor = 0
-    elif is_scored_fact:
+    elif is_scored_fact and not profile_snapshot:
         validated_anchor = int(fc.level_hint)
     else:
         validated_anchor = None
@@ -1542,6 +1565,10 @@ def verify_claim(
         reasons.append("GROUP_BACKGROUND_UNSCORED")
     if historical_background:
         reasons.append("HISTORICAL_BACKGROUND")
+    if profile_snapshot:
+        from .academic_originals import PROFILE_SNAPSHOT
+
+        reasons.append(PROFILE_SNAPSHOT)
     if construction_background:
         reasons.append("INDUSTRY_CONSTRUCTION_CONTEXT_ONLY")
     if academic_intent_background:

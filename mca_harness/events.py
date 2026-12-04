@@ -69,6 +69,7 @@ class EventType(str, Enum):
     # evidence / verification
     CLAIMS_VERIFIED = "claims_verified"
     SEMANTIC_REVIEW = "semantic_review"
+    EVIDENCE_REVIEW = "evidence_review"
     CLAIM_SUBMIT_DENIED = "claim_submit_denied"
     CONFLICT = "conflict"
     CONFLICT_RESOLVED = "conflict_resolved"

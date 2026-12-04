@@ -1042,9 +1042,17 @@ class Store:
             params.append(int(limit))
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
-    def list_events(self, run_id: str, limit: int | None = None) -> list[dict]:
-        sql = "SELECT payload FROM audit WHERE run_id=? ORDER BY seq"
+    def list_events(self, run_id: str, limit: int | None = None, *,
+                    opportunity_id: str | None = None, event_type: str | None = None) -> list[dict]:
+        sql = "SELECT payload FROM audit WHERE run_id=?"
         params: list[Any] = [run_id]
+        if opportunity_id is not None:
+            sql += " AND opportunity_id=?"
+            params.append(opportunity_id)
+        if event_type is not None:
+            sql += " AND event_type=?"
+            params.append(event_type)
+        sql += " ORDER BY seq"
         if limit:
             sql += " LIMIT ?"
             params.append(limit)

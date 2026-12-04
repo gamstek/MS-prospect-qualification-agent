@@ -18,6 +18,8 @@ _ACADEMIC_SUFFIXES = (".edu.cn", ".ac.cn", ".cas.cn", ".ac.uk", ".edu.hk", ".edu
 _CAMPUS_LABEL = re.compile(r"^([^，、。；：:]{2,40}?(?:大学|科学院|研究院|研究所))(?:[\s·-]*.+)$")
 _SITE_SUFFIX = re.compile(r".{0,30}(?:网站|官网|新闻网|新闻中心|主页|学院|系|科研处|科技处|科研院|中心|实验室|"
                           r"共享(?:服务|管理)?平台|管理平台|设备平台|管理系统|师资队伍)$")
+_COPYRIGHT = re.compile(r"^\s*(?:版权所有|主办单位|网站名称)\s*[:：]?\s*")
+_ICP_SUFFIX = re.compile(r"\s+(?:[\u3400-\u9fff]{1,3}\s*)?ICP\s*(?:备|证)\s*\d[\d-]*号.*$", re.I)
 
 
 def campus_root(url: str, policy=None) -> str:
@@ -52,7 +54,10 @@ def publisher_matches(unit: str, title: str, original: str = "", publisher: str 
     labels = [publisher, *re.split(r"[-—–_|｜·]", title), *lines[:18], *lines[-15:]]
     names = tuple(util.norm_for_match(name).casefold() for name in institution_labels(unit))
     for value in labels:
-        label = util.norm_for_match(re.sub(r"^(?:版权所有|主办单位|网站名称)\s*[:：]?\s*", "", value)).casefold()
+        value, footer = _COPYRIGHT.subn("", util.nfkc(value), count=1)
+        if footer:
+            value = _ICP_SUFFIX.sub("", value)
+        label = util.norm_for_match(value).casefold()
         if any(label == name or (label.startswith(name) and _SITE_SUFFIX.fullmatch(label[len(name):])) for name in names):
             return True
     return False

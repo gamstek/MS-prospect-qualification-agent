@@ -60,6 +60,33 @@ class LocalHistoryDataLayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(thread["metadata"], {"chat_profile": "offline"})
         self.assertEqual([item["output"] for item in thread["steps"]], [request["output"], "研究完成"])
 
+    async def test_existing_research_search_step_uses_the_current_caption_on_resume(self):
+        await self.store.update_thread("prior", user_id=self.user.id)
+        await self.store.create_step({**step("prior", "run", "", "tool"), "name": "运行过程 · 材料团队"})
+        await self.store.create_step({**step("prior", "search", "论文链接", "tool"),
+                                      "name": "检索公开资料", "parentId": "run"})
+        thread = await self.store.get_thread("prior")
+        _, search = thread["steps"]
+        self.assertEqual((search["id"], search["name"], search["output"]), ("search", "搜索文献与资料", "论文链接"))
+
+    async def test_followup_context_survives_reopen_and_is_scoped_to_the_owner(self):
+        await self.store.update_thread("dialogue", user_id=self.user.id)
+        await self.store.link_research_run("dialogue", self.user.id, "owned")
+        await self.store.link_research_run("foreign", self.other.id, "other-run")
+        for key, kind, run_id in (("owned", "assistant_message", "owned"),
+                                  ("general", "assistant_message", None),
+                                  ("foreign", "assistant_message", "other-run"),
+                                  ("user", "user_message", "owned")):
+            await self.store.create_step({
+                **step("dialogue", key, f"{key} 的回答", kind),
+                "metadata": {"mca_followup": {"run_id": run_id, "question": f"{key} 的问题"}},
+            })
+        reopened = LocalHistoryDataLayer(self.path)
+        history = await reopened.list_thread_followups("dialogue", self.user.id)
+        self.assertEqual([(row.run_id, row.question, row.answer) for row in history],
+                         [(None, "general 的问题", "general 的回答"), ("owned", "owned 的问题", "owned 的回答")])
+        self.assertEqual(await reopened.list_thread_followups("dialogue", self.other.id), [])
+
     async def test_owner_pagination_search_and_rename(self):
         for thread_id, owner, run_id in (
             ("older", self.user.id, "r1"), ("newer", self.user.id, "r2"), ("foreign", self.other.id, "r3"),

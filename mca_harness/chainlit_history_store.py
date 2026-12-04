@@ -22,6 +22,9 @@ from chainlit.types import (
 )
 from chainlit.user import PersistedUser, User
 
+from .chainlit_conversation_index import SavedFollowup
+from .chainlit_progress import SEARCH_STAGE_TITLE
+
 from mca_harness.chainlit_history_titles import ResearchSubject, subject_title
 
 
@@ -335,6 +338,12 @@ class LocalHistoryDataLayer(BaseDataLayer):
                         "value": step_row["value"], "comment": step_row["comment"],
                     }
                 thread["steps"].append(step)
+            run_steps = {step["id"] for step in thread["steps"] if step.get("type") == "tool"
+                         and step.get("name", "").startswith("运行过程 · ")}
+            for step in thread["steps"]:
+                if (step.get("type") == "tool" and step.get("parentId") in run_steps
+                        and step.get("name") == "检索公开资料"):
+                    step["name"] = SEARCH_STAGE_TITLE
             thread["elements"] = [
                 json.loads(element["payload"]) for element in db.execute(
                     "SELECT payload FROM history_elements WHERE thread_id = ? ORDER BY rowid", (thread_id,),
@@ -534,6 +543,29 @@ class LocalHistoryDataLayer(BaseDataLayer):
                 (thread_id, owner_id),
             )
         ])
+
+    async def list_thread_followups(self, thread_id: str, owner_id: str) -> list[SavedFollowup]:
+        def load(db: sqlite3.Connection) -> list[SavedFollowup]:
+            rows = db.execute(
+                """SELECT s.created_at, s.output,
+                json_extract(s.payload, '$.metadata.mca_followup.question') AS question,
+                json_extract(s.payload, '$.metadata.mca_followup.run_id') AS run_id
+                FROM history_steps s JOIN history_threads t ON t.id = s.thread_id
+                WHERE t.id = ? AND t.user_id = ?
+                AND json_extract(s.payload, '$.type') = 'assistant_message'
+                AND json_type(s.payload, '$.metadata.mca_followup.question') = 'text'
+                AND (json_extract(s.payload, '$.metadata.mca_followup.run_id') IS NULL OR EXISTS (
+                    SELECT 1 FROM history_research_runs r
+                    WHERE r.run_id = json_extract(s.payload, '$.metadata.mca_followup.run_id')
+                    AND r.thread_id = t.id AND r.user_id = t.user_id
+                ))
+                ORDER BY s.created_at DESC, s.rowid DESC LIMIT 12""",
+                (thread_id, owner_id),
+            )
+            return [SavedFollowup(row["run_id"], row["question"], row["output"] or "",
+                                  datetime.fromisoformat(row["created_at"])) for row in rows]
+
+        return await self._read(load)
 
     async def link_research_run(self, thread_id: str, owner_id: str, run_id: str) -> None:
         def link(db: sqlite3.Connection) -> None:

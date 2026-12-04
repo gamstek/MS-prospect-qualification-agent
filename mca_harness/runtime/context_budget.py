@@ -131,6 +131,8 @@ def _known_fact_digest(claim: Claim, budget: ContextBudget) -> dict:
         "document_id": claim.document_id,
         "confidence": claim.confidence.value,
         "fact_class": claim.fact_class,
+        "support": claim.support.value,
+        "validated_anchor": claim.validated_anchor,
     }
 
 
@@ -194,6 +196,7 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
             "group": entity.group_name,
             "track": entity.track.value,
             "identity_status": entity.identity_status,
+            "target_bound_by_input": ctx.has_supplied_academic_target,
             "material_direction": entity.material_direction,
             "title": entity.title_label,
         },
@@ -283,6 +286,8 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
         payload["pending_originals"] = list(ctx.pending_originals)
     if ctx.comparison_followups:
         payload["comparison_followups"] = list(ctx.comparison_followups)
+    if ctx.evidence_review:
+        payload["evidence_review"] = _clip(ctx.evidence_review, 240)
     payload, omitted = _trim_payload(payload, budget)
     navigation = {}
     for observation in reversed(ctx.observations[-max(1, budget.max_observations):]):
@@ -302,7 +307,7 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
     article_leads = _article_leads(ctx, budget)
     if article_leads:
         payload["article_leads"] = article_leads
-        payload["instructions"] += "article_leads 可用于构造定向查询或选择回读材料，仅作补证线索。"
+        payload["instructions"] += "article_leads 是论文和网页正文给出的定向查询或回读入口，仅作补证线索。"
         while article_leads and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
             article_leads.pop()
         if not article_leads:
@@ -352,6 +357,7 @@ def _article_leads(ctx: PlanningContext, budget: ContextBudget) -> list[dict]:
                 continue
             seen.add(key)
             leads.append({"document_id": document_id, "kind": kind[:60], "value": value,
+                          "origin": "web" if lead.get("origin") == "web" else "article",
                           "quote": _clip(lead.get("quote"), budget.max_claim_quote_chars),
                           "locator": _clip(lead.get("locator"), 180),
                           "title": _clip(lead.get("title"), 200), "doi": str(lead.get("doi") or "")[:300]})
@@ -531,6 +537,8 @@ def pack_reading_context(
                 "judgment_key": claim.judgment_key,
                 "document_id": claim.document_id,
                 "quote": _clip(claim.quote, budget.max_claim_quote_chars),
+                "support": claim.support.value,
+                "validated_anchor": claim.validated_anchor,
             }
             for claim in accepted[-budget.max_known_facts:]
         ],

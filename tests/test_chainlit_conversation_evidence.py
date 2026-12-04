@@ -1,14 +1,22 @@
+from datetime import datetime
 import hashlib
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from mca_harness.chainlit_conversation_evidence import answer_followup, compare_research_runs
+from mca_harness.chainlit_conversation_index import SavedFollowup, load_conversation_index
+from mca_harness.chainlit_followup import answer_question
 from mca_harness.domain import (
     AccessLevel, Claim, ClaimStatus, Confidence, Conflict, Dimension, DimensionScore, DocumentVersion, Gap,
     Entity, Opportunity, OpportunityScore, Run, RunStatus, Snapshot, Support, Tier, Track,
 )
-from mca_harness.errors import InputError
+from mca_harness.errors import ConfigError, InputError
+from mca_harness.runtime.async_runtime import CancellationToken
+from mca_harness.runtime.planner import LlmPlanner
 from mca_harness.store import Store
 
 
@@ -92,6 +100,81 @@ class ConversationEvidenceTests(unittest.TestCase):
         self.assertNotIn("example.org", answer)
         with self.assertRaises(InputError):
             answer_followup(self.academic[0], "industry", "经费")
+
+    def test_question_rereads_linked_project_original_and_keeps_another_project_out(self):
+        path, run_id = self.academic
+        pact = "示例大学与示例市围绕当地激光材料产业共建共享检测平台。市级财政专项金额以另行下达的预算为准。"
+        other = "其他项目有一笔仅适用于该项目的专项财政奖励。"
+        with Store(path / "ledger.sqlite") as ledger:
+            for key, title, body in (("PH-2025A1", "示例共建协议", pact), ("PH-2025B2", "其他共建协议", other)):
+                doc_id = f"D-{key}"
+                ledger.upsert_document(DocumentVersion(
+                    doc_id, run_id, "S-test", f"https://example.org/{key}.pdf", title=title,
+                    publish_date="2026-11-22", access_level=AccessLevel.FULL_TEXT, locator_kind="page",
+                    identifiers={"pdf_page_ranges": [[0, len(body)]]},
+                ), body)
+                ledger.add_opportunity(Opportunity(
+                    key, run_id, "entity", Track.ACADEMIC, "示例大学", "筹建", opportunity_type="project_research",
+                    project_ref=key, parent_opportunity_id="opportunity", title=title, origin_document_id=doc_id,
+                ))
+            run = ledger.get_run(run_id)
+            previous = ledger.latest_snapshot(run_id)
+            ledger.save_snapshot(Snapshot("followup-snapshot", run_id, "2026-12-01T03:00:00Z", run.config_digest,
+                                          ledger.evidence_digest(run_id), previous.payload))
+        selected = load_conversation_index(self.root, [run_id]).resolve("示例学者")
+        before = (path / "ledger.sqlite").read_bytes()
+        prior = SavedFollowup(run_id, "先看 PH-2025A1 是什么项目？", "聚焦共建协议。",
+                              datetime.fromisoformat("2026-12-02T12:00:00+08:00"))
+
+        def model(_planner, _system, message, **kwargs):
+            packet = json.loads(message)
+            self.assertIn("PH-2025A1", packet["assessment"]["scope"])
+            self.assertIn(prior.question, packet["history"][0]["question"])
+            self.assertNotIn("仅适用于该项目的专项财政奖励", message)
+            ref = next(key for key, value in packet["evidence"].items() if value["title"] == "示例共建协议")
+            return {"items": [
+                {"kind": "fact", "text": "协议把共建任务定位在激光材料的共享检测。",
+                 "citations": [{"ref": ref, "quote": "围绕当地激光材料产业共建共享检测平台"}]},
+                {"kind": "inference", "text": "共享检测可能服务于当地产业的检测需求。",
+                 "citations": [{"ref": ref, "quote": "围绕当地激光材料产业共建共享检测平台"}]},
+                {"kind": "gap", "text": "财政承诺金额待查该市对应专项预算及实际拨付记录。", "citations": []},
+            ]}
+
+        with self._model_environment(), patch.object(LlmPlanner, "_chat", model):
+            reply = answer_question("这个项目为什么共建？学科与地方财政有什么影响？", selected, [prior],
+                                    offline=False, token=CancellationToken())
+        self.assertIn("原件记载", reply)
+        self.assertIn("据此推断", reply)
+        self.assertIn("财政承诺金额待查", reply)
+        self.assertIn("https://example.org/PH-2025A1.pdf#page=1", reply)
+        self.assertEqual(before, (path / "ledger.sqlite").read_bytes())
+
+    def test_fabricated_numbers_and_citations_are_withheld_after_failed_repair(self):
+        _, run_id = self.academic
+        selected = load_conversation_index(self.root, [run_id]).resolve("示例学者")
+        with self._model_environment(), patch.object(LlmPlanner, "_chat", side_effect=[
+            {"items": [{"kind": "fact", "text": "拨款 600 万元。",
+                        "citations": [{"ref": "E1", "quote": "示例学者主持创新研究群体项目"}]}]},
+            {"items": [{"kind": "fact", "text": "已获拨款。",
+                        "citations": [{"ref": "E999", "quote": "虚构的财政拨付原文内容"}]}]},
+        ]) as model:
+            reply = answer_question("创新研究群体的经费情况如何？", selected, [],
+                                    offline=False, token=CancellationToken())
+        self.assertEqual(model.call_count, 2)
+        self.assertIn("账本中可复核", reply)
+        self.assertIn("项目金额仍待核实", reply)
+        self.assertNotIn("600 万元", reply)
+        self.assertNotIn("已获拨款", reply)
+
+    def test_model_unavailable_is_explicit_for_general_questions(self):
+        with self._model_environment(), patch.object(LlmPlanner, "_chat", side_effect=ConfigError("HTTP 429")):
+            with self.assertRaisesRegex(InputError, "请稍后重试"):
+                answer_question("什么是取样误差？", None, [], offline=False, token=CancellationToken())
+
+    @staticmethod
+    def _model_environment():
+        return patch.dict(os.environ, {"MCA_LLM_BASE_URL": "http://127.0.0.1:1/v1", "MCA_LLM_API_KEY": "fake",
+                                       "MCA_LLM_MODEL": "glm-5.3-flash"})
 
     def test_partial_frozen_ledger_is_labeled_and_stale_snapshot_is_refused(self):
         path, run_id = self.academic

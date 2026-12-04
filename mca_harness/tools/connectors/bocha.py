@@ -57,6 +57,18 @@ _UNIT_EVIDENCE_TERMS = {
     "Q29": ("仪器使用", "数据导出", "接口", "LIMS", "联锁"),
     "Q30": ("使用部门", "实施单位", "预算归口", "安全评审"),
 }
+_NSFC_PROGRAM = r"国家自然科学基金|国家(?:杰出|优秀)青年科学基金|NSFC"
+_GRANT_PROGRAM = re.compile(rf"国家重点研发|科技重大专项|key research|{_NSFC_PROGRAM}", re.I)
+_GRANT_NSFC = re.compile(_NSFC_PROGRAM, re.I)
+_GRANT_AWARD = re.compile(r"立项|资助|项目启动|项目负责人|主持|项目名单|批准|获批|牵头|award", re.I)
+_GRANT_NOTICE = re.compile(r"立项|资助|项目|基金|课题|award", re.I)
+_GRANT_PROFILE = re.compile(
+    r"研究团队|课题组|组长介绍|团队简介|个人简介|个人主页|教师主页|师资队伍|research team|faculty profile", re.I)
+_GRANT_NUMBER = re.compile(r"(?<![A-Z0-9])(?:\d{8}|\d{4}[A-Z]{2,4}\d{3,6})(?![A-Z0-9])", re.I)
+_PROCUREMENT_DISCOVERY_LABEL = re.compile(
+    r"采购意向|(?:公开招标|招标|采购需求|采购|询价|询比|竞争性磋商|竞争性谈判|中标|成交|"
+    r"更正|澄清|延期|终止|废标|验收)(?:公告|公示|结果)|需求征集|参数征询"
+)
 
 
 def named_grant_review(url: str, config) -> bool:
@@ -423,6 +435,25 @@ class BochaSearchConnector(BaseConnector):
                 return built
         return self._apply_hints(source_id, request.query)
 
+    @classmethod
+    def _academic_procurement_query(cls, request: SearchRequest, source_id: str, buyer: str) -> str:
+        _, unit = cls._target_context(request)
+        query = util.nfkc(request.query)
+        for label in sorted(set((*cls._target_names(request), buyer, unit)) - {""}, key=len, reverse=True):
+            query = re.sub(rf'["“”]?{re.escape(label)}["“”]?', " ", query, flags=re.I)
+        # The buyer searches are independent: the intent channel must not ask for
+        # an award, and the announcement channel must still find open tenders.
+        query = _PROCUREMENT_DISCOVERY_LABEL.sub(" ", query)
+        terms = [term for term in query.split() if term.strip('“”"/／、＋+') not in {"", "公告", "意向"}]
+        instrument = (request.entity.get("attrs") or {}).get("instrument")
+        project_ref = request.filters.get("project_ref")
+        context = " ".join(terms)
+        for value in (instrument, project_ref):
+            if isinstance(value, str) and value.strip() and value.strip() not in context:
+                terms.append(value.strip())
+        stage = "采购意向" if source_id == "S09" else "招标公告"
+        return " ".join((f'"{buyer}"', *terms, stage))
+
     @staticmethod
     def _securities_alias(request: SearchRequest, ctx: ConnectorContext, source_id: str) -> SecuritiesAlias | None:
         scope = request.opportunity or {}
@@ -504,8 +535,10 @@ class BochaSearchConnector(BaseConnector):
         industry_route = request.filters.get("verified_industry_original") or {}
         paper_title = str(request.filters.get("academic_reference_title") or "")
         named_grants = bool(request.filters.get("academic_named_grants"))
+        grant_campuses: tuple[str, ...] = ()
         academic_program = str(request.filters.get("verified_academic_funding_program") or "")
         academic_construction = bool(request.filters.get("verified_academic_construction"))
+        procurement_buyer = ""
         if source_id == "S29" and self._academic_identity_lookup(request) and not profile_host:
             name, unit = self._target_context(request)
             if name and unit:
@@ -549,19 +582,25 @@ class BochaSearchConnector(BaseConnector):
         elif academic_program:
             mode = "academic_named_funding_program"
         elif named_grants and source_id in {"S29", "S05"}:
+            from .academic_portal import campus_root
+            from .institution_directory import InstitutionDirectoryConnector
+
             mode = "academic_named_grants"
             name, unit = self._target_context(request)
+            directory = ctx.config.sources.get("S33") if ctx.config else None
+            faculty = InstitutionDirectoryConnector.directory_for(directory.supports, "Q01", unit) if directory else ""
+            confirmed_hosts = request.filters.get("verified_grant_discovery_hosts") or ()
+            grant_campuses = tuple(util.distinct_ordered(filter(None, (
+                *(campus_root(f"https://{host}/", ctx.policy) for host in confirmed_hosts),
+                campus_root(faculty, ctx.policy),
+            ))))
             if source_id == "S29":
-                from .institution_directory import InstitutionDirectoryConnector
-
-                directory = ctx.config.sources.get("S33") if ctx.config else None
-                faculty = InstitutionDirectoryConnector.directory_for(directory.supports, "Q01", unit) if directory else ""
-                host = util.domain_of(faculty)
-                if host.endswith((".edu.cn", ".ac.cn", ".cas.cn")):
-                    domain = search_domain = ".".join(host.split(".")[-3:])
-                query = f'{name} 国家重点研发计划 项目启动' if search_domain else f'{name} {unit} 国家重点研发计划 项目启动'
+                domain = grant_campuses[0] if grant_campuses else ""
+                search_domain = domain if len(grant_campuses) == 1 else ""
+                allow_hosts = (search_domain,) if search_domain else ()
+                query = f"{name} {unit} 国家重点研发计划 项目负责人 立项"
             else:
-                query = f'{name} {unit} 国家自然科学基金 批准项目 重点项目'
+                query = f"{name} {unit} 国家自然科学基金 项目 资助"
         elif grant_reference:
             mode = "verified_research_grant"
             if scoped_host := (grant_publisher or grant_institution_host):
@@ -569,6 +608,13 @@ class BochaSearchConnector(BaseConnector):
                 allow_hosts = (scoped_host,)
         elif work_scope:
             mode = "verified_academic_work"
+        elif (request.track == "academic" and request.card_id == "Q14"
+              and source_id in {"S09", "S10", "S29"}
+              and not request.filters.get("verified_evidence_followup")
+              and (procurement_buyer := str(request.opportunity.get("buyer")
+                                            or self._target_context(request)[1]).strip())):
+            mode = "academic_procurement_discovery"
+            query = self._academic_procurement_query(request, source_id, procurement_buyer)
         elif request.filters.get("preserve_q30_query"):
             query = self._apply_hints(source_id, query)
         elif not request.filters.get("verified_evidence_followup"):
@@ -624,6 +670,7 @@ class BochaSearchConnector(BaseConnector):
             if campus_host and (root := campus_root(f"https://{campus_host}/", ctx.policy)):
                 identity_campuses.add(root)
         profile_fallbacks: set[str] = set()
+        grant_profiles: set[str] = set()
         exchange_originals: set[str] = set()
         hint_terms = tuple(str(term).casefold() for term in
                            (self._setting(source_id, "query_hints") or ()) if str(term).strip())
@@ -705,13 +752,27 @@ class BochaSearchConnector(BaseConnector):
                 action = re.search(r"立项|改造|试点|建设|采购|征集", text)
                 score, reason = (12, "") if named and allowed and action else (None, "research_team_scope_unconfirmed")
             elif named_grants and source_id in {"S29", "S05"}:
-                program = re.search(r"国家重点研发|国家自然科学基金|科技重大专项|NSFC|key research", text, re.I)
-                award = re.search(r"立项|资助|项目启动|项目负责人|主持|项目名单|批准|award", text, re.I)
+                from .academic_portal import faculty_candidate_campus
+
+                _, unit = self._target_context(request)
+                program = (_GRANT_NSFC if source_id == "S05" else _GRANT_PROGRAM).search(text)
+                award = _GRANT_AWARD.search(text)
                 official = (official_grant_source(hit.url, ctx.policy, ctx.config)
                             and (not search_domain or host_match))
                 named = self._target_name_in(text, request)
-                score = 12 if (named and official and program and award
-                               and re.search(r"立项|资助|项目|基金|课题|award", hit.title, re.I)) else None
+                profile = not _GRANT_AWARD.search(hit.title) and (
+                    _GRANT_PROFILE.search(hit.title) or
+                    not _GRANT_NOTICE.search(hit.title) and self._target_name_in(hit.title, request))
+                score = None
+                if named and official and program and award:
+                    if profile:
+                        registered = bool(grant_campuses and self._host_matches(hit.url, grant_campuses))
+                        if faculty_candidate_campus(unit, hit.url, hit.title, hit.site, ctx.policy,
+                                                    directory_verified=registered):
+                            grant_profiles.add(hit.url)
+                            score = 10 if _GRANT_NUMBER.search(text) else 7
+                    elif _GRANT_NOTICE.search(hit.title):
+                        score = 14 if host_match else 12
                 reason = "" if score is not None else "named_grant_unconfirmed" if named else "target_name_missing"
             elif work_scope:
                 if not academic_work_source(hit.url, work_scope, ctx.policy, ctx.config):
@@ -720,6 +781,23 @@ class BochaSearchConnector(BaseConnector):
                     score, reason = None, "academic_work_anchor_unconfirmed"
                 else:
                     score, reason = 12, ""
+            elif procurement_buyer:
+                from .academic_portal import faculty_candidate_campus
+
+                host = util.domain_of(hit.url)
+                official = (ctx.policy is not None and ctx.policy.domain_allowed(hit.url)
+                            and (host.endswith(".gov.cn") or faculty_candidate_campus(
+                                procurement_buyer, hit.url, hit.title, hit.site, ctx.policy)))
+                buyer_key = util.norm_for_match(procurement_buyer).casefold()
+                if not official:
+                    score, reason = None, "procurement_publisher_not_official"
+                elif buyer_key not in util.norm_for_match(text).casefold():
+                    score, reason = None, "procurement_buyer_unconfirmed"
+                elif not _PROCUREMENT_DISCOVERY_LABEL.search(hit.title):
+                    score, reason = None, "procurement_notice_unconfirmed"
+                else:
+                    in_title = buyer_key in util.norm_for_match(hit.title).casefold()
+                    score, reason = 8 + 2 * in_title + 2 * host_match, ""
             else:
                 reason = ""
                 if mode == "open":
@@ -795,6 +873,8 @@ class BochaSearchConnector(BaseConnector):
                 identifiers["substitute"] = "open_web"
             if hit.url in profile_fallbacks:
                 identifiers["discovery_route"] = "registered_campus_profile"
+            if hit.url in grant_profiles:
+                identifiers["discovery_route"] = "academic_grant_profile_navigation"
             if hit.url in exchange_originals and alias:
                 identifiers.update(discovery_route="verified_securities_alias",
                                    issuer_short_name=alias.short_name, stock_code=alias.stock_code,
@@ -809,7 +889,7 @@ class BochaSearchConnector(BaseConnector):
                     identifiers["grant_campus_root"] = grant_institution_host
             if academic_program:
                 identifiers["funding_program"] = academic_program
-            scope = self._candidate_scope(hit, request)
+            scope = "institution_lead" if procurement_buyer else self._candidate_scope(hit, request)
             if scope:
                 identifiers["candidate_scope"] = scope
             if ctx.policy is not None and not ctx.policy.domain_allowed(hit.url):
@@ -822,7 +902,8 @@ class BochaSearchConnector(BaseConnector):
                 source_family=f"web:{host}",
                 publish_date=hit.published_at,
                 event_date=hit.published_at,
-                doc_type=DocType.PAPER if paper_title else self._doc_type(hit, source_id),
+                doc_type=(DocType.PAPER if paper_title else DocType.PROCUREMENT_NOTICE
+                          if procurement_buyer else self._doc_type(hit, source_id)),
                 access_level=AccessLevel.METADATA,
                 snippet=util.clip(hit.snippet, 1200),
                 rank=rank,

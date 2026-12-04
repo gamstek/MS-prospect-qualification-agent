@@ -55,6 +55,33 @@ class NarrativeContractTests(unittest.TestCase):
             self.assertIn(missing, str(failure.exception))
 
 
+class NarrativeFundingPublicationTests(unittest.TestCase):
+    def test_unverified_funding_is_reported_as_a_gap(self):
+        async def zhipu_response(_client, _url, payload, **_kwargs):
+            brief = json.loads(payload["messages"][1]["content"])
+            self.assertEqual(brief["topics"]["funding"]["refs"], [])
+            response = _reply(brief)
+            response["funding"]["text"] = "现有材料未披露任何金额。"
+            body = {"choices": [{"message": {"content": json.dumps(response, ensure_ascii=False)}}]}
+            return AsyncHttpResponse(200, body=json.dumps(body, ensure_ascii=False).encode("utf-8"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            run = app.create_run(text="姓名,单位\n测试学者,示例大学", track="academic",
+                                 cutoff="2026-12-03", out_dir=directory)
+            run_dir = Path(run["run_dir"])
+            app.run_batch(run_dir, offline=True, use_react=False)
+            with open_store(run_dir / "ledger.sqlite") as store:
+                digest = store.evidence_digest(run["run_id"])
+            with patch.dict(os.environ, _MODEL_ENV), patch.object(narrative, "load_dotenv"), \
+                    patch("mca_harness.runtime.planner.AsyncHttpClient.post_json", new=zhipu_response):
+                app.generate_reports(run_dir)
+            detail = (run_dir / "reports/report.md").read_text(encoding="utf-8")
+            self.assertIn("本机会仍缺能核实经费金额、用途和预算归口的对应原件", detail)
+            self.assertNotIn("现有材料未披露任何金额", detail)
+            with open_store(run_dir / "ledger.sqlite") as store:
+                self.assertEqual(store.evidence_digest(run["run_id"]), digest)
+
+
 class NarrativePublicationTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()

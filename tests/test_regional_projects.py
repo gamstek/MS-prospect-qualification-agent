@@ -4,12 +4,57 @@ from dataclasses import replace
 from decimal import Decimal
 from unittest import TestCase
 
-from mca_harness.domain import ClaimStatus, Dimension, DocType, Support
+from mca_harness.domain import AccessLevel, ClaimStatus, Dimension, DocType, Support
 from mca_harness.evidence.verifier import verify_claim
 from mca_harness.tools.base import ConnectorContext, SearchRequest
+from mca_harness.tools.connectors.bocha import BochaSearchConnector
 from mca_harness.tools.connectors.regional_projects import RegionalProjectsConnector, authority_catalog_item
 from mca_harness.tools.web_search import SearchHit
 from tests.test_verifier import CFG, RUN_ID, make_ctx, make_doc, make_proposal
+
+
+class NamedAcademicGrantDiscoveryTest(TestCase):
+    def test_institute_team_page_is_only_a_navigation_lead(self):
+        unit = "中国科学院上海硅酸盐研究所"
+        profile_url = "https://www.sic.cas.cn/kybm/rgjt/ktz/slb/kytd/"
+        announcement_url = "https://www.sic.cas.cn/xwzx/kydt/202308/t20230803_6854622.html"
+        hits = [
+            SearchHit(title=f"研究团队--{unit}", url=profile_url, site=unit,
+                      snippet="苏良碧主持国家自然科学基金重点项目 61635012"),
+            SearchHit(title=f"研究团队--{unit}", url="https://www.example.com/kytd/", site=unit,
+                      snippet="苏良碧主持国家自然科学基金重点项目 61635012"),
+            SearchHit(title="大尺寸激光晶体国家重点研发计划项目实施论证会", url=announcement_url, site=unit,
+                      snippet="苏良碧是项目负责人"),
+        ]
+        calls = []
+
+        class Provider:
+            name = "bocha"
+
+            @staticmethod
+            def search(query, *, count, domain):
+                calls.append((query, domain))
+                return hits
+
+        ctx = ConnectorContext(config=CFG, policy=CFG.policy, run_id=RUN_ID)
+        connector = BochaSearchConnector(provider=Provider())
+        request = SearchRequest(query="苏良碧 立项", track="academic", sources=("S29",), card_id="Q05",
+                                filters={"academic_named_grants": True,
+                                         "verified_grant_discovery_hosts": ("sic.cas.cn",)},
+                                entity={"canonical_name": "苏良碧", "primary_unit": unit})
+        result = connector.search(request, ctx)
+        self.assertEqual(calls, [(f"苏良碧 {unit} 国家重点研发计划 项目负责人 立项", "sic.cas.cn")])
+        self.assertEqual([item.url for item in result.items], [announcement_url, profile_url])
+        profile = result.items[1]
+        self.assertEqual(profile.identifiers["discovery_route"], "academic_grant_profile_navigation")
+        self.assertEqual(profile.access_level, AccessLevel.METADATA)
+        self.assertEqual(profile.doc_type, DocType.NEWS)
+        self.assertEqual(profile.identifiers["candidate_scope"], "named_group_lead")
+
+        fund_only = replace(request, sources=("S05",), filters={"academic_named_grants": True})
+        result = connector.search(fund_only, ctx)
+        self.assertEqual(calls[-1], (f"苏良碧 {unit} 国家自然科学基金 项目 资助", ""))
+        self.assertEqual([item.url for item in result.items], [profile_url])
 
 
 class RegionalDiscoveryTest(TestCase):
@@ -52,6 +97,42 @@ class RegionalDiscoveryTest(TestCase):
                 self.assertEqual({item.identifiers["evidence_topic"] for item in result.items},
                                  {"regional_partnership", "regional_approval", "regional_funding", "regional_procurement"})
                 self.assertTrue(all("other" not in item.url for item in result.items))
+
+    def test_unknown_local_project_has_bounded_publisher_navigation(self):
+        unit = "中国科学院上海硅酸盐研究所"
+        calls = []
+
+        class Provider:
+            name = "bocha"
+
+            @staticmethod
+            def search(query, **kwargs):
+                calls.append(query)
+                rows = "立项结果" if len(calls) == 1 else "地方匹配资金名单"
+                return [
+                    SearchHit(title=f"关于公布上海市科技计划项目{rows}的通知",
+                              url=f"https://stcsm.sh.gov.cn/projects-{len(calls)}.pdf", site="上海市科学技术委员会"),
+                    SearchHit(title=f"关于公布北京市科技计划项目{rows}的通知",
+                              url="https://www.beijing.gov.cn/other.html", site="北京市科学技术委员会"),
+                    SearchHit(title=f"上海市科技计划项目{rows}", url="https://www.example.com/copy.html",
+                              snippet=f"{unit} 苏良碧"),
+                ]
+
+        reserved = []
+        result = RegionalProjectsConnector(provider=Provider()).search(
+            SearchRequest(query="苏良碧 科研经费", track="academic", sources=("S43",), card_id="Q05",
+                          filters={"academic_regional_grant_discovery": True},
+                          entity={"canonical_name": "苏良碧", "primary_unit": unit}),
+            ConnectorContext(config=CFG, policy=CFG.policy, run_id=RUN_ID,
+                             reserve_request=lambda: reserved.append(1) or True))
+        self.assertEqual(result.request_count, 2)
+        self.assertEqual(len(reserved), 1)
+        self.assertTrue(all(f'"{unit}" "苏良碧" 上海 ' in query for query in calls))
+        self.assertEqual([item.url for item in result.items], [
+            "https://stcsm.sh.gov.cn/projects-1.pdf", "https://stcsm.sh.gov.cn/projects-2.pdf"])
+        self.assertTrue(all(item.identifiers["discovery_route"] == "regional_q05_navigation"
+                            and not item.identifiers["regional_names"] and item.access_level == AccessLevel.METADATA
+                            for item in result.items))
 
 
 class RegionalVerificationTest(TestCase):

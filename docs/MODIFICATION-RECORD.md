@@ -727,3 +727,27 @@ Q14（3 个来源 `P_POLICY_DENIED`）都是这么作废的。
 
 未做：启发式规划器不会自行改写查询做 `retry_new_query`（只做确定性的 `retry_same`）；
 失败提示的自动改写（如"相关性过滤占比高 → 放宽 candidate_scope"）留到 P1。
+
+## 22. 2026-12-03 至 12-04 学术原件检索与 Chainlit 会话
+
+评估范围为用户提供的同一对象。来源卡、判断键、评分量表和请求上限沿用现有配置。以下记录基于当前工作树与 Git 基线 `853bbba` 的差异，以及旧批次账本和独立回归验证。
+
+| 步骤 | 触发问题与实际修改 | 核对入口 |
+| --- | --- | --- |
+| 1. 按发布方发起项目检索 | 以姓名和单位核实项目角色。国家项目、国自然和地方项目分别查对应入口。地方项目缺具体名称时，先查立项和配套资金清单。依托单位官网与发布方公告均可提供下一轮定位线索。 | [`bocha.py`](../mca_harness/tools/connectors/bocha.py)、[`regional_projects.py`](../mca_harness/tools/connectors/regional_projects.py)、[`registry.py`](../mca_harness/tools/registry.py) |
+| 2. 团队页回读与项目号追查 | 基金检索曾命中依托单位官网，回读却继承基金发现来源的元数据级别。现在以公开官网的正文回读路径登记，保留发现来源。由可核对的本人项目号触发后续检索，按资助方及依托单位核对角色、金额和口径。 | [`runner.py`](../mca_harness/runtime/runner.py)、[`academic_seeds.py`](../mca_harness/runtime/academic_seeds.py)、[`test_academic_grant_recovery.py`](../tests/test_academic_grant_recovery.py) |
+| 3. 按机构查采购 | 学术采购按采购单位与设备或项目查找，保留正式发布方和公告类型。当模型只选择不适用的产业来源时，保留一次学术采购入口。机构公告先作为机构线索，个人或课题组归属须由对应原件核实。已有项目精确路径优先。 | [`bocha.py`](../mca_harness/tools/connectors/bocha.py)、[`registry.py`](../mca_harness/tools/registry.py)、[`verifier.py`](../mca_harness/evidence/verifier.py)、[`test_web_search.py`](../tests/test_web_search.py) |
+| 4. 网页输入与入库 | 普通姓名加单位曾被整串保存为姓名。浏览器对未分栏的学术输入调用现有模型拆分，字段须可映射到输入原文。明确分栏沿用原流程，常见空格写法在模型暂时不可用时仍可解析。 | [`chainlit_app.py`](../mca_harness/chainlit_app.py)、[`chainlit_conversation_input.py`](../mca_harness/chainlit_conversation_input.py)、[`test_chainlit_conversation_input.py`](../tests/test_chainlit_conversation_input.py) |
+| 5. 缺发布日期的官方资料 | 校方正文可支撑与本人明确对应的一般身份、方向和团队披露。未标日期的官网资料按其可支持的口径保留，时间敏感事实仍需查对应日期，背景信息沿用背景评分口径。发布阶段继续逐条核对冻结正文和引文。 | [`academic_originals.py`](../mca_harness/evidence/academic_originals.py)、[`verifier.py`](../mca_harness/evidence/verifier.py)、[`publish.py`](../mca_harness/reporting/publish.py)、[`test_academic_originals.py`](../tests/test_academic_originals.py) |
+| 6. 网页正文到下一轮动作 | 原件正文进入模型阅读。模型提取实验平台、项目、设备、方法或官网链接，宿主核对逐字引文，将可用线索交给后续规划，并可在原预算内回读同校官网的原文入口。实际实验分工与采购归属单独核实。 | [`react.py`](../mca_harness/runtime/react.py)、[`context_budget.py`](../mca_harness/runtime/context_budget.py)、[`runner.py`](../mca_harness/runtime/runner.py)、[`test_agentic.py`](../tests/test_agentic.py) |
+| 7. 评估与报告 | 已有姓名和单位时把检索重点放在样品、实验执行者、平台和项目责任。报告区分官网背景、当前预算和采购窗口。缺正式经费原件时写清本轮核验缺口。 | [`academic.py`](../mca_harness/decision/academic.py)、[`gap.py`](../mca_harness/evidence/gap.py)、[`narrative.py`](../mca_harness/reporting/narrative.py)、[`test_report_narrative.py`](../tests/test_report_narrative.py) |
+| 8. 同一版本的 Chainlit 支持改动 | 当前工作树同时包含通用问答、自然追问、历史对象定位、冻结证据引用、阅读和核验进度展示，以及报告发布失败时的阶段提示。网页入口引用了新模块，候选提交将这些依赖和对应测试一起纳入审批。 | [`chainlit_followup.py`](../mca_harness/chainlit_followup.py)、[`chainlit_conversation_evidence.py`](../mca_harness/chainlit_conversation_evidence.py)、[`chainlit_conversation_index.py`](../mca_harness/chainlit_conversation_index.py)、[`chainlit_history_store.py`](../mca_harness/chainlit_history_store.py)、[`chainlit_progress.py`](../mca_harness/chainlit_progress.py) |
+| 9. 综合复核与决策依据 | 在模型预算内一次归并同一机会的已存原件，补看单文档阅读可能遗漏的事实，沿证据或线索选择可执行补查。补查理由、复核结果与关联引文入账，正式结论沿用核验流程。提交清单包含事件注册、审计读取、决策回归及摘要证据只作背景的验收。 | [`evidence_decision.py`](../mca_harness/runtime/evidence_decision.py)、[`runner.py`](../mca_harness/runtime/runner.py)、[`events.py`](../mca_harness/events.py)、[`store.py`](../mca_harness/store.py)、[`test_evidence_decision.py`](../tests/test_evidence_decision.py)、[`test_acceptance.py`](../tests/test_acceptance.py) |
+
+### 22.1 验证与边界
+
+- 同一学者和同一规则完整完成了一次线上复测。它证明 Q05 能发现官方团队页。随后一次修正复测已将团队页作为正文回读并发出了机构采购查询，批次在冻结前中断。该复测未形成对当前经费、建设或采购窗口的完整结论。
+- 对另一位学者调用实际模型拆分输入。只读回放旧批次的两份官方网页，七条原先因缺日期被拒的记录通过原件追溯检查。模型提取的学校平台官网链接完成了一次真实回读，具体实验执行人和项目归属仍待核实。
+- Chainlit 历史记录问题只做了只读诊断。确认会话库与研究批次分别保存，相关历史和附件未做清理。
+- 本机全量测试运行 1122 项，1111 项通过，3 项跳过。其余 8 项在干净的 Git 基线也复现，包括 4 项缺演示归档和 4 项名单数量断言。变更相关的 229 项定向测试通过。
+- 发布范围以提交审批报告的文件清单为准。原始批次、本机聊天 SQLite、名单和凭据留在本地。

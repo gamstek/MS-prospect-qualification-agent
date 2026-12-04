@@ -17,6 +17,7 @@ from ..env import load_dotenv
 from ..errors import ConfigError, ContractError
 from ..runtime.planner import LlmConfig, LlmPlanner
 from ..tools.connectors.procurement import labelled_lot_refs
+from .publish import profile_evidence_observed_date
 from .reader import _named_document_link, _ReaderReport, _text, _UNSET
 from .report import _window_deadline_text
 
@@ -38,6 +39,7 @@ _INTENT = (("construction", "建设或改造事项"), ("funding", "已披露经�
 _NEED = (("operations", "实际流程、工作量与瓶颈"), ("equipment", "在用设备、自动化与数据交接"),
          ("pilot", "实施权限与试点条件"))
 _WINDOW_EVENT = "willingness.procurement_event"
+_FUNDING_UNVERIFIED = "截至本轮，本机会仍缺能核实经费金额、用途和预算归口的对应原件。"
 _INTERNAL_CARD = re.compile(
     r"(?<![A-Za-z0-9])(?:REF_\d+|[SQ]\d{2})(?![A-Za-z0-9])|\b(?:C-O-(?:ACA|IND)|QT|TO|ED|OBS)-[A-Za-z0-9-]+\b"
 )
@@ -47,8 +49,12 @@ _SYSTEM = """你是本项目详细报告的撰写者。你只接收冻结证据�
 每项的格式为 {"text":"正文", "refs":["REF_1"], "review":"需要人工核对的内容，若无则为空字符串"}。
 建设或改造、经费、采购窗口、实际运行、设备和试点这六项要按给定的小问题展开。用自然段把已拿到的资料、原件里有用的内容和结论范围串起来。避免用「发现是」或「哪类原件可支持」开头。没有相关发现的小节可以简短。
 已核证据、正式文件中仅披露的背景、等待核查的线索应按证据标记区分。项目负责人、承办单位、财年、标包、使用方和样品批次要逐一对齐。仅有金额或型号时只写原件所给范围。
+根据官网实际披露的信息判断哪些背景值得写入，说明它对研判或补查的意义。未标发布日期的网页可注明查阅日期。
+经费、运行情况和采购动作各按对应原件能支持的范围写。
+case 的「对象已定位」为真时，在范围小节简述姓名和单位。执行归属、人工复核和后续动作聚焦具体实验的实施者、样品、设备和项目责任，避免反复要求任职证明。
 每项只能用该项 refs 指定的证据编号。每个事实句必须支持于实际引用的记录。择要引用，正文说明资料名称或发布方以及其中的关键内容。历史项目选最相关的一两项即可。略去无关团队、他人项目和不影响判断的数字。系统会渲染链接，正文勿写网址、Markdown、证据编号或来源卡。
 某小节 refs 为空时，围绕该项的未知状态、缺失记录和复核动作写正文，省略数字、设备型号、日期和举例。采购状态按冻结记录保留。财报合并营收、科研经费、设备专项各保留自己的原始口径。论文致谢只写 statement 中明确给出的资助编号。采购意向、招标、成交和验收按给定的冻结阶段表述。
+经费只说明本次核验已确认的原件及口径。没有对应原件时写「本轮尚未核实」，避免断言公开资料没有披露金额或不存在经费。历史项目经费、科研项目批复与当前实验室可用预算分别说明。
 assessment 沿用 case 中的「分档」原文。procurement 自然写出 case 中的「采购状态」原文及其依据，省略程序内部说法。采购状态未知时，说明缺少哪项归属或哪类公告，避免将未知写成已有活动或确定没有采购。
 部门名单、共享设备目录、预约要求、已部署系统、真实使用记录分别解释。论文若只表明方法或算法，按原文区分实测和模拟。方法层面的数据划分、拟合权限、算子和模型只能介绍论文设置，不能用来推断实际运行、接入、合规或试点权限。
 若 manual_review_required 为真，review 聚焦最能决定本项结论的一两件事，写清谁能提供哪份记录、要核对哪些字段。正文侧重已掌握的证据与判断。已停止的机会沿用冻结状态，只说明复查事实的边界。
@@ -94,8 +100,10 @@ def _records(reader, claims, scoped_ids, *, topic, limit=4):
         if key in seen or not links:
             continue
         seen.add(key)
+        observed = profile_evidence_observed_date(claim, doc, reader.run.cutoff_date)
         records.append({"source": util.public_event_text(doc.title or doc.publisher, 110),
-                        "issuer": util.public_event_text(doc.publisher, 75), "date": doc.publish_date or "",
+                        "issuer": util.public_event_text(doc.publisher, 75),
+                        "date": doc.publish_date or (f"{observed.isoformat()}（网页查阅日）" if observed else ""),
                         "kind": doc.doc_type.value_cn, "status": role, "access": doc.access_level.value_cn,
                         "polarity": claim.support.value_cn if accepted else "待核",
                         "scope": "集团口径" if claim.claim_scope == "group" else util.public_event_text(claim.applicable_unit, 80),
@@ -143,10 +151,13 @@ def _topic_claims(reader, key):
             break
     method = [claim for claim in stages if reader.documents[claim.document_id].doc_type == DocType.PAPER][:1]
     overview = [group[0] for group in (direction, construction or window, funding, pain) if group]
-    return {"assessment": overview, "scope": [], "association": direction,
+    association = sorted(direction, key=lambda claim: reader.documents[claim.document_id].access_level in ORIGINAL_LEVELS,
+                         reverse=True)
+    return {"assessment": overview, "scope": [], "association": association,
             "construction": [*construction, *project_context],
             "funding": [*funding, *reader.contextual_claims(key, Dimension.PURCHASING_POWER)],
-            "procurement": window, "operations": [*pain, *stages], "equipment": [*equipment, *related] or method,
+            "procurement": window, "operations": [*pain, *stages],
+            "equipment": [*equipment, *related] or method,
             "pilot": [*compliance, *(equipment[:1] or method)], "followup": overview}
 
 
@@ -176,6 +187,8 @@ def _brief(reader, key):
         metadata["停止原因"] = stopped
     if score:
         metadata["分档"] = score.tier.value_cn if score.tier else "待核"
+        if opp.track == Track.ACADEMIC and entity and entity.primary_unit and score.qualification.get("status") == "pass":
+            metadata["对象已定位"] = True
         metadata["已核维度"] = [item.dimension.value_cn for item in score.dimensions.values() if item.anchor is not None]
         metadata["未核维度"] = [item.dimension.value_cn for item in score.dimensions.values() if item.anchor is None]
     if workflow:
@@ -333,7 +346,8 @@ class _ReportWriter:
                     if label:
                         lines.extend([f"**{label}**", ""])
                     sources = list(dict.fromkeys(link for ref in row["refs"] for link in links[ref]))
-                    lines.extend([_text(row["text"]) + (f" {' · '.join(sources)}" if sources else ""), ""])
+                    text = _FUNDING_UNVERIFIED if key and topic == "funding" and not sources else row["text"]
+                    lines.extend([_text(text) + (f" {' · '.join(sources)}" if sources else ""), ""])
                     if review := row["review"].strip():
                         lines.extend([f"**人工复核** {_text(review)}", ""])
         lines.extend(["## 证据回查", "", "- [查看简洁版](summary.md)",

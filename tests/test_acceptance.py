@@ -16,6 +16,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from mca_harness import app, domain, store, util
@@ -274,11 +275,15 @@ class ComputationalOnlyTests(AcceptanceBase):
             locator="p1", document_id=document.document_id,
             proposed_anchor=5, applicable_unit=opportunity.execution_unit,
             fact_class="willingness.formal_active")
-        decisions = self.verify(entity, opportunity, [proposal_high],
+        background = replace(proposal_high, support=domain.Support.BACKGROUND, proposed_anchor=None,
+                             fact="摘要提到中试线建设。")
+        decisions = self.verify(entity, opportunity, [proposal_high, background],
                                 {document.document_id: document},
                                 {document.document_id: text})
         self.assertFalse(decisions[0].accepted)
         self.assertEqual(decisions[0].reason_code, domain.RC.R_ACCESS_LEVEL_INSUFFICIENT)
+        self.assertTrue(decisions[1].accepted)
+        self.assertIsNone(decisions[1].claim.validated_anchor)
 
 
 # --------------------------------------------------------------------------- #

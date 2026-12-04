@@ -300,7 +300,7 @@ def build_gaps(
             )
         else:
             association_cards = (("Q03", "Q26") if _qualification_status(score) == "pass"
-                                 else ("Q01", "Q02"))
+                                 else ("Q03", "Q01", "Q02"))
             workflow_gaps = (
                 (workflow.association, G_ACADEMIC_ASSOCIATION, Dimension.DIRECTION, association_cards),
                 (workflow.intent, G_ACADEMIC_INTENT, Dimension.WILLINGNESS, ("Q14", "Q27", "Q15")),

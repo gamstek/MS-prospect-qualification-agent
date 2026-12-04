@@ -51,6 +51,8 @@ class _Topic:
 _TOPICS = (
     _Topic("经费与预算", ("基金", "经费", "资助", "预算", "购买力", "专项", "资金", "研发投入", "营收", "金额"),
            (Dimension.PURCHASING_POWER,)),
+    _Topic("项目与合作背景", ("立项", "共建", "合作", "领衔", "财政", "学科布局", "区域", "产业规划", "建设方案"),
+           (Dimension.DIRECTION, Dimension.WILLINGNESS, Dimension.PURCHASING_POWER)),
     _Topic("采购窗口与建设意愿", ("采购", "招标", "中标", "询价", "建设", "改造", "意愿", "期限", "窗口", "标包"),
            (Dimension.WILLINGNESS,)),
     _Topic("实验任务与执行归属", ("实验", "制样", "样品制备", "表征", "实测", "论文", "方法", "执行方", "作者", "分工", "实验归属"),
@@ -78,6 +80,7 @@ class _Evaluation:
     documents: dict[str, DocumentVersion]
     claims: tuple[Claim, ...]
     gaps: tuple[Gap, ...]
+    originals: dict[str, str]
 
 
 def _ledger_version(path: Path) -> tuple[int, int]:
@@ -101,7 +104,7 @@ def _citation_minimum(folder: Path) -> int:
     return 8  # Historical ledgers predate frozen thresholds in some archives.
 
 
-def _read_evaluation(run_dir: Path, run_id: str) -> _Evaluation:
+def _read_evaluation(run_dir: Path, run_id: str, *, include_originals: bool = False) -> _Evaluation:
     try:
         folder = Path(run_dir).resolve(strict=True)
         ledger = folder / "ledger.sqlite"
@@ -140,11 +143,28 @@ def _read_evaluation(run_dir: Path, run_id: str) -> _Evaluation:
                 raise InputError(_READ_FAILURE)
             conflicted = {claim_id for key in opportunities for row in store.list_conflicts(key, run_id, status="open")
                           for claim_id in row.claim_ids}
-            claims = [claim for claim in store.list_claims_by_run(run_id, "accepted")
-                      if claim.entity_id == entity.entity_id and claim.opportunity_id in opportunities
-                      and claim.claim_id not in conflicted]
+            scoped = [claim for claim in store.list_claims_by_run(run_id, "accepted")
+                      if claim.entity_id == entity.entity_id and claim.opportunity_id in opportunities]
+            claims = [claim for claim in scoped if claim.claim_id not in conflicted]
+            originals = {}
+            if include_originals:
+                disputed = {claim.document_id for claim in scoped if claim.claim_id in conflicted}
+                cutoff = util.parse_date(run.cutoff_date)
+                for doc in documents.values():
+                    publish_date = util.parse_date(doc.publish_date)
+                    if (doc.document_id in disputed or doc.access_level not in {AccessLevel.FULL_TEXT, AccessLevel.ARTICLE_TEXT}
+                            or (publish_date and cutoff and publish_date > cutoff)):
+                        continue
+                    try:
+                        originals[doc.document_id] = store.get_verified_document_text(doc.document_id)
+                    except StoreError:
+                        continue
+
+            def read_text(doc_id: str) -> str:
+                return originals[doc_id] if doc_id in originals else store.get_verified_document_text(doc_id)
+
             _, traceable = check_original_evidence(
-                claims, documents, read_text=store.get_verified_document_text,
+                claims, documents, read_text=read_text,
                 min_quote=_citation_minimum(folder), cutoff=run.cutoff_date,
             )
             traceable_claims = tuple(c for c in claims if c.claim_id in traceable)
@@ -155,7 +175,7 @@ def _read_evaluation(run_dir: Path, run_id: str) -> _Evaluation:
             raise InputError(_READ_FAILURE)
     except (OSError, RuntimeError, StoreError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
         raise InputError(_READ_FAILURE) from error
-    return _Evaluation(run, entity, opportunities, scores, representative, documents, active_claims, gaps)
+    return _Evaluation(run, entity, opportunities, scores, representative, documents, active_claims, gaps, originals)
 
 
 def _text(value: str | None, limit: int = 180) -> str:
@@ -177,9 +197,8 @@ def _scope(opp: Opportunity) -> str:
     return " · ".join(_text(value) for value in dict.fromkeys(values) if value) or "执行单元待核"
 
 
-def _format_claim(case: _Evaluation, claim: Claim, *, include_quote: bool = False) -> list[str]:
-    document = case.documents[claim.document_id]
-    page = _PAGE.match(claim.locator or "") if document.locator_kind == "page" else None
+def _source_link(document: DocumentVersion, locator: str) -> str:
+    page = _PAGE.match(locator or "") if document.locator_kind == "page" else None
     url = ""
     try:
         parsed = urlsplit(document.url)
@@ -189,7 +208,12 @@ def _format_claim(case: _Evaluation, claim: Claim, *, include_quote: bool = Fals
     except ValueError:
         pass
     source = _text(document.title or document.publisher or "查看原件", 90)
-    link = f"[{source}](<{url}>)" if url else source
+    return f"[{source}](<{url}>)" if url else source
+
+
+def _format_claim(case: _Evaluation, claim: Claim, *, include_quote: bool = False) -> list[str]:
+    document = case.documents[claim.document_id]
+    link = _source_link(document, claim.locator)
     evidence_level = "摘要" if document.access_level == AccessLevel.ABSTRACT else document.access_level.value_cn
     support = {Support.SUPPORT: "已核记录", Support.REBUTTAL: "已核反证", Support.BACKGROUND: "背景资料"}[claim.support]
     scoring = _scored_claims(case.scores.get(claim.opportunity_id))
@@ -321,9 +345,25 @@ def _window(opp: Opportunity) -> str:
     return result
 
 
+def _ledger_summary(case: _Evaluation, question: str) -> list[str]:
+    lines = []
+    if _OVERVIEW.search(question):
+        score = case.scores.get(case.representative)
+        lines.extend([f"代表机会为 {_scope(case.opportunities[case.representative])}。分档为{_tier(score)}，"
+                      f"得分为{_formal_total(score)}，证据覆盖率为{_coverage(score)}。", ""])
+    if _WINDOW_QUESTION.search(question):
+        lines.append("**账本中的采购窗口**")
+        lines.extend(f"- {_scope(opp)}为{_window(opp)}。" for opp in case.opportunities.values())
+        lines.append("")
+    return lines
+
+
 def answer_followup(run_dir: Path, run_id: str, question: str) -> str:
     """Use the selected object's saved, traceable evidence to answer a question."""
-    case = _read_evaluation(run_dir, run_id)
+    return _render_evidence_reply(_read_evaluation(run_dir, run_id), question)
+
+
+def _render_evidence_reply(case: _Evaluation, question: str) -> str:
     normalized = util.nfkc(question).casefold().strip()
     topics = tuple(topic for topic in _TOPICS if any(term in normalized for term in topic.terms))
     overview = bool(_OVERVIEW.search(normalized)) and not topics
@@ -333,14 +373,7 @@ def answer_followup(run_dir: Path, run_id: str, question: str) -> str:
     lines = [f"### {_name(case)}｜追问", "", f"读取截至 {_text(case.run.cutoff_date)} 的冻结评估。{focus}", ""]
     if case.run.status == RunStatus.PARTIAL:
         lines.extend(["这次评估部分完成，以下为已冻结的阶段性结果。", ""])
-    if overview:
-        score = case.scores.get(case.representative)
-        lines.extend([f"代表机会为 {_scope(case.opportunities[case.representative])}。分档为{_tier(score)}，"
-                      f"得分为{_formal_total(score)}，证据覆盖率为{_coverage(score)}。", ""])
-    if _WINDOW_QUESTION.search(normalized):
-        lines.append("**账本中的采购窗口**")
-        lines.extend(f"- {_scope(opp)}为{_window(opp)}。" for opp in case.opportunities.values())
-        lines.append("")
+    lines.extend(_ledger_summary(case, normalized))
     if claims:
         lines.append("**与问题相关的账本证据**")
         for claim in claims:
