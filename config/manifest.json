@@ -19,15 +19,15 @@
   "versions": {
     "config": "1.0.0",
     "cards": "2.12.0",
-    "sources": "2.14.2",
+    "sources": "2.14.3",
     "rubric": "1.1.2",
-    "thresholds": "1.3.7",
-    "policy": "1.0.15",
-    "playbooks": "1.1.0",
+    "thresholds": "1.4.1",
+    "policy": "1.0.16",
+    "playbooks": "1.1.1",
     "scenarios": "1.0.0",
-    "report_map": "1.1.0",
+    "report_map": "1.2.0",
     "device_table": "V-2026.04"
   },
   "notes": "批次启动时按 files 路径加载并计算 config_digest；设备表未披露项留空待核，不得按品牌或标准名补推能力。",
-  "thresholds": "1.3.7"
+  "thresholds": "1.4.1"
 }

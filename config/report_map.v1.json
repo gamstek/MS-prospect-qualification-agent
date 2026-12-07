@@ -1,5 +1,5 @@
 {
-  "version": "1.1.0",
+  "version": "1.2.0",
   "note": "报告器字段来源映射：每节只允许读取冻结视图中的对应字段；某节无数据时按 V2 要求输出“无／不适用”及原因。",
   "tracks": {
     "academic": {
@@ -10,7 +10,6 @@
         "执行单元",
         "机会 ID",
         "总分/区间",
-        "置信",
         "窗口",
         "下一步"
       ]
@@ -23,7 +22,6 @@
         "执行单元",
         "机会 ID",
         "总分/区间",
-        "置信",
         "窗口",
         "下一步"
       ]
@@ -114,7 +112,6 @@
         "judgment_key",
         "status",
         "reason_code",
-        "confidence",
         "source_family",
         "url",
         "doc_type",
@@ -142,12 +139,10 @@
         "contribution",
         "claim_ids",
         "fact_classes",
-        "dimension_confidence",
         "total_s",
         "lower_l",
         "upper_u",
         "coverage",
-        "opportunity_confidence",
         "device_table_gate"
       ],
       "empty": "无／不适用：本批没有完整七维评分。"
@@ -168,7 +163,6 @@
         "entity",
         "execution_unit",
         "total_or_range",
-        "confidence",
         "window_status",
         "qualification",
         "risk",
@@ -305,7 +299,6 @@
           "发布日",
           "读取层级",
           "支持/反证/背景",
-          "置信度",
           "状态",
           "理由码",
           "适用单元",
@@ -343,12 +336,10 @@
           "权重",
           "加权贡献",
           "证据 ID",
-          "维度置信",
           "总分",
           "下限",
           "上限",
           "覆盖率",
-          "置信",
           "设备表门"
         ]
       },
@@ -363,7 +354,6 @@
           "执行单元",
           "机会 ID",
           "总分/区间",
-          "置信",
           "窗口",
           "资格",
           "风险",

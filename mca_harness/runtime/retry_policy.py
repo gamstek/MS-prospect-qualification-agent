@@ -34,12 +34,22 @@ _STRUCTURAL_STOPS = {
     "OPEN_PAPER_NOT_FOUND",
 }
 
+_CERTIFICATE_HINT = "原件入口 HTTPS 证书校验失败。保留原标识，换经确认的独立官方入口。"
+
+
+def certificate_failure(stop_reason: str, error: str) -> bool:
+    """Read both the current certificate status and the diagnostic in older ledgers."""
+    return (stop_reason == "TLS_CERTIFICATE_UNVERIFIED"
+            or "CERTIFICATE_VERIFY_FAILED" in (error or "").upper())
+
 
 def classify_failure(*, status: str, stop_reason: str = "", error: str = "",
                      items: int = 0, documents: int = 0) -> tuple[str, str]:
     """返回 ``(重试口径, 给规划器的提示)``；成功或无事可做时返回 ``("", "")``。"""
     value = str(status or "").lower()
     stop = str(stop_reason or "")
+    if value in {"failed", "degraded", "blocked"} and certificate_failure(stop, error):
+        return SWITCH_SOURCE, _CERTIFICATE_HINT
     if value == "failed":
         return RETRY_SAME, "上次调用异常，可原样重试一次"
     if value == "degraded":
@@ -116,7 +126,10 @@ def build_card_states(tasks: Sequence[Any], observations: Sequence[Any], *,
             original_ids.intersection(result.document_ids) for result in (*reads, observation)))
         if missing_original:
             stop = reads[-1].stop_reason or stop
-            kind, hint = SWITCH_SOURCE, "检索返回了候选，但回读未取得正文。保留原标识，换独立原件入口。"
+            kind = SWITCH_SOURCE
+            hint = (_CERTIFICATE_HINT if any(certificate_failure(read.stop_reason or "", read.error or "")
+                                             for read in reads)
+                    else "检索返回了候选，但回读未取得正文。保留原标识，换独立原件入口。")
         elif usable.get(card_id):
             kind, hint = "", ""
         if attempts >= limit and kind:
@@ -143,5 +156,6 @@ __all__ = [
     "SWITCH_SOURCE",
     "attempts_by_card",
     "build_card_states",
+    "certificate_failure",
     "classify_failure",
 ]

@@ -16,7 +16,7 @@
 | §2.2 角色拆分（规划/阅读/核验/评分报告） | `runtime/planner.py`、`evidence/verifier.py`、`decision/*` | 角色体现在输入视图与写入权限，不是不同进程 |
 | §3.2 工具与证据契约 | `domain.py`、`tools/base.py` | ActionProposal / ToolObservation / ClaimProposal 字段与校验 |
 | §3.3 QueryTask/ToolObservation/DocumentVersion/Claim/Gap/Decision | `domain.py`、`store.py` | 主键与关联；重试沿用任务 ID，改检索语义产生新版本 |
-| §4 评分输入与四步核验 | `decision/scoring.py`、`evidence/verifier.py` | 七维、权重、S/L/U、覆盖率、置信 |
+| §4 评分输入与四步核验 | `decision/scoring.py`、`evidence/verifier.py` | 七维、权重、S/L/U、覆盖率 |
 | §5 三档与下一动作 | `decision/tiers.py`、`runtime/runner.py`、`evidence/gap.py` | 硬排除优先；关闭只关原机会 |
 | §7 上下文/持久状态/权限/中断 | `store.py`、`runtime/runner.py`、`policy.v1.json` | 每轮重建上下文；检查点 + 事务；权限边界 |
 | §8.3 验收场景 | `tests/test_acceptance.py` | 逐条可重放 |
@@ -60,8 +60,8 @@
 ### 2.3 销售分档
 
 由 `decision/tiers.py` 从冻结评分导出：先处理禁联/已核硬排除与关闭窗口，再按
-`≥70 且置信高/中`、`40–70`、`<40 且证据充分` 分三档；缺正式分、低置信、资格/窗口未决进待验证。
-排序键：总分降序 → 置信 → 最新有效证据发布日 → 痛点分 → 合规风险 → 机会 ID。
+正式总分达到 70 且满足资格、窗口与轨道条件时进优先档。`40 ≤ S < 70` 进待验证档。低于 40 分且评分完整、资格成立时进排除档。缺正式分、资格或窗口未决时保留待验证。
+排序依次按总分、最新有效证据发布日、痛点分、合规风险和机会 ID。
 
 ## 3. 内层循环（一次机会）
 
@@ -109,14 +109,14 @@ round 0..N:
 
 1. **原文可定位**：文档存在且正文已保存；`quote` 去空白后能在正文精确命中；`locator` 非空；
    读取层级限制可支持的档位（index/metadata ≤2、abstract ≤3、article_text/full_text ≤5、
-   人工转录 ≤4 且置信上限为中）。
+   人工转录 ≤4）。
 2. **主体/单元/任务对应**：`applicable_unit` 与机会执行单元或主体单位一致；
    集团口径且非背景的事实只允许用于资格类（如集团营收），否则 `R_GROUP_SCOPE_NOT_ALLOWED`；
    集团口径背景事实可入账但不计分（"作用域首先是集团披露"）。
 3. **时间**：`publish_date` 必须存在且 ≤ 截止日；项目/背景类 60 个月、其余 36 个月（含端点）。
 4. **来源与反证**：来源家族 + 内容指纹判定独立性；同判断键 + 同适用单元 + 发布日相距 ≤24 个月
-   的正反两证 → `Conflict`，相关事实置 `conflict` 并降置信（跨基地/跨期不误判）；归属/口径
-   无法判断 → `gap`（需人工复核）。人工裁决写 `reviewer/resolution_reason/resolved_at` 后可重算评分。
+   的正反两证生成 `Conflict`，相关事实进入 `conflict`。归属或口径无法判断时生成 `gap`，
+   交由人工复核。记录 `reviewer/resolution_reason/resolved_at` 后可重算评分。
 
 `validated_anchor = rubric.fact_classes[fact_class].level_hint`；提议锚点不一致时钳制并记
 `N_ANCHOR_CLAMPED`。设备表 4/5 档使用**严格门槛**：版本一致、行号存在、该行有文档明示接口
@@ -129,8 +129,6 @@ round 0..N:
   0 档要求反证；集成分按设备表 3/4/5 门槛。
 * 七维齐全：`s = Σ(weight × anchor / 5)`，`complete=True`；否则 `l = Σ已证贡献`、
   `u = l + Σ缺项权重`、`coverage = 1 − (u−l)/100`、`s=None`。
-* 置信：已评维度置信最小值；存在缺项时上限为中；冲突/禁项为低。高置信要求近 36 个月
-  至少两个独立来源家族交叉支持同一关键判断。
 * 资格：学术名单“姓名+单位”即可消歧（公开主页是增强证据，不是受理前置）；产业看最近完整财年
   营收 ≥5 亿元人民币（币种/财年/口径可核）。学术进优先名单还要求已核“材料实验/平台任务”类事实
   （`qualification.academic_hard_gate_fact_classes`，V2 §2 硬门槛）；只有身份/方向提及进待验证。
@@ -211,7 +209,7 @@ V2 算例（回归测试）：85% 权重有证、`L=63`、缺 15% 意愿 → `U=
    - 失败任务入账为 failed/observation，机会结果为 partial，整批不中断。
 4. **报告质量链**（`reporting/analysis.py`、`reporting/publish.py`）
    - `analysis.json`：结论三态（supported/no_formal_score/insufficient_evidence）、
-     证据 ID、置信、档位、缺口、限制；
+     证据 ID、档位、缺口和限制。
    - `analysis.md`：人可读客观摘要；
    - 发布校验：八节完整、证据 ID 存在、无占位符、分析内部计数/证据一致；
    - `run_journal.jsonl` + `metrics.json`：结构化运行日志与可复核指标。

@@ -605,6 +605,8 @@ _SYSTEM_ACTIONS = """你是材料客户发掘研究流程中的规划角色。�
 比较两个会产生不同结论的解释，选择能区分它们的原件。target_gap 对应当前判断，expected_evidence 写清所需文种和字段，
 decision_summary 只记录可公开核对的选路依据。失败换入口时保留已核实的对象和标识。
 有 comparison_followups 时，先检查返回的相关事实是否真的包含判别字段，再调整判断或下一条检索。
+unresolved_document_fields 记录原件未能回答的字段，可按其中的 DOI、标题和 verify_next 选择最能补证的文种。
+论文方法、贡献声明、资助登记分别核实际制样与测试、执行分工、负责人及项目用途。保留同一工作或项目的标识。
 中文网页发现：Q05/Q06/Q26 可搭配来源 S29，由你自行写出 params.query；
 优先 site:官方域名、机构全称、项目编号、负责人；从公告摘要提取项目编号/负责人/承担/参与单位，
 生成下一轮精确查询。搜索结果只是线索，不能当成已核事实。"""
@@ -613,7 +615,9 @@ _SYSTEM_CLAIMS = """你是材料客户发掘研究流程中的阅读角色。只
 {"claims":[{"judgment_key":"","dimension":"","fact":"","quote":"","locator":"",
 "document_id":"","support":"support|rebuttal|background","proposed_anchor":null,
 "applicable_unit":"","claim_scope":"unit|group|institution","fact_class":""}]}
-约束：quote 必须逐字来自给定原文；一条事实只表达一个可核判断；无法确认时输出 {"claims":[]}。"""
+约束：quote 必须逐字来自给定原文，一条事实只表达一个可核判断。
+论文的样品制备、测试结果、论文署名和执行人分开陈述。若只核到方向或方法，保留原文直接支持的档位。
+无法确认任何事实时输出 {"claims":[]}。"""
 
 
 class _LlmOutputLimit(ConfigError):
@@ -720,7 +724,8 @@ class LlmPlanner:
                 if attempt:
                     raise ConfigError(f"LLM connection failed: {type(exc).__name__}") from exc
             except AsyncHttpError as exc:
-                raise ConfigError(f"LLM HTTP/协议错误（HTTP {exc.status or '—'}）") from exc
+                raise ConfigError(f"LLM HTTP/协议错误（HTTP {exc.status or '—'}）",
+                                  detail={"http_status": exc.status}) from exc
         if stream is not None and (stream.has_events
                                    or "text/event-stream" in response.headers.get("content-type", "")):
             content = stream.finish()
@@ -731,15 +736,16 @@ class LlmPlanner:
                 content = choice["message"].get("content")
                 finish_reason = choice.get("finish_reason")
             except (UnicodeError, ValueError) as exc:
-                raise ConfigError("LLM response body is not JSON") from exc
+                raise ConfigError("LLM response body is not JSON", detail={"llm_output_format": True}) from exc
             except (KeyError, IndexError, TypeError, AttributeError) as exc:
-                raise ConfigError("LLM response missing choices") from exc
+                raise ConfigError("LLM response missing choices", detail={"llm_output_format": True}) from exc
         try:
             return _extract_json(content)
         except (ConfigError, ValueError) as exc:
             if finish_reason == "length":
-                raise _LlmOutputLimit("LLM output token limit reached before valid JSON") from exc
-            raise ConfigError("LLM message contains no valid JSON object") from exc
+                raise _LlmOutputLimit("LLM output token limit reached before valid JSON",
+                                      detail={"llm_output_format": True}) from exc
+            raise ConfigError("LLM message contains no valid JSON object", detail={"llm_output_format": True}) from exc
 
     def _chat_claims(self, system: str, user: str) -> dict:
         """Call ``_chat`` with reading limits when the transport supports them.
@@ -756,10 +762,14 @@ class LlmPlanner:
             kwargs["timeout"] = self.llm.reading_timeout
         try:
             return self._chat(system, user, **kwargs)
-        except _LlmOutputLimit:
-            if kwargs.get("max_tokens", self.llm.max_tokens) >= self.llm.max_tokens:
+        except ConfigError as error:
+            if not error.detail.get("llm_output_format"):
                 raise
-            return self._chat(system, user, **{**kwargs, "max_tokens": self.llm.max_tokens})
+            if "max_tokens" in kwargs and kwargs["max_tokens"] < self.llm.max_tokens:
+                kwargs["max_tokens"] = self.llm.max_tokens
+            repair = ("\n上次输出未形成完整的 JSON。先保留有原句的关键事实与完整的分析说明，"
+                      "精简次要候选，返回一个闭合的 JSON 对象。")
+            return self._chat(system + repair, user, **kwargs)
 
     def _reading_payload(self, ctx: ReadingContext, budget: ContextBudget, *, question: str = "",
                          diversify_passages: bool = True) -> dict:

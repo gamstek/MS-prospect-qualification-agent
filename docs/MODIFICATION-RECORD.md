@@ -1,8 +1,32 @@
 # 修改记录（审计整改，2026-11-25）
 
+## 2026-12-07 单机会请求预算与个人页资助线索
+
+- 新批次单机会外部请求上限从 100 调至 150，研究模型调用上限为 120，批次请求上限为 3,600。名单抽样阈值为独立的 150 个对象，抽样回执按实际配置显示。历史批次和续跑沿用各自的配置快照。
+- 同一机会的 Q 卡首次核验按核验顺序发放，修复并行连接器扩展查询时抢掉另一张卡首次请求额度的问题。普通回读和补查仍使用现有并发。
+- Q05 可从同一学者的官方个人主页提取明确的杰青、优青获资助类别、年份和原文位置。按姓名、单位、类别和年份定向发现公开立项或资助名单。同一补查名额内，已具名的资助类别优先于受资助人不明的论文索引编号。评分锚点和采购窗口继续按现行核验标准确定。
+- 历史回放确认旧 0% 和后续实跑 20% 的官方主页正文相同。旧 HTTP 快照的归属候选未通过核验。用后续 HTTPS 快照，现行规划与注册器通过 2021 年和 2015 年两条 Q05 定向检索，并对年份篡改和跨类别回读拒绝。回放消耗 0 次外部请求，未取得新立项原件或更新业务评分。 [冻结回放结果](../runs/孙东明-覆盖诊断回放-20261207/funding-replay.json)
+- 离线验证 248 项相关回归通过。150 次预算下，额外重复 12 次多请求连接器压力测试，全部适用卡均获得首次请求。新批次配置和名单抽样通过项目建账入口离线核对，未重新在线评估孙东明。
+
+## 2026-12-07 单对象全 Q 卡核验
+
+- 单对象主机会按当前学术或产业手册发放卡片。首次核验卡额取分轨清单，并按轮留出可以随来源结果重新判断的前置条件。独立卡可以经过零命中、来源受限及模型预算用尽等状态继续执行。
+- 按原机会保留请求、模型、墙钟、合规、采购前置条件及评分规则。逐卡回执以任务和关联回读为依据，区分支持证据、已查未获支持、来源受限、前置条件待核。简版与详细版报告读取同一回执。
+- 离线回归覆盖学者、企业、低模型预算和硬请求预算。孙东明真实回归用完 100 次请求并通过报告校验，实际查过 18 张卡，方向 3 档，七维覆盖率由历史 0% 到 20%。实测发现 Q21–Q23 已排队但被预算预检拦下。修正后用会连续追加请求的离线来源回放，同预算下 21 张适用卡均取得首次请求。 [实跑回归对照](../runs/孙东明-Q卡全覆盖实测-20261207/实跑回归对照.md)
+
+## 2026-12-07 论文阅读与合作实物任务核验
+
+- 对照同一冻结论文原件处理 Q02、Q03。按同一材料选择制备、表征和目标署名段。综合复核从账本恢复已读段落编号，再按现有字符预算组装输入。
+- `DIR-MATERIAL-TASK` 可以记录署名归属明确的合作实物任务。具体执行方仍由 Q03 核实。合作证据参与方向分数，执行关联、试点和优先分档仍按原有执行证据要求判断。
+- 语义核验给出支持结论却遗漏有效的引文编号时，只使用已经核对的原引文补问一次。规则兜底识别原件明确完成的制备和表征，并区分伦理审批和实际执行。
+- 孔德领同一 DOI 的规则对照使用真实智谱候选和原引文。前版方向维持 2 档，新版升至 3 档，分数区间由 `12–72` 提高到 `16–76`，七维覆盖率均为 `40%`，采购窗口均待核。两组均未调用模型或检索。线上阅读对照和离线核验保存在 `runs/孔德领-论文原件同预算对照-20261207/`，线上阅读只调用智谱。
+- 601 项相关回归通过。依赖本地缺失归档 `R-DEMO-FIX` 的一项发布测试未纳入。
+
+---
+
 > 文档目的：保留本轮审计结论与本轮修改的可追溯记录，说明每个问题的根因、修复方式、代码/测试证据与验证结果。
 > 配套文档：[`ARCHITECTURE-STATUS.md`](ARCHITECTURE-STATUS.md)（当前架构设计状况与待解决问题）。
-> 代码基线：`E:\材料科学项目`；解释器：`C:\Users\admin\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`（Python 3.12）。
+> 代码基线：`.`；解释器：`python`（Python 3.12）。
 > 本轮修改未使用 git（仓库未初始化），以文件、行号、测试与冻结批次产物作为证据。
 
 ---
@@ -727,3 +751,44 @@ Q14（3 个来源 `P_POLICY_DENIED`）都是这么作废的。
 
 未做：启发式规划器不会自行改写查询做 `retry_new_query`（只做确定性的 `retry_same`）；
 失败提示的自动改写（如"相关性过滤占比高 → 放宽 candidate_scope"）留到 P1。
+
+## 22. 2026-12-03 至 12-04 学术原件检索与 Chainlit 会话
+
+评估范围为用户提供的同一对象。来源卡、判断键、评分量表和请求上限沿用现有配置。以下记录基于当前工作树与 Git 基线 `853bbba` 的差异，以及旧批次账本和独立回归验证。
+
+| 步骤 | 触发问题与实际修改 | 核对入口 |
+| --- | --- | --- |
+| 1. 按发布方发起项目检索 | 以姓名和单位核实项目角色。国家项目、国自然和地方项目分别查对应入口。地方项目缺具体名称时，先查立项和配套资金清单。依托单位官网与发布方公告均可提供下一轮定位线索。 | [`bocha.py`](../mca_harness/tools/connectors/bocha.py)、[`regional_projects.py`](../mca_harness/tools/connectors/regional_projects.py)、[`registry.py`](../mca_harness/tools/registry.py) |
+| 2. 团队页回读与项目号追查 | 基金检索曾命中依托单位官网，回读却继承基金发现来源的元数据级别。现在以公开官网的正文回读路径登记，保留发现来源。由可核对的本人项目号触发后续检索，按资助方及依托单位核对角色、金额和口径。 | [`runner.py`](../mca_harness/runtime/runner.py)、[`academic_seeds.py`](../mca_harness/runtime/academic_seeds.py)、[`test_academic_grant_recovery.py`](../tests/test_academic_grant_recovery.py) |
+| 3. 按机构查采购 | 学术采购按采购单位与设备或项目查找，保留正式发布方和公告类型。当模型只选择不适用的产业来源时，保留一次学术采购入口。机构公告先作为机构线索，个人或课题组归属须由对应原件核实。已有项目精确路径优先。 | [`bocha.py`](../mca_harness/tools/connectors/bocha.py)、[`registry.py`](../mca_harness/tools/registry.py)、[`verifier.py`](../mca_harness/evidence/verifier.py)、[`test_web_search.py`](../tests/test_web_search.py) |
+| 4. 网页输入与入库 | 普通姓名加单位曾被整串保存为姓名。浏览器对未分栏的学术输入调用现有模型拆分，字段须可映射到输入原文。明确分栏沿用原流程，常见空格写法在模型暂时不可用时仍可解析。 | [`chainlit_app.py`](../mca_harness/chainlit_app.py)、[`chainlit_conversation_input.py`](../mca_harness/chainlit_conversation_input.py)、[`test_chainlit_conversation_input.py`](../tests/test_chainlit_conversation_input.py) |
+| 5. 缺发布日期的官方资料 | 校方正文可支撑与本人明确对应的一般身份、方向和团队披露。未标日期的官网资料按其可支持的口径保留，时间敏感事实仍需查对应日期，背景信息沿用背景评分口径。发布阶段继续逐条核对冻结正文和引文。 | [`academic_originals.py`](../mca_harness/evidence/academic_originals.py)、[`verifier.py`](../mca_harness/evidence/verifier.py)、[`publish.py`](../mca_harness/reporting/publish.py)、[`test_academic_originals.py`](../tests/test_academic_originals.py) |
+| 6. 网页正文到下一轮动作 | 原件正文进入模型阅读。模型提取实验平台、项目、设备、方法或官网链接，宿主核对逐字引文，将可用线索交给后续规划，并可在原预算内回读同校官网的原文入口。实际实验分工与采购归属单独核实。 | [`react.py`](../mca_harness/runtime/react.py)、[`context_budget.py`](../mca_harness/runtime/context_budget.py)、[`runner.py`](../mca_harness/runtime/runner.py)、[`test_agentic.py`](../tests/test_agentic.py) |
+| 7. 评估与报告 | 已有姓名和单位时把检索重点放在样品、实验执行者、平台和项目责任。报告区分官网背景、当前预算和采购窗口。缺正式经费原件时写清本轮核验缺口。 | [`academic.py`](../mca_harness/decision/academic.py)、[`gap.py`](../mca_harness/evidence/gap.py)、[`narrative.py`](../mca_harness/reporting/narrative.py)、[`test_report_narrative.py`](../tests/test_report_narrative.py) |
+| 8. 同一版本的 Chainlit 支持改动 | 当前工作树同时包含通用问答、自然追问、历史对象定位、冻结证据引用、阅读和核验进度展示，以及报告发布失败时的阶段提示。网页入口引用了新模块，候选提交将这些依赖和对应测试一起纳入审批。 | [`chainlit_followup.py`](../mca_harness/chainlit_followup.py)、[`chainlit_conversation_evidence.py`](../mca_harness/chainlit_conversation_evidence.py)、[`chainlit_conversation_index.py`](../mca_harness/chainlit_conversation_index.py)、[`chainlit_history_store.py`](../mca_harness/chainlit_history_store.py)、[`chainlit_progress.py`](../mca_harness/chainlit_progress.py) |
+| 9. 综合复核与决策依据 | 在模型预算内一次归并同一机会的已存原件，补看单文档阅读可能遗漏的事实，沿证据或线索选择可执行补查。补查理由、复核结果与关联引文入账，正式结论沿用核验流程。提交清单包含事件注册、审计读取、决策回归及摘要证据只作背景的验收。 | [`evidence_decision.py`](../mca_harness/runtime/evidence_decision.py)、[`runner.py`](../mca_harness/runtime/runner.py)、[`events.py`](../mca_harness/events.py)、[`store.py`](../mca_harness/store.py)、[`test_evidence_decision.py`](../tests/test_evidence_decision.py)、[`test_acceptance.py`](../tests/test_acceptance.py) |
+
+### 22.1 验证与边界
+
+- 同一学者和同一规则完整完成了一次线上复测。它证明 Q05 能发现官方团队页。随后一次修正复测已将团队页作为正文回读并发出了机构采购查询，批次在冻结前中断。该复测未形成对当前经费、建设或采购窗口的完整结论。
+- 对另一位学者调用实际模型拆分输入。只读回放旧批次的两份官方网页，七条原先因缺日期被拒的记录通过原件追溯检查。模型提取的学校平台官网链接完成了一次真实回读，具体实验执行人和项目归属仍待核实。
+- Chainlit 历史记录问题只做了只读诊断。确认会话库与研究批次分别保存，相关历史和附件未做清理。
+- 本机全量测试运行 1122 项，1111 项通过，3 项跳过。其余 8 项在干净的 Git 基线也复现，包括 4 项缺演示归档和 4 项名单数量断言。变更相关的 229 项定向测试通过。
+- 发布范围以提交审批报告的文件清单为准。原始批次、本机聊天 SQLite、名单和凭据留在本地。
+
+## 23. 2026-12-07 七维 Q 卡核验雷达图
+
+- 简洁版和详细版在标题下展示同一口径的七维雷达图。每个轴按本机会有已核支持事实的不同 Q 卡计数，
+  并标注已核支持卡数和本轨登记卡数。计数从冻结的任务、观察和可追溯原件复算，沿用现有评分与分档规则。
+- PNG 随 Markdown 发布。只发布简洁版时一并提交图件。Chainlit 将图片保存为会话私有附件，供正文预览、历史恢复和下载使用。
+- 离线回归通过 122 项，包含跨维卡去重、反证和背景隔离、PNG 发布、简洁版回退、历史恢复和附件授权。
+- 历史回放复用了林媛的冻结账本和离线报告替身。方向轴复算为 Q01、Q02 共两张，其余轴为零。
+- 本地浏览器联调使用隔离的历史库。桌面简洁版和详细版均加载 PNG，移动端详细版随正文缩放。
+- 本轮验证范围为相关回归、历史回放和本地浏览器显示。全量套件及新的在线评估留待后续验证。
+
+## 24. 2026-12-07 GitHub 发布范围与离线复验
+
+- 公开仓库候选包含源码、配置、测试和项目文档。名单、临时账本、产品原始手册及带私有链接的设计草稿保存在本地。
+- 补齐读取上下文中可选段落字段的兼容处理，并分别验证限额检索和全卡覆盖的重试顺序。
+- 归档相关回归使用公开夹具在临时目录重建测试批次。名单导入检查仍需本地提供相应工作簿。
+- 在隔离检出中运行 `doctor` 和分组离线回归。配置检查通过，1,191 项测试中 1,184 项通过、7 项跳过。

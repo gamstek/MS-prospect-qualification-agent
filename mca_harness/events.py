@@ -41,6 +41,7 @@ class EventType(str, Enum):
     PLAN_PROPOSED = "plan_proposed"
     PLAN_REJECTED = "plan_rejected"
     PLAN_COVERAGE_MERGED = "plan_coverage_merged"
+    Q_CARD_COVERAGE = "q_card_coverage"
     QUERY_SANITIZED = "query_sanitized"
     CARD_RETRY_PLANNED = "card_retry_planned"
     FOLLOWUP_QUERY_PLANNED = "followup_query_planned"
@@ -64,11 +65,14 @@ class EventType(str, Enum):
     OBSERVATION = "observation"
     OBSERVATION_RECOVERED = "observation_recovered"
     READ_PLANNED = "read_planned"
+    PLANNED_READ_RESULT = "planned_read_result"
+    ORIGINAL_ALREADY_READ = "original_already_read"
     SOURCE_CIRCUIT_SKIPPED = "source_circuit_skipped"
 
     # evidence / verification
     CLAIMS_VERIFIED = "claims_verified"
     SEMANTIC_REVIEW = "semantic_review"
+    EVIDENCE_REVIEW = "evidence_review"
     CLAIM_SUBMIT_DENIED = "claim_submit_denied"
     CONFLICT = "conflict"
     CONFLICT_RESOLVED = "conflict_resolved"
@@ -91,6 +95,7 @@ class EventType(str, Enum):
     TIER_ERROR = "tier_error"
     SCORE = "score"
     REPORTS_RENDERED = "reports_rendered"
+    REPORTS_FAILED = "reports_failed"
     REJECTED_CANDIDATES_FAILED = "rejected_candidates_failed"
     RETENTION_APPLIED = "retention_applied"
 

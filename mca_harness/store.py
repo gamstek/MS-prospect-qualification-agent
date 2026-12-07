@@ -35,6 +35,9 @@ from .domain import (
 )
 from .errors import StoreError
 
+# Historical ledgers keep these rows for snapshot verification.
+_CURRENT_GAP_FILTER = "COALESCE(json_extract(payload, '$.reason_code'), '') != 'G_LOW_CONFIDENCE'"
+
 SCHEMA = """
 PRAGMA journal_mode=WAL;
 PRAGMA foreign_keys=ON;
@@ -140,7 +143,7 @@ CREATE TABLE IF NOT EXISTS claims (
   dimension TEXT NOT NULL,
   support TEXT NOT NULL,
   status TEXT NOT NULL,
-  confidence TEXT NOT NULL,
+  confidence TEXT NOT NULL, -- legacy digest column, empty for new claims
   fact_class TEXT NOT NULL,
   created_at TEXT,
   payload TEXT NOT NULL,
@@ -248,22 +251,27 @@ def _loads(payload: str) -> dict:
 class Store:
     """Thin, explicit data-access layer.  Not thread-safe by itself: one lock."""
 
-    def __init__(self, path: str | Path, *, frozen_read_only: bool = False) -> None:
+    def __init__(self, path: str | Path, *, frozen_read_only: bool = False,
+                 read_only: bool = False) -> None:
         self.path = Path(path)
         self.base_dir = self.path.parent
         self.documents_dir = self.base_dir / "documents"
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._frozen_read_only = frozen_read_only
+        self._read_only = read_only or frozen_read_only
         self.event_bus: Any | None = None
 
     # -- lifecycle -------------------------------------------------------- #
     def connect(self) -> "Store":
         if self._conn is None:
-            if self._frozen_read_only:
-                # The archive consumer checks that no uncheckpointed WAL exists.
-                uri = self.path.resolve().as_uri() + "?mode=ro&immutable=1"
-                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+            if self._read_only:
+                uri = self.path.resolve().as_uri() + "?mode=ro"
+                if self._frozen_read_only:
+                    # The archive consumer checks that no uncheckpointed WAL exists.
+                    uri += "&immutable=1"
+                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False,
+                                             isolation_level=None)
                 self._conn.row_factory = sqlite3.Row
                 return self
             util.ensure_dir(self.base_dir)
@@ -657,7 +665,7 @@ class Store:
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (claim.run_id, claim.claim_id, claim.opportunity_id, claim.entity_id, claim.document_id,
                  claim.judgment_key, claim.dimension.value, claim.support.value, claim.status.value,
-                 claim.confidence.value, claim.fact_class, claim.created_at, _dumps(claim.to_dict())),
+                 "", claim.fact_class, claim.created_at, _dumps(claim.to_dict())),
             )
             return cur.rowcount > 0
         except sqlite3.IntegrityError:
@@ -796,8 +804,8 @@ class Store:
 
     def update_claim(self, claim: Claim) -> None:
         with self._tx() as conn:
-            conn.execute("UPDATE claims SET status=?, confidence=?, payload=? WHERE run_id=? AND claim_id=?",
-                         (claim.status.value, claim.confidence.value, _dumps(claim.to_dict()),
+            conn.execute("UPDATE claims SET status=?, payload=? WHERE run_id=? AND claim_id=?",
+                         (claim.status.value, _dumps(claim.to_dict()),
                           claim.run_id, claim.claim_id))
 
     def get_claim(self, claim_id: str, run_id: str | None = None) -> Claim:
@@ -886,11 +894,12 @@ class Store:
         params = [opportunity_id] + ([run_id] if run_id else [])
         row = self.conn.execute(
             "SELECT payload FROM scores WHERE opportunity_id=?" + run_filter +
-            " ORDER BY computed_at DESC LIMIT 1", params).fetchone()
+            " ORDER BY computed_at DESC, rowid DESC LIMIT 1", params).fetchone()
         return OpportunityScore.from_dict(_loads(row["payload"])) if row else None
 
     def list_scores(self, run_id: str) -> list[OpportunityScore]:
-        rows = self.conn.execute("SELECT payload FROM scores WHERE run_id=?", (run_id,)).fetchall()
+        rows = self.conn.execute(
+            "SELECT payload FROM scores WHERE run_id=? ORDER BY computed_at, rowid", (run_id,)).fetchall()
         return [OpportunityScore.from_dict(_loads(r["payload"])) for r in rows]
 
     def save_snapshot(self, snapshot: Snapshot) -> None:
@@ -934,7 +943,7 @@ class Store:
 
     def list_gaps(self, opportunity_id: str | None = None, run_id: str | None = None,
                   status: str | None = "open") -> list[Gap]:
-        clauses: list[str] = []
+        clauses = [_CURRENT_GAP_FILTER]
         params: list[Any] = []
         if opportunity_id:
             clauses.append("opportunity_id=?")
@@ -945,9 +954,7 @@ class Store:
         if status:
             clauses.append("status=?")
             params.append(status)
-        sql = "SELECT payload FROM gaps"
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
+        sql = "SELECT payload FROM gaps WHERE " + " AND ".join(clauses)
         sql += " ORDER BY priority DESC, gap_id"
         return [Gap.from_dict(_loads(r["payload"])) for r in self.conn.execute(sql, params).fetchall()]
 
@@ -1042,9 +1049,17 @@ class Store:
             params.append(int(limit))
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
-    def list_events(self, run_id: str, limit: int | None = None) -> list[dict]:
-        sql = "SELECT payload FROM audit WHERE run_id=? ORDER BY seq"
+    def list_events(self, run_id: str, limit: int | None = None, *,
+                    opportunity_id: str | None = None, event_type: str | None = None) -> list[dict]:
+        sql = "SELECT payload FROM audit WHERE run_id=?"
         params: list[Any] = [run_id]
+        if opportunity_id is not None:
+            sql += " AND opportunity_id=?"
+            params.append(opportunity_id)
+        if event_type is not None:
+            sql += " AND event_type=?"
+            params.append(event_type)
+        sql += " ORDER BY seq"
         if limit:
             sql += " LIMIT ?"
             params.append(limit)
@@ -1103,7 +1118,7 @@ class Store:
             "accepted_claims": one("SELECT COUNT(*) FROM claims WHERE run_id=? AND status='accepted'", run_id),
             "conflicts": one("SELECT COUNT(*) FROM conflicts WHERE run_id=?", run_id),
             "scores": one("SELECT COUNT(*) FROM scores WHERE run_id=?", run_id),
-            "gaps_open": one("SELECT COUNT(*) FROM gaps WHERE run_id=? AND status='open'", run_id),
+            "gaps_open": one(f"SELECT COUNT(*) FROM gaps WHERE run_id=? AND status='open' AND {_CURRENT_GAP_FILTER}", run_id),
             "audit_events": one("SELECT COUNT(*) FROM audit WHERE run_id=?", run_id),
         }
 
@@ -1114,15 +1129,17 @@ class Store:
         payload = []
         for row in rows:
             data = _loads(row["payload"])
-            payload.append({
+            entry = {
                 "claim_id": row["claim_id"],
                 "document_id": row["document_id"],
                 "judgment_key": row["judgment_key"],
                 "fact_class": row["fact_class"],
                 "status": row["status"],
-                "confidence": row["confidence"],
                 "quote": data.get("quote", ""),
-            })
+            }
+            if row["confidence"]:
+                entry["confidence"] = row["confidence"]
+            payload.append(entry)
         return util.digest_obj(payload)
 
     def frozen_view_digest(self, run_id: str, *, version: int = 2) -> str:

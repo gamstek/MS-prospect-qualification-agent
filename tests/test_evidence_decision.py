@@ -48,20 +48,25 @@ class EvidenceDecisionTests(unittest.TestCase):
                 self.assertEqual(result.option_ids, (selected,))
                 self.assertIn(term, result.reason)
 
-    def test_model_can_choose_and_explain_one_grounded_option(self):
+    def test_model_can_choose_a_different_gap_using_a_known_original(self):
         received = []
 
         def model(payload):
             received.append(payload)
-            return {"option_ids": ["grant"], "evidence_ids": ["D-grant"],
-                    "reason": "办证库已经有早期项目，先找到对应拨款表。",
+            return {"option_ids": ["grant"], "evidence_ids": ["C-funding-clue"],
+                    "reason": "已读原件给出了立项标识，先据此查拨款表。现场试样还没有定位线索。",
                     "expected_change": "若核实专项目的，就可以更新购买力。",
                     "stop_if": "找不到本项目的拨款表则保留缺口。"}
 
-        decision = choose_evidence_next([self.field, self.grant], requests_remaining=4, model=model)
+        field = replace(self.field, target_dimensions=("direction",))
+        grant = replace(self.grant, target_dimensions=("purchasing_power",))
+        decision = choose_evidence_next([field, grant], gap_code="G_ACADEMIC_ASSOCIATION",
+            requests_remaining=4, model=model, max_choices=1, known_evidence_ids=["C-funding-clue"],
+            missing_weights={"direction": 20, "purchasing_power": 15},
+            option_gap_codes={"field": "G_ACADEMIC_ASSOCIATION", "grant": ""})
         self.assertEqual(decision.method, "model")
         self.assertEqual(decision.option_ids, ("grant",))
-        self.assertEqual(decision.evidence_ids, ("D-grant",))
+        self.assertEqual(decision.evidence_ids, ("C-funding-clue",))
         self.assertIn("更新购买力", decision.expected_change)
         self.assertEqual(len(received), 1)
         self.assertEqual({opt["option_id"] for opt in received[0]["options"]}, {"field", "grant"})
@@ -79,7 +84,9 @@ class EvidenceDecisionTests(unittest.TestCase):
         for response in alternatives:
             with self.subTest(response=response):
                 decision = choose_evidence_next([self.school, self.grant, self.field],
-                    gap_code="G_ACADEMIC_ASSOCIATION", requests_remaining=2, model=lambda payload: response)
+                    gap_code="G_ACADEMIC_ASSOCIATION", requests_remaining=2,
+                    model=lambda payload: (response if response in alternatives[-2:] else
+                                           {**response, "reason": "根据现场记录核对执行方。"}))
                 self.assertEqual(decision.option_ids, ("field",))
                 self.assertEqual(decision.method, "rule")
 
@@ -126,7 +133,7 @@ class EvidenceDecisionTests(unittest.TestCase):
         self.assertEqual(choose_evidence_next([general], requests_remaining=4, missing_weights=weights).option_ids, ())
 
 
-    def test_two_independent_originals_can_justify_the_more_discriminating_route(self):
+    def test_comparison_keeps_its_actual_independence_without_vetoing_the_route(self):
         fast = replace(self.instrument, option_id="list", estimated_requests=1, target_dimensions=("automation",))
         direct = replace(fast, option_id="logs", estimated_requests=2, question="核实同一设备的实际运行和执行方")
         records = {"logs": [
@@ -142,14 +149,17 @@ class EvidenceDecisionTests(unittest.TestCase):
 
         def select(response, evidence):
             return choose_evidence_next([fast, direct], **args, compared_evidence=evidence,
-                                        model=lambda _: {"option_ids": ["logs"], "comparison": response})
+                model=lambda _: {"option_ids": ["logs"], "comparison": response,
+                                 "reason": "设备登记已定位，运行记录才能查明执行人。"})
 
         decision = select(comparison, records)
         self.assertEqual((decision.option_ids, decision.method), (("logs",), "model"))
         self.assertEqual(decision.comparison["independent_originals"], 2)
-        self.assertEqual(select({**comparison, "claim_ids": ["C-role", "C-madeup"]}, records).option_ids, ("list",))
+        incomplete = select({**comparison, "claim_ids": ["C-role", "C-madeup"]}, records)
+        self.assertEqual(incomplete.option_ids, ("logs",))
+        self.assertIsNone(incomplete.comparison)
         duplicate = {"logs": [records["logs"][0], {**records["logs"][1], "source_family": "doi:paper"}]}
-        self.assertEqual(select(comparison, duplicate).option_ids, ("list",))
+        self.assertEqual(select(comparison, duplicate).comparison["independent_originals"], 1)
         external = replace(fast, kind="external_testing")
         regulated = choose_evidence_next([external, direct], **{**args, "role": "external"}, compared_evidence=records,
                                          model=lambda _: {"option_ids": ["logs"], "comparison": comparison})

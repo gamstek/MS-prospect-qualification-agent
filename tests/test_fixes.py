@@ -32,6 +32,7 @@ from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.tools import build_registry
 from mca_harness.tools.base import ExecutionResult, HttpRequest, HttpResponse
 
+from tests.report_stub import offline_demo_run
 from tests.test_acceptance import AcceptanceBase
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -461,7 +462,7 @@ class WindowLifecycleTests(AcceptanceBase):
             locator="p1", document_id=document.document_id, source_id=document.source_id,
             support=support, claim_scope="unit",
             applicable_unit=unit or opportunity.execution_unit,
-            fact_class=fact_class, confidence=domain.Confidence.MEDIUM,
+            fact_class=fact_class,
             status=domain.ClaimStatus.ACCEPTED, validated_anchor=anchor)
 
     def _runner(self) -> ResearchRunner:
@@ -622,7 +623,6 @@ class StrictDeviceAndConflictTests(AcceptanceBase):
                     dimension=domain.Dimension.WILLINGNESS, fact="f", locator="p1",
                     document_id=document.document_id, claim_scope="unit",
                     fact_class="willingness.procurement_event",
-                    confidence=domain.Confidence.MEDIUM,
                     status=domain.ClaimStatus.ACCEPTED, validated_anchor=None)
         support = domain.Claim(claim_id="C-A", quote="甲基地项目已中标",
                                support=domain.Support.SUPPORT,
@@ -653,8 +653,7 @@ class StrictDeviceAndConflictTests(AcceptanceBase):
                                     track=domain.Track.ACADEMIC, s=None, complete=False),
             domain.OpportunityScore(score_id="S2", run_id=self.run.run_id,
                                     opportunity_id=other.opportunity_id,
-                                    track=domain.Track.ACADEMIC, s=72.0, complete=True,
-                                    confidence=domain.Confidence.MEDIUM),
+                                    track=domain.Track.ACADEMIC, s=72.0, complete=True),
         ]
         chosen = tiers_mod.representative_scores(scores, [opportunity, other])
         self.assertEqual(chosen[entity.entity_id], other.opportunity_id)
@@ -717,9 +716,7 @@ class IntakeFixesTests(unittest.TestCase):
             ledger.close()
 
     def test_report_publish_permission_is_enforced(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "R-DEMO-FIX"
-            shutil.copytree(ROOT / "runs" / "archive" / "R-DEMO-FIX", target)
+        with offline_demo_run() as target:
             original = app.load_config
 
             def blocked(path, *args, **kwargs):
@@ -750,13 +747,13 @@ class IntakeFixesTests(unittest.TestCase):
             ledger.close()
 
     def test_metrics_and_prune_are_available(self):
-        report = app.compute_metrics(ROOT / "runs" / "archive" / "R-DEMO-FIX")
-        self.assertIn("evidence_traceability_rate", report)
-        self.assertIsNotNone(report["evidence_traceability_rate"])
-        prune = app.prune_run(ROOT / "runs" / "archive" / "R-DEMO-FIX", apply=False,
-                              now="2030-01-01T00:00:00Z")
-        self.assertGreater(prune["count"], 0)
-        self.assertFalse(prune["applied"])
+        with offline_demo_run() as target:
+            report = app.compute_metrics(target)
+            self.assertIn("evidence_traceability_rate", report)
+            self.assertIsNotNone(report["evidence_traceability_rate"])
+            prune = app.prune_run(target, apply=False, now="2030-01-01T00:00:00Z")
+            self.assertGreater(prune["count"], 0)
+            self.assertFalse(prune["applied"])
 
 
 if __name__ == "__main__":
@@ -1078,7 +1075,6 @@ class ConflictResolutionTests(AcceptanceBase):
                     dimension=domain.Dimension.WILLINGNESS, fact="f", locator="p1",
                     document_id=document.document_id, claim_scope="unit",
                     fact_class="willingness.procurement_event",
-                    confidence=domain.Confidence.MEDIUM,
                     applicable_unit="测试集团甲基地")
         keep = domain.Claim(claim_id="C-KEEP", quote="甲基地项目已中标",
                             support=domain.Support.SUPPORT,
@@ -1108,9 +1104,9 @@ class ConflictResolutionTests(AcceptanceBase):
 
 class RetentionApplyTests(unittest.TestCase):
     def test_prune_apply_never_follows_absolute_paths_outside_the_run(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            target = Path(tmp) / "R-DEMO-FIX"
-            shutil.copytree(ROOT / "runs" / "archive" / "R-DEMO-FIX", target)
+        with offline_demo_run() as original, tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / original.name
+            shutil.copytree(original, target)
             before = list((target / "documents").glob("*.txt"))
             out = app.prune_run(target, apply=True, now="2030-01-01T00:00:00Z")
             self.assertEqual(out["removed"], 0)
@@ -1118,7 +1114,7 @@ class RetentionApplyTests(unittest.TestCase):
             after = list((target / "documents").glob("*.txt"))
             self.assertEqual(len(after), len(before))
             # the original run's controlled snapshots must still be present
-            self.assertTrue(any((ROOT / "runs" / "archive" / "R-DEMO-FIX" / "documents").glob("*.txt")))
+            self.assertTrue(any((original / "documents").glob("*.txt")))
 
     def test_prune_apply_removes_snapshots_inside_the_run(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1169,7 +1165,7 @@ class PriorityReachabilityTests(AcceptanceBase):
         score = domain.OpportunityScore(
             score_id="S-PRI", run_id=self.run.run_id,
             opportunity_id=opportunity.opportunity_id, track=domain.Track.ACADEMIC,
-            s=75.0, complete=True, confidence=domain.Confidence.MEDIUM,
+            s=75.0, complete=True,
             qualification={"status": "pass", "reasons": [], "revenue": {}},
             dimensions={})
         self.assertIs(tiers.tier_for(score, refreshed,

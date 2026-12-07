@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from ..academic_papers import paper_identity, paper_task_material, paper_task_priority
+from ..academic_papers import PAPER_NEED_LEAD, paper_identity, paper_task_material, paper_task_priority
 
 
 class AcademicProgress(NamedTuple):
-    anchors: frozenset[tuple[str, tuple[int, int]]]
+    anchors: frozenset[tuple[str, int]]
     passed: frozenset[str]
     leads: frozenset[str]
 
@@ -30,7 +30,7 @@ def academic_progress(score, observations, cutoff: str | None = None) -> Academi
               if getattr(getattr(workflow, step, None), "status", None) == "passed"}
     if qualification.get("status") == "pass":
         passed.add("qualification")
-    anchors = {(key, (value.anchor, getattr(getattr(value, "confidence", None), "rank", 0)))
+    anchors = {(key, value.anchor)
                for key, value in getattr(score, "dimensions", {}).items()
                if value.anchor is not None}
     leads = set()
@@ -48,12 +48,15 @@ def academic_progress(score, observations, cutoff: str | None = None) -> Academi
         for lead in (observation.article_reading or {}).get("leads", ()):
             if lead.get("kind") in {"project_number", "instrument_model", "instrument_name", "testing_lab", "test_method"} and lead.get("value"):
                 leads.add(f'{lead["kind"]}:{str(lead["value"]).casefold()}')
+            if (lead.get("kind") == PAPER_NEED_LEAD and lead.get("value") and lead.get("verify_next")
+                    and lead.get("document_id") in observation.document_ids):
+                leads.add(f'{PAPER_NEED_LEAD}:{str(lead["value"]).casefold()}')
     return AcademicProgress(frozenset(anchors), frozenset(passed), frozenset(leads))
 
 
 def academic_progress_delta(before: AcademicProgress, after: AcademicProgress) -> dict:
     earlier = dict(before.anchors)
-    improved = sorted(key for key, anchor in after.anchors if anchor > earlier.get(key, (-1, 0)))
+    improved = sorted(key for key, anchor in after.anchors if anchor > earlier.get(key, -1))
     return {"improved_dimensions": improved, "passed_steps": sorted(after.passed - before.passed),
             "relevant_new_leads": len(after.leads - before.leads)}
 

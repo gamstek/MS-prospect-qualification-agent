@@ -22,13 +22,15 @@ from mca_harness.domain import (
     ClaimProposal,
     ClaimStatus,
     CitationExcerpt,
-    Confidence,
     Dimension,
     DocType,
     DocumentVersion,
     Entity,
+    ObservationItem,
     Opportunity,
+    RC,
     Support,
+    ToolObservation,
     Track,
     WindowStatus,
 )
@@ -214,7 +216,7 @@ class VerifierAcceptTest(unittest.TestCase):
         self.assertEqual(claim.proposer, "verifier")
         self.assertEqual(claim.created_at, NOW)
         self.assertEqual(claim.verified_at, NOW)
-        self.assertEqual(claim.confidence, Confidence.MEDIUM)  # full text but single source
+        self.assertNotIn("confidence", claim.to_dict())
         self.assertTrue(claim.evidence_independence_key)
         self.assertEqual(claim.applicable_unit, "测试材料集团研发中心")
 
@@ -389,7 +391,7 @@ class VerifierTextStepTest(unittest.TestCase):
         self.assertEqual(new_version.text, text)
         self.assertNotEqual(new_version.document.document_id, doc.document_id)
 
-    def test_metadata_caps_anchors_at_two(self):
+    def test_metadata_retains_low_level_facts_as_background(self):
         doc = make_doc(access_level=AccessLevel.METADATA)
         ctx = make_ctx(documents={"D-1": doc})
         two = verifier.verify_claim(
@@ -402,6 +404,8 @@ class VerifierTextStepTest(unittest.TestCase):
             now=NOW,
         )
         self.assertIs(two.status, ClaimStatus.ACCEPTED)
+        self.assertIs(two.claim.support, Support.BACKGROUND)
+        self.assertIsNone(two.claim.validated_anchor)
         three = verifier.verify_claim(make_proposal(), ctx, now=NOW)
         self.assertEqual(three.reason_code, "R_ACCESS_LEVEL_INSUFFICIENT")
 
@@ -427,7 +431,7 @@ class VerifierTextStepTest(unittest.TestCase):
         )
         self.assertEqual(four.reason_code, "R_ACCESS_LEVEL_INSUFFICIENT")
 
-    def test_manual_transcription_caps_anchor_four_and_confidence_medium(self):
+    def test_manual_transcription_caps_anchor_at_four(self):
         doc = make_doc(access_level=AccessLevel.MANUAL_TRANSCRIPTION)
         ctx = make_ctx(documents={"D-1": doc})
         four = verifier.verify_claim(
@@ -441,7 +445,6 @@ class VerifierTextStepTest(unittest.TestCase):
         )
         self.assertIs(four.status, ClaimStatus.ACCEPTED)
         assert four.claim is not None
-        self.assertEqual(four.claim.confidence, Confidence.MEDIUM)
         five = verifier.verify_claim(
             make_proposal(
                 judgment_key="WIL-FORMAL",
@@ -539,6 +542,23 @@ class VerifierAnchorGroundingTest(unittest.TestCase):
         scores_as_budget = dataclasses.replace(proposal, judgment_key="PUR-PROJECT-FUND",
             dimension=Dimension.PURCHASING_POWER, fact_class="purchase.project_fund_general", claim_scope="unit")
         self.assertEqual(verifier.verify_claim(scores_as_budget, ctx, now=NOW).reason_code, "R_DATE_OUT_OF_WINDOW")
+
+    def test_old_academic_event_date_in_original_is_background(self):
+        quote = "样本学者，样本大学材料学院教授，主要研究薄膜制备与表征。"
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="样本学者", primary_unit="样本大学")
+        opp = make_opp(entity, execution_unit="样本大学", project_ref=None)
+        doc = make_doc(source_id="S29", url="https://events.sample.edu.cn/lectures/32.htm",
+                       publisher="样本大学", title="材料学院学术讲座", doc_type=DocType.NEWS, publish_date=None)
+        ctx = make_ctx(entity=entity, opportunity=opp, documents={"D-1": doc},
+                       texts={"D-1": f"学术讲座\n报告时间:2021年4月13日上午9点\n{quote}"})
+        proposal = make_proposal(judgment_key="DIR-IDENTITY", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.identity", source_id="S29", quote=quote,
+                                 fact=quote, applicable_unit="样本大学", claim_scope="institution", proposed_anchor=None)
+        decision = verifier.verify_claim(proposal, ctx, now=NOW)
+        self.assertTrue(decision.accepted)
+        self.assertIs(decision.claim.support, Support.BACKGROUND)
+        self.assertEqual(verifier.original_date_note(decision.claim), "活动日 2021-04-13")
+        self.assertIsNone(decision.claim.validated_anchor)
 
     def test_annual_report_disclosure_date_cannot_supply_willingness(self):
         cover = "深圳市中金岭南有色金属股份有限公司 2025 年年度报告 2026 年 4 月 22 日"
@@ -643,6 +663,205 @@ class VerifierAnchorGroundingTest(unittest.TestCase):
                                  fact_class="direction.material_method_task", quote=quote)
         self.assertTrue(verifier.verify_claim(proposal, ctx, now=NOW).accepted)
 
+    def test_abstract_fabrication_can_name_the_material_instead_of_a_specimen(self):
+        reported = "Porous membranes were fabricated by hot pressing at 160°C and their permeability was tested."
+        no_defects = "No cracks appeared when porous membranes were fabricated by hot pressing at 160°C."
+        simulated = "Porous membranes were fabricated using finite-element simulations at 160°C."
+        planned = "Porous membranes could be fabricated by hot pressing at 160°C."
+        document = make_doc(doc_type=DocType.PAPER, access_level=AccessLevel.ABSTRACT)
+        ctx = make_ctx(documents={"D-1": document}, texts={"D-1": "\n".join((reported, no_defects, simulated, planned))})
+        proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.material_method_task", quote=reported,
+                                 fact="该论文报告了多孔膜热压制备。")
+        for quote in (reported, no_defects):
+            with self.subTest(quote=quote):
+                result = verifier.verify_claim(dataclasses.replace(proposal, quote=quote), ctx, now=NOW)
+                self.assertEqual(result.claim.validated_anchor, 3)
+        for quote in (simulated, planned):
+            with self.subTest(quote=quote):
+                result = verifier.verify_claim(dataclasses.replace(proposal, quote=quote), ctx, now=NOW)
+                self.assertEqual(result.reason_code, "R_ANCHOR_UNSUPPORTED")
+
+    def test_explicit_denial_overrides_both_fabrication_pattern_and_semantic_support(self):
+        document = make_doc(doc_type=DocType.PAPER, access_level=AccessLevel.ABSTRACT)
+        for quote in (
+            "No porous membranes were fabricated by hot pressing at 160°C.",
+            "No physical experiments were performed; we used density functional theory.",
+            "Porous membranes were fabricated using finite-element simulations at 160°C.",
+            "本研究没有进行实物实验，相关制备过程仅用数值模拟分析。",
+        ):
+            ctx = make_ctx(documents={"D-1": document}, texts={"D-1": quote})
+            proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                     fact_class="direction.material_method_task", quote=quote,
+                                     fact="该论文报告了多孔膜的实际制备。")
+            review = verifier.ExperimentReview(proposal, proposal.citations[0], "模型标为支持")
+            for reviews in ((), (review,)):
+                with self.subTest(quote=quote, semantic_review=bool(reviews)):
+                    result = verifier.verify_claim(proposal, dataclasses.replace(ctx, experiment_reviews=reviews), now=NOW)
+                    self.assertEqual(result.reason_code, "R_ANCHOR_UNSUPPORTED")
+
+    def test_paper_rule_distinguishes_current_experiment_from_prior_protocol_and_simulation(self):
+        cases = {
+            "The alloy was synthesized following a previously reported protocol.": True,
+            "The alloy was synthesized according to the manufacturer's protocol.": True,
+            "Composite laminates were fabricated via vacuum infusion.": True,
+            "The polymer was carboxylated by reacting the precursor with an anhydride.": True,
+            "Optical microscopy was used to image the laminates.": True,
+            "The alloy was synthesized in previous work.": False,
+            "According to Li et al. the alloy was synthesized by arc melting.": False,
+            "The alloy was not synthesized in this study.": False,
+            "Composite laminates were fabricated using numerical simulations.": False,
+            "Laminates could be fabricated via vacuum infusion.": False,
+        }
+        for quote, expected in cases.items():
+            with self.subTest(quote=quote):
+                self.assertEqual(verifier._has_observed_experiment(quote), expected)
+
+    def test_cooperative_paper_direction_requires_one_authorship_row_and_both_actions(self):
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="林华", primary_unit="东川大学")
+        opportunity = make_opp(entity, execution_unit="东川大学", opportunity_type="research_task")
+        document = make_doc(doc_type=DocType.PAPER, source_id="S39")
+        prepare = "The polymer was carboxylated by reacting a precursor with a cross-linker."
+        characterize = "The polymer structure was characterized by infrared spectroscopy."
+        author = "署名机构：林华 | 东川大学材料学院"
+        wrong_unit = "署名机构：林华 | 西岭大学材料学院"
+        wrong_author = "署名机构：李林华 | 东川大学材料学院"
+        text = "\n".join((prepare, characterize, author, wrong_unit, wrong_author))
+        context = make_ctx(entity=entity, opportunity=opportunity, documents={"D-1": document},
+                           texts={"D-1": text})
+        proposal = make_proposal(
+            judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+            fact_class="direction.material_method_task", applicable_unit=opportunity.execution_unit,
+            quote=prepare, locator="Preparation", source_id="S39",
+            fact="该团队以林华所在东川大学单位署名的合作研究实际制备了聚合物并做了红外表征。",
+        )
+        measurement = CitationExcerpt(characterize, "Characterization")
+        for extra, expected in (
+            ((measurement, CitationExcerpt(author, "Author row")), 3),
+            ((CitationExcerpt(author, "Author row"),), None),
+            ((measurement,), None),
+            ((measurement, CitationExcerpt(wrong_unit, "Author row"),
+              CitationExcerpt(wrong_author, "Author row")), None),
+        ):
+            with self.subTest(extra=extra):
+                candidate = dataclasses.replace(proposal, additional_citations=extra)
+                decision = verifier.verify_claim(candidate, context, now=NOW)
+                self.assertEqual(decision.claim.validated_anchor, expected)
+                if expected:
+                    self.assertIn("PAPER_COOPERATIVE_TASK", decision.claim.reasons)
+                else:
+                    self.assertEqual(decision.reason_code, RC.R_REVIEW_REQUIRED)
+        scoped = dataclasses.replace(proposal, quote=f"{prepare}\n{characterize}",
+                                     additional_citations=(CitationExcerpt(author, "Author row"),))
+        self.assertEqual(verifier.verify_claim(scoped, context, now=NOW).claim.validated_anchor, 3)
+        for fact in ("该合作研究在东川大学实验室完成聚合物制备和红外表征。",
+                     "林华课题组独立制备了该合作研究中的聚合物并做了红外表征。"):
+            with self.subTest(fact=fact):
+                claimed_owner = dataclasses.replace(scoped, fact=fact)
+                decision = verifier.verify_claim(claimed_owner, context, now=NOW)
+                self.assertEqual(decision.reason_code, RC.R_REVIEW_REQUIRED)
+
+        paper_only = dataclasses.replace(proposal, fact="同一研究实际制备了用于表征的聚合物。")
+        decision = verifier.verify_claim(paper_only, context, now=NOW)
+        self.assertEqual(decision.reason_code, RC.R_REVIEW_REQUIRED)
+        self.assertIsNone(decision.claim.validated_anchor)
+
+    def test_paper_batch_anchor_distinguishes_preparation_subsamples_and_independent_batches(self):
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="林华", primary_unit="东川大学")
+        opportunity = make_opp(entity, execution_unit="东川大学", opportunity_type="research_task")
+        document = make_doc(doc_type=DocType.PAPER, source_id="S39")
+        examples = (
+            ("The laminates were fabricated via vacuum infusion.", None),
+            ("Optical microscopy was used to image laminates; thirty laminates were randomly "
+             "selected for statistical evaluation.", None),
+            ("Three independently prepared batches of laminates were characterized by microscopy.", 4),
+            ("A high-throughput characterization platform was used to measure the samples.", 4),
+        )
+        for quote, expected in examples:
+            with self.subTest(quote=quote):
+                context = make_ctx(entity=entity, opportunity=opportunity, documents={"D-1": document},
+                                   texts={"D-1": quote})
+                proposal = make_proposal(
+                    judgment_key="DIR-BATCH-HINT", dimension=Dimension.DIRECTION,
+                    fact_class="direction.batch_hint", applicable_unit=opportunity.execution_unit,
+                    quote=quote, fact="该研究记录了聚合物的实际实验。", source_id="S39",
+                )
+                decision = verifier.verify_claim(proposal, context, now=NOW)
+                self.assertTrue(decision.accepted)
+                self.assertEqual(decision.claim.validated_anchor, expected)
+                if expected is None:
+                    self.assertEqual(decision.claim.support, Support.BACKGROUND)
+                    self.assertIn("PAPER_BATCH_CONTEXT_ONLY", decision.claim.reasons)
+
+        self.assertFalse(verifier._reported_paper_batches(("We planned to test three batches.",)))
+        self.assertFalse(verifier._reported_paper_batches(("Three virtual batches were processed.",)))
+
+    def test_paper_approval_is_context_and_does_not_assign_the_execution_site(self):
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="林华", primary_unit="东川大学")
+        opportunity = make_opp(entity, execution_unit="东川大学", opportunity_type="research_task")
+        document = make_doc(doc_type=DocType.PAPER, source_id="S39")
+        approval = "All animal experiments were approved by the Ethics Committee of the East Institute."
+        actual_site = "The animal experiments were performed at West Research Centre."
+        context = make_ctx(entity=entity, opportunity=opportunity, documents={"D-1": document},
+                           texts={"D-1": f"{approval}\n{actual_site}"})
+        proposal = make_proposal(
+            judgment_key="DIR-PARTIAL", dimension=Dimension.DIRECTION,
+            fact_class="direction.partial", applicable_unit=opportunity.execution_unit,
+            quote=approval, source_id="S39", fact="动物实验经东部研究院伦理委员会批准。",
+        )
+        decision = verifier.verify_claim(proposal, context, now=NOW)
+        self.assertTrue(decision.accepted)
+        self.assertEqual(decision.claim.support, Support.BACKGROUND)
+        self.assertIsNone(decision.claim.validated_anchor)
+        extrapolation = dataclasses.replace(
+            proposal, fact="动物实验经东部研究院伦理委员会批准，提示在体实验依托该院执行。",
+        )
+        for extra in ((), (CitationExcerpt(actual_site, "Methods"),)):
+            attempted = dataclasses.replace(extrapolation, additional_citations=extra)
+            decision = verifier.verify_claim(attempted, context, now=NOW)
+            self.assertEqual(decision.reason_code, RC.R_REVIEW_REQUIRED)
+            self.assertIsNone(decision.claim.validated_anchor)
+
+    def test_semantic_experiment_support_is_scoped_to_the_selected_citation(self):
+        observation = ("A spinning copper wheel quenched the molten alloy into thin ribbons. "
+                       "The comparison used virtual specimens.")
+        denial = "No physical experiments were performed for the computational comparison."
+        document = make_doc(doc_type=DocType.PAPER, access_level=AccessLevel.ABSTRACT)
+        ctx = make_ctx(documents={"D-1": document}, texts={"D-1": f"{observation}\n{denial}"})
+        proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.material_method_task", quote=observation,
+                                 fact="该论文报告了用铜轮甩带制备合金。",
+                                 additional_citations=(CitationExcerpt(denial, "摘要第二段"),))
+        for citation, expected in zip(proposal.citations, ("OK_ACCEPTED", "R_ANCHOR_UNSUPPORTED")):
+            with self.subTest(citation=citation):
+                review = verifier.ExperimentReview(proposal, citation, "模型标为支持")
+                result = verifier.verify_claim(proposal, dataclasses.replace(ctx, experiment_reviews=(review,)), now=NOW)
+                self.assertEqual(result.reason_code, expected)
+
+    def test_undated_official_context_cannot_book_a_rejected_experiment(self):
+        identity = "姓名：林华"
+        direction = "林华的团队研究多孔薄膜。"
+        denial = "本研究没有进行实物实验，相关制备过程仅用数值模拟分析。"
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="林华", primary_unit="东川大学")
+        opportunity = make_opp(entity, execution_unit="东川大学", project_ref=None, opportunity_type="research_task")
+        document = make_doc(source_id="S29", url="https://people.sample.edu.cn/lin", publisher="东川大学",
+                            title="林华 · 东川大学材料学院", doc_type=DocType.NEWS, publish_date=None)
+        ctx = make_ctx(entity=entity, opportunity=opportunity, documents={"D-1": document},
+                       texts={"D-1": f"{identity}\n{direction}\n{denial}"})
+        proposal = make_proposal(judgment_key="DIR-MATERIAL-TASK", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.material_method_task", quote=denial,
+                                 fact="林华课题组完成了试样的实际制备。", applicable_unit="东川大学")
+        profile = dataclasses.replace(proposal, judgment_key="DIR-MENTION", fact_class="direction.mention",
+                                      quote=direction, fact=direction)
+        proved = verifier.verify_claim(profile, ctx, now=NOW)
+        self.assertTrue(proved.accepted)
+        self.assertIs(proved.claim.support, Support.BACKGROUND)
+        for reviews in ((), (verifier.ExperimentReview(proposal, None, "原文明确否定"),)):
+            with self.subTest(semantic_review=bool(reviews)):
+                decision = verifier.verify_claim(proposal, dataclasses.replace(ctx, experiment_reviews=reviews), now=NOW)
+                self.assertEqual(decision.reason_code, "R_ANCHOR_UNSUPPORTED")
+                self.assertIs(decision.status, ClaimStatus.REJECTED)
+
     def test_affiliation_does_not_support_physical_experiment(self):
         affiliation = "署名：Guorui Feng | 作者单位：Taiyuan University of Technology"
         actual_test = (
@@ -726,6 +945,36 @@ class VerifierAnchorGroundingTest(unittest.TestCase):
 
 
 class VerifierScopeStepTest(unittest.TestCase):
+    def test_paper_byline_can_use_same_round_index_affiliation(self):
+        entity = make_entity(track=Track.ACADEMIC, canonical_name="赵明远", primary_unit="东川大学")
+        opportunity = make_opp(entity, execution_unit="东川大学", project_ref=None)
+        doi = "10.1234/polymer.1"
+        url = f"https://doi.org/{doi}"
+        quote = "署名：Ming-Yuan Zhao | 作者单位：East River University"
+        document = make_doc(source_id="S03", url=url, title="Polymer properties", doc_type=DocType.PAPER,
+                            access_level=AccessLevel.ABSTRACT, identifiers={"doi": doi})
+        context = make_ctx(entity=entity, opportunity=opportunity, documents={"D-1": document},
+                           texts={"D-1": quote})
+        proposal = make_proposal(judgment_key="DIR-IDENTITY", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.identity", source_id="S03", quote=quote,
+                                 fact="赵明远在这篇论文的署名单位为东川大学。", applicable_unit="东川大学",
+                                 claim_scope="institution", proposed_anchor=None)
+        item = ObservationItem("I-1", document.title, url=url, source_id="S03", doc_type=DocType.PAPER,
+                               identifiers={"doi": doi, "author_affiliation_status": "matched",
+                                            "matched_author_name": "Mingyuan Zhao", "matched_institution": "东川大学",
+                                            "matched_institution_names": ["East River University"]})
+        observation = ToolObservation("OBS-1", RUN_ID, opportunity.opportunity_id, "QT-1", "search_papers",
+                                      items=(item,))
+        self.assertEqual(verifier.verify_claim(proposal, context, now=NOW).reason_code, "R_UNIT_MISMATCH")
+        matching = dataclasses.replace(context, current_observations=(observation,))
+        decision = verifier.verify_claim(proposal, matching, now=NOW)
+        self.assertTrue(decision.accepted)
+        self.assertIsNone(decision.claim.validated_anchor)
+        different_doi = dataclasses.replace(item, identifiers={**item.identifiers, "doi": "10.1234/polymer.2"})
+        mismatch = dataclasses.replace(matching, current_observations=(
+            dataclasses.replace(observation, items=(different_doi,)),))
+        self.assertEqual(verifier.verify_claim(proposal, mismatch, now=NOW).reason_code, "R_UNIT_MISMATCH")
+
     def test_unit_mismatch(self):
         decision = verifier.verify_claim(
             make_proposal(applicable_unit="另一家无关公司"), make_ctx(), now=NOW
@@ -786,10 +1035,40 @@ class VerifierScopeStepTest(unittest.TestCase):
 
 
 class VerifierTimeStepTest(unittest.TestCase):
-    def test_missing_publish_date(self):
+    def test_undated_procurement_event_stays_as_background(self):
         doc = make_doc(publish_date=None)
-        decision = verifier.verify_claim(make_proposal(), make_ctx(documents={"D-1": doc}), now=NOW)
-        self.assertEqual(decision.reason_code, "R_DATE_MISSING")
+        proposal = make_proposal(judgment_key="WIL-PROC-INTENT", fact_class="willingness.procurement_event",
+                                 proposed_anchor=None)
+        decision = verifier.verify_claim(proposal, make_ctx(documents={"D-1": doc}), now=NOW)
+        self.assertTrue(decision.accepted)
+        self.assertIs(decision.claim.support, Support.BACKGROUND)
+        self.assertIsNone(decision.claim.validated_anchor)
+        self.assertIn(verifier.UNDATED_EVIDENCE, decision.claim.reasons)
+
+    def test_undated_original_can_support_direction_and_trace_back_to_quote(self):
+        from mca_harness.reporting.publish import check_original_evidence
+
+        doc = make_doc(publish_date=None)
+        ctx = make_ctx(documents={doc.document_id: doc})
+        proposal = make_proposal(judgment_key="DIR-MENTION", dimension=Dimension.DIRECTION,
+                                 fact_class="direction.mention", proposed_anchor=1)
+        decision = verifier.verify_claim(proposal, ctx, now=NOW)
+        self.assertTrue(decision.accepted)
+        self.assertEqual(decision.claim.validated_anchor, 1)
+        self.assertEqual(verifier.scoring_source_issue(decision.claim, doc, ctx.cutoff), "")
+        issues, ids = check_original_evidence([decision.claim], ctx.documents, read_text=ctx.texts.__getitem__,
+                                              min_quote=8, cutoff=ctx.cutoff)
+        self.assertEqual(issues, [])
+        self.assertEqual(ids, {decision.claim.claim_id})
+        wrong_unit = dataclasses.replace(proposal, applicable_unit="另外一家公司")
+        self.assertEqual(verifier.verify_claim(wrong_unit, ctx, now=NOW).reason_code, RC.R_UNIT_MISMATCH)
+
+    def test_undated_gate_can_be_disabled_for_legacy_replay(self):
+        raw = {**CFG.thresholds.raw, "time_windows": {**CFG.thresholds.raw["time_windows"],
+                                                     "allow_undated_evidence": False}}
+        config = dataclasses.replace(CFG, thresholds=dataclasses.replace(CFG.thresholds, raw=raw))
+        ctx = make_ctx(documents={"D-1": make_doc(publish_date=None)}, config=config)
+        self.assertEqual(verifier.verify_claim(make_proposal(), ctx, now=NOW).reason_code, RC.R_DATE_MISSING)
 
     def test_future_publish_date_after_cutoff(self):
         doc = make_doc(publish_date="2027-01-01")
@@ -1189,7 +1468,13 @@ class VerifierNewEvidenceSourcesTest(unittest.TestCase):
         forbidden = dataclasses.replace(proposal, support=Support.SUPPORT)
         self.assertEqual(verifier.verify_claim(forbidden, ctx, now=NOW).reason_code, "R_REVIEW_REQUIRED")
         self.assertEqual(verifier.verify_claim(proposal, dataclasses.replace(ctx, cutoff=dt.date(2026, 11, 24)),
-                                              now=NOW).reason_code, "R_DATE_MISSING")
+                                              now=NOW).reason_code, RC.R_DATE_AFTER_CUTOFF)
+        undated = dataclasses.replace(document, fetched_at=None)
+        registration = dataclasses.replace(proposal, fact="测试大学共享目录登记有高精度磁致伸缩测量系统。")
+        without_date = verifier.verify_claim(registration, dataclasses.replace(ctx, documents={"D-1": undated}), now=NOW)
+        self.assertTrue(without_date.accepted)
+        self.assertIsNone(without_date.claim.validated_anchor)
+        self.assertIn(verifier.UNDATED_EVIDENCE, without_date.claim.reasons)
         self.assertFalse(verifier.shared_inventory_facts(document, text,
                          dataclasses.replace(entity, primary_unit="其他大学")))
 

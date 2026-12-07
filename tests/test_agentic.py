@@ -27,7 +27,7 @@ from mca_harness.runtime.planner import HeuristicPlanner, LlmConfig
 from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.tools.base import ExecutionResult
 
-from tests.test_acceptance import AcceptanceBase
+from tests.test_acceptance import AcceptanceBase, legacy_q_config
 
 NOW = "2026-11-25T00:00:00Z"
 
@@ -289,14 +289,12 @@ if __name__ == "__main__":
 
 class PublicationTests(unittest.TestCase):
     def test_generate_reports_writes_analysis_gate_journal_and_metrics(self):
-        import shutil, tempfile
         from pathlib import Path
+
         from mca_harness import app
-        from tests.report_stub import offline_report_writer
-        root = Path(__file__).resolve().parents[1]
-        with tempfile.TemporaryDirectory() as tmp, offline_report_writer():
-            target = Path(tmp) / "R-DEMO-FIX"
-            shutil.copytree(root / "runs" / "archive" / "R-DEMO-FIX", target)
+        from tests.report_stub import offline_demo_run, offline_report_writer
+
+        with offline_demo_run() as target, offline_report_writer():
             result = app.generate_reports(target)
             reports = Path(result["reports_dir"])
             self.assertTrue((reports / "run_journal.jsonl").exists())
@@ -311,7 +309,8 @@ class PublicationTests(unittest.TestCase):
             self.assertIn("analysis_json", manifest["files"])
             metrics = json.loads((reports / "metrics.json").read_text(encoding="utf-8"))
             self.assertEqual(metrics["run_id"], "R-DEMO-FIX")
-            self.assertEqual(metrics["accepted_claims"], 8)
+            self.assertEqual(metrics["accepted_claims"], 9)
+            self.assertEqual(metrics["evidence_traceability_rate"], 1.0)
             journal = (reports / "run_journal.jsonl").read_text(encoding="utf-8").strip().splitlines()
             self.assertGreater(len(journal), 0)
             first = json.loads(journal[0])
@@ -381,7 +380,8 @@ class ReActRunnerIntegrationTests(AcceptanceBase):
             if "规划" in system or "决策" in system:
                 calls["plan"] += 1
                 if calls["plan"] == 1:
-                    return {"actions": [{
+                    return {"decision_summary": "材料研究方向待核，先定位同一作者的论文",
+                            "actions": [{
                         "action": "search",
                         "card_id": "Q02",
                         "target_gap": "方向",
@@ -410,6 +410,7 @@ class ReActRunnerIntegrationTests(AcceptanceBase):
         self.assertIn("model_call_started", event_types)
         self.assertIn("tool_call_started", event_types)
         plan = next(event["payload"] for event in events if event["event_type"] == "plan_proposed")
+        self.assertEqual(plan["decision_summary"], "材料研究方向待核，先定位同一作者的论文")
         action = next(action for action in plan["actions"] if action["card_id"] == "Q02")
         self.assertIn("先锁定实验方法", action["decision_summary"])
         self.assertNotIn("sk-test-log-secret", action["decision_summary"])
@@ -495,6 +496,18 @@ class AcademicCoverageTests(AcceptanceBase):
 
 
 class HostCoverageTests(AcceptanceBase):
+    def test_planner_sees_when_input_already_binds_the_academic_subject(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学", identity="pending")
+        tried = [domain.QueryTask("T-Q01", self.run.run_id, opportunity.opportunity_id,
+                                  "Q01", "官网入口", "search_records")]
+        context = build_planning_context(
+            run=self.run, opportunity=opportunity, entity=entity, stage="gap_check", round_index=1,
+            gaps=[], claims=[], documents=[], observations=[], tasks=tried, config=self.config,
+            cards_remaining=4, rounds_remaining=2, requests_remaining=20, requests_used=2)
+        self.assertTrue(pack_planning_context(context)["entity"]["target_bound_by_input"])
+        unclear = replace(context, entity=replace(entity, identity_status="ambiguous"))
+        self.assertFalse(pack_planning_context(unclear)["entity"]["target_bound_by_input"])
+
     def test_deferred_academic_cards_get_the_remaining_slots_before_general_gaps(self):
         entity, opportunity = self.add_entity()
         tried = [domain.QueryTask(f"T-{card}", self.run.run_id, opportunity.opportunity_id,
@@ -513,6 +526,91 @@ class HostCoverageTests(AcceptanceBase):
         actions = runner._ensure_deferred_academic_coverage(context, [unrelated], now=NOW)
         self.assertEqual([action.card_id for action in actions[:2]], ["Q05", "Q06"])
         self.assertTrue(all(entity.canonical_name in action.params["query"] for action in actions[:2]))
+
+    def test_academic_window_lookup_executes_alongside_a_competing_gap_search(self):
+        from mca_harness.tools import build_registry
+        from mca_harness.tools.connectors.base import HttpResponse
+        from mca_harness.tools.connectors.bocha import BochaSearchConnector
+
+        unit = "示例材料研究所"
+        instrument = "激光晶体生长炉"
+        cases = (
+            ("Q05已尝试", ("Q05",), domain.WindowStatus.UNKNOWN, False, True),
+            ("与Q05同轮", (), domain.WindowStatus.UNKNOWN, False, True),
+            ("已有窗口", ("Q05",), domain.WindowStatus.INTENT, False, False),
+            ("已有Q14", ("Q05", "Q14"), domain.WindowStatus.UNKNOWN, False, False),
+            ("离线运行", ("Q05",), domain.WindowStatus.UNKNOWN, True, False),
+        )
+        for label, extra_cards, status, offline, expect_procurement in cases:
+            with self.subTest(label=label):
+                entity, opportunity = self.add_entity(unit=unit, attrs={"instrument": instrument})
+                opportunity.window_status = status
+                self.ledger.update_opportunity(opportunity)
+                for card in ("Q01", "Q02", "Q03", "Q04", "Q06", *extra_cards):
+                    self.ledger.add_task(domain.QueryTask(
+                        f"T-{opportunity.opportunity_id}-{card}", self.run.run_id,
+                        opportunity.opportunity_id, card, card, "search_records",
+                        idempotency_key=f"{opportunity.opportunity_id}-{card}", status=domain.TaskStatus.DONE,
+                    ))
+                self.ledger.save_gaps([domain.Gap(
+                    f"G-{opportunity.opportunity_id}", self.run.run_id, opportunity.opportunity_id,
+                    "G_WINDOW_UNKNOWN", "采购窗口待核", suggested_cards=("Q14",),
+                )])
+                quote = f"{entity.canonical_name}任{unit}研究员。"
+                document = self.add_document(text=quote, doc_type=domain.DocType.NEWS, source_id="S29",
+                                             url=f"https://test.edu.cn/{opportunity.opportunity_id}.html")
+                self.ledger.add_claim(domain.Claim(
+                    f"C-{opportunity.opportunity_id}", self.run.run_id, opportunity.opportunity_id,
+                    entity.entity_id, "DIR-IDENTITY", domain.Dimension.DIRECTION, quote, quote,
+                    "正文", document.document_id, source_id="S29", applicable_unit=unit,
+                    fact_class="direction.identity", status=domain.ClaimStatus.ACCEPTED,
+                ))
+                search = domain.ActionProposal(
+                    domain.ActionName.SEARCH, target_gap="核对晶体项目验收", card_id="Q26", tool="search_records",
+                    params={"query": f"{entity.canonical_name} {unit} 晶体项目验收", "sources": ["S29"]},
+                )
+                executed = []
+                procurement_queries = []
+
+                def transport(request):
+                    procurement_queries.append(json.loads(request.body)["query"])
+                    return HttpResponse(200, b'{"data":{"webPages":{"value":[]}}}')
+
+                registry = build_registry(
+                    self.config, self.config.policy, None,
+                    extra_connectors={"bocha": BochaSearchConnector(api_key="fixture-key", transport=transport)},
+                )
+
+                def execute(task, current_opportunity, current_entity, *, now):
+                    executed.append(task)
+                    if task.card_id == "Q14":
+                        return registry.execute(task, current_opportunity, current_entity, now=now)
+                    return ExecutionResult(domain.ToolObservation(
+                        f"O-{task.task_id}", task.run_id, task.opportunity_id, task.task_id, task.tool,
+                        status=domain.ObsStatus.EMPTY, request_count=1, created_at=now,
+                    ))
+
+                def prefer_competing_gap(_run, _opportunity, _round, options, *_args, **_kwargs):
+                    selected = tuple(option.option_id for option in options if option.card_id == "Q26")
+                    return selected, {}
+
+                runner = ResearchRunner(
+                    config=legacy_q_config(self.config), store=self.ledger,
+                    registry=SimpleNamespace(offline_only=offline, execute=execute),
+                    planner=SimpleNamespace(name="heuristic", propose_actions=lambda _context: [search]),
+                )
+                runner._select_evidence_step = prefer_competing_gap
+                errors = []
+                runner._round(self.run, opportunity, entity, 1, now=NOW, errors=errors)
+                self.assertFalse(errors)
+                self.assertIn("Q26", [task.card_id for task in executed])
+                self.assertEqual(any(task.card_id == "Q05" for task in executed), "Q05" not in extra_cards)
+                notices = [task for task in executed if task.card_id == "Q14"]
+                self.assertEqual(len(notices), int(expect_procurement))
+                if notices:
+                    self.assertEqual(notices[0].sources, ("S29",))
+                self.assertEqual(procurement_queries,
+                                 [f'"{unit}" {instrument} 招标公告'] if expect_procurement else [])
 
     def test_model_narrow_plan_is_merged_with_first_round_baseline(self):
         from mca_harness.domain import ActionName, ActionProposal
@@ -715,9 +813,16 @@ class SiteOpportunityHostTests(AcceptanceBase):
 
 
 class FollowupQueryTests(AcceptanceBase):
-    def test_empty_author_search_retries_before_broad_searches_and_schedules_doi_original(self):
+    def test_empty_author_search_retries_before_broad_searches_and_reuses_doi_original(self) -> None:
+        self._assert_empty_author_followup(full_coverage=False)
+
+    def test_full_coverage_checks_pending_cards_before_optional_author_retry(self) -> None:
+        self._assert_empty_author_followup(full_coverage=True)
+
+    def _assert_empty_author_followup(self, *, full_coverage: bool) -> None:
         from unittest.mock import patch
 
+        config = self.config if full_coverage else legacy_q_config(self.config)
         entity, opportunity = self.add_entity(name="冯国瑞", unit="太原理工大学")
         doi = "10.3390/app16104749"
         publisher_url = "https://www.mdpi.com/2076-3417/16/10/4749"
@@ -763,17 +868,21 @@ class FollowupQueryTests(AcceptanceBase):
                 )
                 return ExecutionResult(observation, documents, {paper.document_id: text} if documents else {})
 
-        runner = ResearchRunner(config=self.config, store=ledger, registry=ReplayRegistry(),
-                                planner=NarrowPlanner(self.config), clock=lambda: NOW, max_workers=1)
+        runner = ResearchRunner(config=config, store=ledger, registry=ReplayRegistry(),
+                                planner=NarrowPlanner(config), clock=lambda: NOW, max_workers=1)
         with patch("mca_harness.runtime.author_retry.discovery_pinyin_name", return_value="Guorui Feng"):
             runner.run_opportunity(opportunity.opportunity_id)
-        initial, retry, by_doi = (task for task in calls if task.card_id == "Q02")
+        initial, retry = (task for task in calls if task.card_id == "Q02")
         self.assertEqual(retry.params["retry_of"], initial.task_id)
         self.assertEqual(retry.params["filters"]["author_name"], "Guorui Feng")
         self.assertEqual(retry.params["filters"]["institution"], "太原理工大学")
-        self.assertEqual(by_doi.params["filters"]["doi"], doi)
-        self.assertLess(calls.index(retry), next(i for i, task in enumerate(calls) if task.card_id == "Q30"))
-        self.assertTrue(any(task.params.get("document_ref") == doi for task in calls))
+        q30 = next(task for task in calls if task.card_id == "Q30")
+        if full_coverage:
+            self.assertIn("q_coverage_rank", q30.params)
+            self.assertLess(calls.index(q30), calls.index(retry))
+        else:
+            self.assertLess(calls.index(retry), calls.index(q30))
+        self.assertEqual(sum(task.params.get("document_ref") == doi for task in calls), 1)
         self.assertNotIn("Guorui Feng", ledger.get_entity(entity.entity_id, self.run.run_id).aliases)
 
     def test_another_university_original_can_trigger_the_funding_publisher(self):
@@ -933,7 +1042,404 @@ class ConcurrentReadingTests(AcceptanceBase):
                 self.assertNotIn("请求详情不进终端", stream.getvalue())
 
 
+class RetainedEvidenceReviewTests(AcceptanceBase):
+    def _record_retained_original(self, opportunity, document):
+        task = domain.QueryTask(f"T-retained-{document.document_id}", self.run.run_id, opportunity.opportunity_id,
+                                "READ", "读原件", "read_document", idempotency_key=f"retained-{document.document_id}")
+        self.ledger.add_task(task)
+        self.ledger.record_observation(domain.ToolObservation(
+            f"OBS-retained-{document.document_id}", self.run.run_id, opportunity.opportunity_id, task.task_id,
+            task.tool, document_ids=(document.document_id,), request_count=0))
+
+    def _retained_review_runner(self, opportunity, respond):
+        planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "fixture"))
+        self.addCleanup(planner.close)
+
+        def model(_, payload):
+            planner._model_call_hook()
+            return respond(json.loads(payload))
+
+        planner._chat = model
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=_RaisingRegistry(),
+                                planner=planner, clock=lambda: NOW)
+        runner._install_model_budget_hook(self.run.run_id, opportunity.opportunity_id)
+        return runner
+
+    def test_review_can_recover_missing_scored_fact_and_reject_a_cross_document_quote(self):
+        entity, opportunity = self.add_entity(track=domain.Track.INDUSTRY, name="示例新材有限公司",
+                                               unit="示例新材有限公司")
+        recorded = "示例新材有限公司的来料试样由人工上料，扫码后系统自动将样品编号写入检测文件。"
+        scope = "示例新材有限公司按质检工单接收来料试样，品控室负责复核检测报告。"
+        unrelated = "同批来料等待数日才开始检测，班组已多次要求扩容。"
+        docs = [self.add_document(text=text, title=title, doc_type=domain.DocType.NEWS,
+                                  source_id="S29", url=f"https://issuer.example.org/{index}")
+                for index, (title, text) in enumerate((("现场记录", recorded), ("质量流程", scope), ("其他基地", unrelated)))]
+        for i, doc in enumerate(docs[:2]):
+            task = domain.QueryTask(f"T-review-{i}", self.run.run_id, opportunity.opportunity_id, "READ",
+                                    "读原件", "read_document", idempotency_key=f"saved-review-{i}")
+            self.ledger.add_task(task)
+            observation = domain.ToolObservation(f"OBS-review-{i}", self.run.run_id, opportunity.opportunity_id,
+                                                 task.task_id, task.tool, document_ids=(doc.document_id,), request_count=0)
+            self.ledger.record_observation(observation)
+        other = docs[-1]
+        self.ledger.add_claim(domain.Claim(
+            "C-too-strong", self.run.run_id, opportunity.opportunity_id, entity.entity_id,
+            "AUT-IN-USE", domain.Dimension.AUTOMATION, "检测环节已经全自动执行。", recorded,
+            "正文", docs[0].document_id, applicable_unit=opportunity.execution_unit,
+            status=domain.ClaimStatus.REJECTED, reason_code=domain.RC.R_ANCHOR_UNSUPPORTED))
+        planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "fixture"))
+        self.addCleanup(planner.close)
+        review_contexts = []
+
+        def model(system, user):
+            planner._model_call_hook()
+            payload = json.loads(user)
+            if "candidates" in payload:
+                return {"reviews": [{"candidate_id": row["candidate_id"], "verdict": "supported",
+                                     "reason": "原文载明扫码后的实际动作。"} for row in payload["candidates"]]}
+            review_contexts.append(payload)
+            originals = {row["document_id"] for row in payload["documents"]}
+            self.assertEqual(originals, {doc.document_id for doc in docs[:2]})
+            self.assertEqual([row["code"] for row in payload["verification_feedback"]],
+                             [domain.RC.R_ANCHOR_UNSUPPORTED])
+            return {
+                "claims": [
+                    {"judgment_key": "AUT-PARTIAL", "document_id": docs[0].document_id,
+                     "fact": "扫码后自动关联样品编号与检测文件。", "quote": recorded},
+                    {"judgment_key": "AUT-PARTIAL", "document_id": docs[0].document_id,
+                     "fact": "自动复核检测报告。", "quote": scope},
+                    {"judgment_key": "PAIN-MEASURED", "document_id": other.document_id,
+                     "fact": "来料等待数日。", "quote": unrelated},
+                ],
+                "decision_summary": "两份材料指向来料试样流程，先核检验文件是否进入统一质控记录。",
+            }
+
+        planner._chat = model
+        registry = _RaisingRegistry()
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry, planner=planner, clock=lambda: NOW)
+        runner._install_model_budget_hook(self.run.run_id, opportunity.opportunity_id)
+        current_docs = {doc.document_id: doc for doc in docs}
+        old = runner._evaluate(opportunity, [], current_docs, cutoff=self.run.cutoff_date)
+        added = runner._review_saved_evidence(self.run, opportunity, entity, old, now=NOW)
+        claims = self.ledger.list_claims(opportunity.opportunity_id, self.run.run_id, status="accepted")
+        new = runner._evaluate(opportunity, claims, current_docs, cutoff=self.run.cutoff_date)
+        self.assertEqual(added, 1)
+        self.assertIsNone(old.dimensions["automation"].anchor)
+        self.assertIsNotNone(new.dimensions["automation"].anchor)
+        self.assertGreater(new.coverage, old.coverage)
+        self.assertEqual((len(claims), claims[0].quote, registry.calls), (1, recorded, 0))
+        self.assertEqual(runner._review_saved_evidence(self.run, opportunity, entity, new, now=NOW), 0)
+        self.assertEqual(len(review_contexts), 1)
+        review = runner._saved_evidence_review(self.run.run_id, opportunity.opportunity_id)
+        self.assertIn("检验文件", review["summary"])
+        self.assertEqual(runner.enforcer.budget(self.run.run_id, opportunity.opportunity_id).requests_used, 0)
+
+    def test_review_recovers_a_supported_fact_from_a_rejected_abstract(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        method = "Radio-frequency sputtering was used to grow zinc oxide films for optical characterization."
+        affiliation = "署名：Lin Hua | 作者单位：东川大学"
+        abstract = self.add_document(title="氧化锌薄膜光学表征", text=f"{affiliation}\n摘要：{method}",
+                                     access_level=domain.AccessLevel.ABSTRACT, url="https://paper.example.org/zno")
+        originals = [self.add_document(text=f"东川大学平台第 {i} 份公开简介。", doc_type=domain.DocType.NEWS,
+                                       url=f"https://campus.example.org/{i}") for i in range(4)]
+        documents = {doc.document_id: doc for doc in (abstract, *originals)}
+        for i, doc in enumerate(documents.values()):
+            task = domain.QueryTask(f"T-abstract-{i}", self.run.run_id, opportunity.opportunity_id, "READ",
+                                    "回读原件", "read_document", idempotency_key=f"abstract-review-{i}")
+            self.ledger.add_task(task)
+            self.ledger.record_observation(domain.ToolObservation(
+                f"OBS-abstract-{i}", self.run.run_id, opportunity.opportunity_id, task.task_id, task.tool,
+                document_ids=(doc.document_id,), request_count=0))
+        self.ledger.add_claim(domain.Claim(
+            "C-unproved", self.run.run_id, opportunity.opportunity_id, entity.entity_id,
+            "DIR-MATERIAL-TASK", domain.Dimension.DIRECTION, "林华独立完成了薄膜制备与表征。", method,
+            "摘要", abstract.document_id, applicable_unit=opportunity.execution_unit,
+            status=domain.ClaimStatus.REJECTED, reason_code=domain.RC.R_ANCHOR_UNSUPPORTED))
+
+        planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "fixture"))
+        self.addCleanup(planner.close)
+
+        def model(system, user):
+            planner._model_call_hook()
+            payload = json.loads(user)
+            if "candidates" in payload:
+                return {"reviews": [{"candidate_id": payload["candidates"][0]["candidate_id"],
+                                     "verdict": "supported", "reason": "同一论文明确报告了材料和方法。"}]}
+            self.assertEqual(len(payload["documents"]), 4)
+            row = next(doc for doc in payload["documents"] if doc["document_id"] == abstract.document_id)
+            self.assertIn(method, row["text"])
+            self.assertEqual(payload["verification_feedback"][0]["code"], domain.RC.R_ANCHOR_UNSUPPORTED)
+            return {"claims": [{"judgment_key": "DIR-PARTIAL", "document_id": abstract.document_id,
+                                "fact": "该合作论文研究氧化锌薄膜的溅射制备与光学表征。", "quote": method,
+                                "additional_citations": [{"quote": affiliation}]}]}
+
+        planner._chat = model
+        registry = _RaisingRegistry()
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry, planner=planner, clock=lambda: NOW)
+        runner._install_model_budget_hook(self.run.run_id, opportunity.opportunity_id)
+        before, _, _ = self.evaluate(entity, opportunity)
+        self.assertEqual(runner._review_saved_evidence(self.run, opportunity, entity, before, now=NOW), 1)
+        after, _, _ = self.evaluate(entity, opportunity)
+        claim, = self.ledger.list_claims(opportunity.opportunity_id, self.run.run_id, status="accepted")
+        self.assertEqual((claim.document_id, claim.validated_anchor, claim.quote), (abstract.document_id, 2, method))
+        self.assertIsNone(before.dimensions["direction"].anchor)
+        self.assertEqual(after.dimensions["direction"].anchor, 2)
+        self.assertEqual(registry.calls, 0)
+
+    def test_saved_review_rejects_unsupported_experiments_without_accepting_them_as_background(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        denial = "No physical experiments were performed in this work."
+        simulation = "Density functional theory was used to calculate the electronic structure."
+        affiliation = "署名：Lin Hua | 作者单位：东川大学"
+        paper = self.add_document(text=f"{affiliation}\n{denial}\n{simulation}")
+        news = self.add_document(text="东川大学公开材料研究平台简介。", doc_type=domain.DocType.NEWS,
+                                 url="https://campus.example.org/platform")
+        for document in (paper, news):
+            self._record_retained_original(opportunity, document)
+        candidates = {
+            "C1": ("该论文完成了样品的实际制备。", denial, "contradicted"),
+            "C2": ("该论文实测了薄膜的电导率。", simulation, "not_stated"),
+            "C3": ("该论文列有林华的署名和单位。", affiliation, "background_only"),
+        }
+
+        def respond(payload):
+            if "candidates" in payload:
+                return {"reviews": [{"candidate_id": row["candidate_id"],
+                                     "verdict": candidates[row["candidate_id"]][2]}
+                                    for row in payload["candidates"]]}
+            return {"claims": [{"judgment_key": "DIR-MATERIAL-TASK", "document_id": paper.document_id,
+                                "fact": fact, "quote": quote} for fact, quote, _ in candidates.values()]}
+
+        runner = self._retained_review_runner(opportunity, respond)
+        score, _, _ = self.evaluate(entity, opportunity)
+        self.assertEqual(runner._review_saved_evidence(self.run, opportunity, entity, score, now=NOW), 1)
+        _, claims, _ = self.evaluate(entity, opportunity)
+        by_quote = {claim.quote: claim for claim in claims}
+        for quote in (denial, simulation):
+            self.assertEqual(by_quote[quote].reason_code, domain.RC.R_ANCHOR_UNSUPPORTED)
+            self.assertIs(by_quote[quote].status, domain.ClaimStatus.REJECTED)
+        self.assertIs(by_quote[affiliation].status, domain.ClaimStatus.ACCEPTED)
+        self.assertIs(by_quote[affiliation].support, domain.Support.BACKGROUND)
+        self.assertIsNone(by_quote[affiliation].validated_anchor)
+        self.assertEqual(runner.registry.calls, 0)
+
+    def test_saved_review_routes_valid_evidence_to_the_verifier_near_the_model_limit(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        method = "Samples were prepared by chill casting and inspected under an electron microscope."
+        paper = self.add_document(text=f"署名：Lin Hua | 作者单位：东川大学\n摘要：{method}")
+        news = self.add_document(text="东川大学公开材料研究平台简介。", doc_type=domain.DocType.NEWS,
+                                 url="https://campus.example.org/platform")
+        for document in (paper, news):
+            self._record_retained_original(opportunity, document)
+        model_calls = []
+
+        def respond(payload):
+            model_calls.append("semantic" if "candidates" in payload else "reading")
+            return {"claims": [{"judgment_key": "DIR-MATERIAL-TASK", "document_id": paper.document_id,
+                                "fact": "该论文报告了冷模铸造制样与显微观察。", "quote": method}]}
+
+        runner = self._retained_review_runner(opportunity, respond)
+        limit = runner.enforcer.model_calls_per_opportunity
+        self.ledger.add_budget(self.run.run_id, opportunity.opportunity_id, "model_calls", limit - 3)
+        before, _, _ = self.evaluate(entity, opportunity)
+        self.assertEqual(runner._review_saved_evidence(self.run, opportunity, entity, before, now=NOW), 1)
+        after, _, _ = self.evaluate(entity, opportunity)
+        self.assertEqual(model_calls, ["reading"])
+        self.assertEqual(after.dimensions["direction"].anchor, 3)
+        budget = runner.enforcer.budget(self.run.run_id, opportunity.opportunity_id)
+        self.assertEqual((budget.model_calls_used, budget.requests_used, runner.registry.calls), (limit - 2, 0, 0))
+
+    def test_single_abstract_review_leaves_a_later_packet_of_originals_available(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        quote = "This computational study did not make physical specimens."
+        abstract = self.add_document(text=quote, access_level=domain.AccessLevel.ABSTRACT)
+        self._record_retained_original(opportunity, abstract)
+        self.ledger.add_claim(domain.Claim(
+            "C-unsupported", self.run.run_id, opportunity.opportunity_id, entity.entity_id,
+            "DIR-MATERIAL-TASK", domain.Dimension.DIRECTION, "该论文制备了实物试样。", quote, "摘要",
+            abstract.document_id, applicable_unit=opportunity.execution_unit, status=domain.ClaimStatus.REJECTED,
+            reason_code=domain.RC.R_ANCHOR_UNSUPPORTED))
+        packets = []
+
+        def respond(payload):
+            packets.append({row["document_id"] for row in payload["documents"]})
+            return {"claims": [], "decision_summary": f"已核对 {len(packets[-1])} 份材料。"}
+
+        runner = self._retained_review_runner(opportunity, respond)
+        score, _, _ = self.evaluate(entity, opportunity)
+        self.assertEqual(runner._review_saved_evidence(self.run, opportunity, entity, score, now=NOW), 0)
+        self.assertEqual(packets, [{abstract.document_id}])
+
+        # The limit survives a new runner against the same ledger.
+        resumed = self._retained_review_runner(opportunity, respond)
+        originals = [self.add_document(text=f"东川大学第 {i} 份平台原件。", doc_type=domain.DocType.NEWS,
+                                       url=f"https://campus.example.org/platform/{i}") for i in range(2)]
+        self._record_retained_original(opportunity, originals[0])
+        self.assertEqual(resumed._review_saved_evidence(self.run, opportunity, entity, score, now=NOW), 0)
+        self.assertEqual(len(packets), 1)
+        self._record_retained_original(opportunity, originals[1])
+        for _ in range(2):
+            self.assertEqual(resumed._review_saved_evidence(self.run, opportunity, entity, score, now=NOW), 0)
+        self.assertEqual(packets, [{abstract.document_id}, {doc.document_id for doc in originals}])
+        review = resumed._saved_evidence_review(self.run.run_id, opportunity.opportunity_id)
+        self.assertEqual(review["summary"], "已核对 2 份材料。")
+        budget = resumed.enforcer.budget(self.run.run_id, opportunity.opportunity_id)
+        self.assertEqual((budget.model_calls_used, budget.requests_used, resumed.registry.calls), (2, 0, 0))
+
+    def test_retained_review_reopens_for_novel_original_after_a_multi_document_packet(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        first = [self.add_document(text=f"东川大学第 {i} 份平台原件。", doc_type=domain.DocType.NEWS,
+                                   url=f"https://campus.example.org/platform/{i}") for i in range(2)]
+        packets = []
+
+        def respond(payload):
+            packets.append({row["document_id"] for row in payload["documents"]})
+            self.assertIn("本轮待核问题", payload["question"])
+            return {"claims": []}
+
+        runner = self._retained_review_runner(opportunity, respond)
+        score, _, _ = self.evaluate(entity, opportunity)
+        for doc in first:
+            self._record_retained_original(opportunity, doc)
+        runner._review_saved_evidence(self.run, opportunity, entity, score, now=NOW)
+        self.assertEqual(packets, [{doc.document_id for doc in first}])
+
+        copy = replace(first[0], document_id="D-duplicate-platform", url="https://campus.example.org/duplicate")
+        self.ledger.upsert_document(copy, "东川大学第 0 份平台原件。")
+        self._record_retained_original(opportunity, copy)
+        resumed = self._retained_review_runner(opportunity, respond)
+        resumed._review_saved_evidence(self.run, opportunity, entity, score, now=NOW)
+        self.assertEqual(len(packets), 1)
+
+        later = self.add_document(text="东川大学公开登记了材料样品的实际表征工作。", doc_type=domain.DocType.NEWS,
+                                  url="https://campus.example.org/lab-record")
+        self._record_retained_original(opportunity, later)
+        resumed._review_saved_evidence(self.run, opportunity, entity, score, now=NOW)
+        resumed._review_saved_evidence(self.run, opportunity, entity, score, now=NOW)
+        self.assertEqual(len(packets), 2)
+        self.assertIn(later.document_id, packets[-1])
+        event = resumed._saved_evidence_review(self.run.run_id, opportunity.opportunity_id)
+        self.assertEqual(event["new_document_ids"], [later.document_id])
+        budget = resumed.enforcer.budget(self.run.run_id, opportunity.opportunity_id)
+        self.assertEqual((budget.model_calls_used, budget.requests_used, resumed.registry.calls), (2, 0, 0))
+
+
 class ArticleReadingHandoffTests(AcceptanceBase):
+    def test_experiment_review_accepts_new_wording_and_preserves_scope_and_source_checks(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        fabrication = ("A spinning copper wheel quenched the molten alloy into thin ribbons; "
+                       "electron microscopy revealed a featureless cross-section.")
+        existing_pattern = "Samples were prepared by chill casting and inspected under an electron microscope."
+        paper = f"署名：Lin Hua | 作者单位：东川大学\n摘要：{fabrication}\n{existing_pattern}"
+        document = self.add_document(title="甩带合金显微组织", text=paper, access_level=domain.AccessLevel.ABSTRACT)
+        observation = domain.ToolObservation("TO-EXPERIMENT", self.run.run_id, opportunity.opportunity_id,
+                                             "T-EXPERIMENT", "read_document", document_ids=(document.document_id,))
+        execution = ExecutionResult(observation, (document,), {document.document_id: paper})
+        proposal = domain.ClaimProposal("DIR-MATERIAL-TASK", domain.Dimension.DIRECTION,
+                                        "该论文记录了熔体快速冷却成带及显微组织观察。", fabrication, "摘要一",
+                                        document.document_id, applicable_unit=opportunity.execution_unit)
+        proposals = [
+            proposal,
+            replace(proposal, fact="林华独立完成试样制备和检测。", quote=existing_pattern, locator="摘要二"),
+            replace(proposal, fact="该论文用铜轮甩带制备合金。"),
+            replace(proposal, judgment_key="DIR-BATCH-HINT", fact="该研究还完成了批量制样。"),
+            replace(proposal, quote="该文没有刊出的另一处引文。"),
+            replace(proposal, applicable_unit="其他机构"),
+        ]
+        planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "fixture"))
+        self.addCleanup(planner.close)
+
+        def model(_, user):
+            planner._model_call_hook()
+            payload = json.loads(user)
+            rows = {row["candidate_id"]: row for row in payload["candidates"]}
+            if "retry_request" in payload:
+                self.assertEqual(set(rows), {"C3"})
+                self.assertEqual(rows["C3"]["citations"][0]["quote"], fabrication)
+                return {"reviews": [
+                    {"candidate_id": "C3", "verdict": "not_stated", "reason": "该记录未核实此档任务。"},
+                ]}
+            self.assertEqual(set(rows), {"C1", "C2", "C3", "C4", "C6"})
+            self.assertTrue(all(row["check_experiment"] for row in rows.values()))
+            self.assertEqual(rows["C1"]["citations"][0]["quote"], fabrication)
+            return {"reviews": [
+                {"candidate_id": "C1", "verdict": "supported", "experiment_citation": 1},
+                {"candidate_id": "C2", "verdict": "partly_supported", "reason": "引文未指明林华具体负责的步骤。"},
+                {"candidate_id": "C3", "verdict": "supported", "experiment_citation": 7},
+                {"candidate_id": "C4", "verdict": "supported", "experiment_citation": 1},
+                {"candidate_id": "C6", "verdict": "supported", "experiment_citation": 1},
+            ]}
+
+        planner._chat = model
+        registry = _RaisingRegistry()
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry, planner=planner, clock=lambda: NOW)
+        runner._install_model_budget_hook(self.run.run_id, opportunity.opportunity_id)
+        runner._read_original = lambda *args, **kwargs: (proposals, {})
+        decisions, = runner._claims_for_executions(self.run, opportunity, entity, [execution], now=NOW)
+        self.assertEqual([decision.reason_code for decision in decisions], [
+            domain.RC.OK_ACCEPTED, domain.RC.R_ANCHOR_UNSUPPORTED, domain.RC.R_ANCHOR_UNSUPPORTED,
+            domain.RC.R_ACCESS_LEVEL_INSUFFICIENT, domain.RC.R_QUOTE_NOT_FOUND, domain.RC.R_UNIT_MISMATCH,
+        ])
+        self.assertEqual(decisions[0].claim.validated_anchor, 3)
+        self.assertIn("EXPERIMENT_SEMANTIC_SUPPORTED", decisions[0].claim.reasons)
+        self.assertIn("未指明林华", " ".join(decisions[1].claim.reasons))
+        self.assertEqual(runner.enforcer.budget(self.run.run_id, opportunity.opportunity_id).model_calls_used, 2)
+        self.assertEqual(registry.calls, 0)
+
+    def test_short_academic_webpage_drives_a_same_campus_original_read(self):
+        from mca_harness.tools import build_registry
+        from mca_harness.tools.connectors.base import HttpResponse
+
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        url = "https://lab.sample.edu.cn/thin-film/testing.htm"
+        link_quote = f"薄膜制备与表征实验室 {url}"
+        text = f"教师姓名：林华\n所在单位：材料学院\n职称：教授\n{link_quote}\n版权所有：东川大学"
+        document = self.add_document(text=text, title="林华教师主页", publisher="东川大学", source_id="S29",
+                                     url="https://people.sample.edu.cn/lin/", doc_type=domain.DocType.NEWS,
+                                     publish_date=None)
+        read = domain.QueryTask("QT-PROFILE", self.run.run_id, opportunity.opportunity_id,
+                                "READ", "回读材料任务与平台线索", "read_document", ("S29",),
+                                params={"url": document.url}, idempotency_key="profile-read", created_at=NOW)
+        self.ledger.add_task(read)
+        observation = domain.ToolObservation("TO-PROFILE", self.run.run_id, opportunity.opportunity_id, read.task_id,
+                                             "read_document", document_ids=(document.document_id,), created_at=NOW)
+        execution = ExecutionResult(observation, (document,), {document.document_id: text})
+        reads = []
+
+        def transport(request):
+            self.assertEqual(request.url, url)
+            reads.append(request.url)
+            html = "<article><p>东川大学林华团队公开薄膜制备与表征实验室的实验记录与仪器明细。</p></article>"
+            return HttpResponse(200, html.encode(), {"Content-Type": "text/html; charset=utf-8"}, request.url)
+
+        planner = ReActPlanner(self.config, LlmConfig("http://127.0.0.1:1/v1", "k", "m"))
+        self.addCleanup(planner.close)
+
+        def respond(system, encoded):
+            row = json.loads(encoded).get("documents", [{}])[0]
+            if row.get("url") != document.url:
+                return {"claims": []}
+            self.assertIn("website_link", system)
+            self.assertIn(link_quote, row["text"])
+            return {"claims": [], "leads": [
+                {"document_id": document.document_id, "kind": "website_link", "value": url, "quote": link_quote},
+                {"document_id": document.document_id, "kind": "website_link", "value": url + "/invented", "quote": link_quote},
+            ]}
+
+        planner._chat_claims = respond
+        registry = build_registry(self.config, self.config.policy, self.ledger, transport=transport, mcp_enabled=False)
+        self.addCleanup(registry.close)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry, planner=planner)
+        decisions, = runner._claims_for_executions(self.run, opportunity, entity, [execution], now=NOW)
+        self.assertEqual(decisions, [])
+        self.assertEqual([lead["value"] for lead in observation.article_reading["leads"]], [url])
+        runner._persist_execution(execution, decisions, self.run, opportunity, 0, now=NOW)
+        self.assertTrue(runner._run_evidence_followups(self.run, opportunity, entity, 1, now=NOW, errors=[]))
+        self.assertEqual(reads, [url])
+        followup, = [t for t in self.ledger.list_tasks(opportunity.opportunity_id, self.run.run_id)
+                     if t.params.get("faculty_link_origin_id")]
+        self.assertEqual(followup.params["faculty_link_origin_id"], document.document_id)
+
     def test_exact_grant_result_needs_independent_attribution_for_budget(self):
         entity, opportunity = self.add_entity(name="陈某", unit="测试大学")
         excerpt = "项目编号：2025JK2123。本项目核定设备专项预算人民币30万元。"
@@ -956,6 +1462,7 @@ class ArticleReadingHandoffTests(AcceptanceBase):
         method = "Compressive strength was tested with a universal testing machine."
         text = f"补充材料见 Table S2。\nFunding: This work was supported by Grant No. 2025JK2123.\n{method}"
         document = self.add_document(text=text, source_id="S39", title="测试样品处理")
+        document = replace(document, identifiers={"doi": "10.1111/example"})
         search = domain.QueryTask("QT-PAPER-SEARCH", self.run.run_id, opportunity.opportunity_id,
                                   "Q02", "核对试样测试归属", "search_papers",
                                   idempotency_key="article-test-search", created_at=NOW, updated_at=NOW)
@@ -974,7 +1481,11 @@ class ArticleReadingHandoffTests(AcceptanceBase):
 
         def respond(_, encoded):
             self.assertIn("核对试样测试归属", json.loads(encoded)["question"])
-            return {"claims": [], "decision_summary": "从资助声明留取项目编号", "leads": [
+            return {"claims": [], "decision_summary": "从资助声明留取项目编号", "missing_fields": [
+                {"document_id": document.document_id, "field": "role", "reason": "未说明制样人",
+                 "verify_next": "按论文 DOI 查作者贡献声明和制样执行人"},
+                {"document_id": "D-UNKNOWN", "field": "role", "reason": "不属于本轮原件"},
+            ], "leads": [
                 {"document_id": document.document_id, "kind": "supplement",
                  "value": "Table S2", "quote": text.splitlines()[0]},
                 {"document_id": document.document_id, "kind": "project_number",
@@ -1000,8 +1511,13 @@ class ArticleReadingHandoffTests(AcceptanceBase):
             round_index=1, gaps=[], claims=[], documents=[document], observations=observations,
             tasks=[search, read], config=self.config, cards_remaining=3, rounds_remaining=1,
             requests_remaining=20, requests_used=0)
-        self.assertEqual({lead["value"] for lead in pack_planning_context(planning)["article_leads"]},
-                         expected_leads)
+        payload = pack_planning_context(planning)
+        self.assertEqual({lead["value"] for lead in payload["article_leads"]}, expected_leads)
+        role, = payload["unresolved_document_fields"]
+        self.assertEqual(role, {"document_id": document.document_id, "source_id": "S39",
+                               "title": document.title, "access_level": "full_text", "field": "role",
+                               "reason": "未说明制样人", "doi": "10.1111/example",
+                               "verify_next": "按论文 DOI 查作者贡献声明和制样执行人"})
         self.assertEqual(list(runner._evidence_followup_specs(self.run, opportunity, entity, observations)), [])
         self.ledger.add_claim(domain.Claim(
             claim_id="C-PAPER-ID", run_id=self.run.run_id, entity_id=entity.entity_id,
@@ -1076,7 +1592,7 @@ class InstitutionEvidenceFollowupTests(AcceptanceBase):
                 ) for document in ctx.documents.values() if document.url == origin_url]
 
         def new_runner():
-            return ResearchRunner(config=self.config, store=self.ledger, registry=registry,
+            return ResearchRunner(config=legacy_q_config(self.config), store=self.ledger, registry=registry,
                                   planner=NoExtraSearches(self.config), clock=lambda: NOW, max_rounds=1)
 
         self.ledger.add_task(domain.QueryTask(

@@ -26,7 +26,6 @@ from ..config import Config
 from ..domain import (
     DIMENSIONS,
     Claim,
-    Confidence,
     ClaimStatus,
     Dimension,
     DimensionScore,
@@ -37,7 +36,6 @@ from ..domain import (
     Support,
     Track,
 )
-from . import confidence as confidence_mod
 from . import device as device_mod
 from .academic import evaluate_academic_workflow
 from .industry import evaluate_industry_workflow
@@ -196,7 +194,7 @@ def aggregate_dimension(
     """Highest evidence-supported anchor (0..5) for one dimension, or None."""
     dim = _dimension(dimension)
     if dim is None:
-        return DimensionScore(Dimension.DIRECTION, None, (), (), None, ("UNKNOWN_DIMENSION",))
+        return DimensionScore(Dimension.DIRECTION, notes=("UNKNOWN_DIMENSION",))
     claims = list(claims or ())
     conflict_claims = [
         c for c in claims if _dim(c) == dim and _status(c) == ClaimStatus.CONFLICT.value
@@ -204,22 +202,24 @@ def aggregate_dimension(
     if conflict_claims:
         return DimensionScore(
             dim,
-            None,
-            tuple(sorted({_claim_id(c) for c in conflict_claims if _claim_id(c)})),
-            (),
-            Confidence.LOW,
-            ("R_CONFLICT",),
+            claim_ids=tuple(sorted({_claim_id(c) for c in conflict_claims if _claim_id(c)})),
+            notes=("R_CONFLICT",),
         )
 
+    from ..evidence.verifier import scoring_source_issue
+
+    documents = documents or {}
     usable = [
         c
         for c in claims
         if _dim(c) == dim
         and _status(c) in ("", ClaimStatus.ACCEPTED.value)
         and _validated(c) is not None
+        and ((doc := documents.get(_attr(c, "document_id", ""))) is None
+             or not scoring_source_issue(c, doc, cutoff))
     ]
     if not usable:
-        return DimensionScore(dim, None, (), (), None, ())
+        return DimensionScore(dim)
 
     support_claims = [c for c in usable if _support(c) == Support.SUPPORT.value]
     rebuttal_claims = [c for c in usable if _support(c) == Support.REBUTTAL.value]
@@ -241,11 +241,9 @@ def aggregate_dimension(
     if anchor is None:
         return DimensionScore(
             dim,
-            None,
-            tuple(sorted({_claim_id(c) for c in usable if _claim_id(c)})),
-            tuple(sorted({_fact_class(c) for c in usable if _fact_class(c)})),
-            confidence_mod.dimension_confidence(usable, documents or {}, config, cutoff=cutoff),
-            ("NO_ANCHOR",),
+            claim_ids=tuple(sorted({_claim_id(c) for c in usable if _claim_id(c)})),
+            fact_classes=tuple(sorted({_fact_class(c) for c in usable if _fact_class(c)})),
+            notes=("NO_ANCHOR",),
         )
 
     notes = ("REBUTTAL_ANCHOR",) if anchor == 0 else ()
@@ -255,8 +253,7 @@ def aggregate_dimension(
         anchor,
         tuple(sorted({_claim_id(c) for c in contributing if _claim_id(c)})),
         fact_classes,
-        confidence_mod.dimension_confidence(contributing, documents or {}, config, cutoff=cutoff),
-        notes,
+        notes=notes,
     )
 
 
@@ -290,19 +287,13 @@ def _aggregate_required_modules(
     else:
         anchor = None
         notes = ("REQUIRED_MODULE_PENDING",)
-    has_conflict = any("R_CONFLICT" in score.notes for score in module_scores.values())
-    confidence = None
-    if has_conflict:
+    if any("R_CONFLICT" in score.notes for score in module_scores.values()):
         notes += ("R_CONFLICT",)
-        confidence = Confidence.LOW
-    elif anchor is not None:
-        confidence = confidence_mod.min_confidence(score.confidence for score in module_scores.values())
     return DimensionScore(
         dimension=Dimension.INTEGRATION,
         anchor=anchor,
         claim_ids=tuple(sorted({c for score in module_scores.values() for c in score.claim_ids})),
         fact_classes=tuple(sorted({f for score in module_scores.values() for f in score.fact_classes})),
-        confidence=confidence,
         notes=notes,
         required_module_levels=levels,
     )
@@ -652,9 +643,6 @@ def evaluate_opportunity(
     has_ban = _has_ban(accepted)
     qualification = qualification_gate(opportunity, entity, same, config)
     qual_status = str(qualification.get("status") or "pending")
-    opp_conf = confidence_mod.opportunity_confidence(
-        dimensions, missing=not complete, conflict=has_conflict, banned=has_ban
-    )
 
     latest = _latest_evidence_date(accepted, documents)
     pain_anchor = dimensions[Dimension.PAIN.value].anchor or 0
@@ -699,7 +687,6 @@ def evaluate_opportunity(
         l=l,
         u=u,
         coverage=coverage,
-        confidence=opp_conf,
         complete=complete,
         reasons=tuple(reasons),
         risk=tuple(risk_codes),
@@ -709,7 +696,6 @@ def evaluate_opportunity(
         config_digest=str(getattr(config, "digest", "") or ""),
         ordering={
             "total": s,
-            "confidence_rank": opp_conf.rank if opp_conf else 0,
             "latest_evidence_date": latest,
             "pain": pain_anchor,
             "compliance_risk": compliance_risk,

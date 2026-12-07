@@ -9,7 +9,7 @@ description = "材料领域潜在商业客户发掘 Agent/Harness：单进程 + 
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
-dependencies = []
+dependencies = ["Pillow>=10.1"]
 
 [project.optional-dependencies]
 excel = ["openpyxl>=3.1"]

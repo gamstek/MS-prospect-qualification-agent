@@ -23,6 +23,17 @@ TOPICS = {
     "funding": (r"预算|经费|拨款|资金|绩效", "预算 专项资金"),
     "procurement": (r"采购|询价|招标|比选|成交|招募供应商", "科研仪器 设备采购 意向 招标 询价 成交"),
 }
+_REGIONAL_GRANT_QUERIES = {
+    "approval": "科技计划项目 立项名单 项目负责人",
+    "funding": "国家重要科技计划 地方匹配资金 项目清单",
+}
+_REGIONAL_GRANT_NOTICES = {
+    "approval": re.compile(r"立项(?:名单|清单|结果|通知|项目)|拟立项|项目(?:立项|公示|批复)|科技计划项目.{0,16}(?:清单|名单)"),
+    "funding": re.compile(r"地方匹配资金|配套资金.{0,12}(?:清单|名单)|资金.{0,12}(?:下达|拨付|分配)|经费分配"),
+}
+_REGIONAL_ISSUER = re.compile(r"科学技术(?:委员会|厅|局)|科技(?:局|厅|委)|财政(?:厅|局)|人民政府")
+_REGIONAL_GRANT_LIST = re.compile(r"名单|清单|公示|通知|结果公告")
+_NATIONAL_RESEARCH_BODY = re.compile(r"^(?:中国科学院|中国工程院|中国地质科学院)")
 _EQUIPMENT = re.compile(r"仪[器表]|设备|试验机|制样|检测系统|测试系统|分析系统|工作站|耗材")
 _CLOSED = re.compile(r"结果|中标|成交|中选|流标|终止|废标|合同|验收")
 REGIONAL_TOTAL = re.compile(
@@ -115,6 +126,18 @@ class RegionalProjectsConnector(BochaSearchConnector):
         scholar, unit = cls._target_context(request)
         matched = project_mentioned(excerpt, names) if names else (
             bool(scholar and unit and project_mentioned(excerpt, (scholar,)) and project_mentioned(excerpt, (unit,))))
+        if request.filters.get("academic_regional_grant_discovery") and not names:
+            if not util.domain_of(hit.url).endswith(".gov.cn"):
+                return None
+            notice = _REGIONAL_GRANT_NOTICES[topic].search(hit.title)
+            if matched and (notice or re.search(TOPICS[topic][0], excerpt)):
+                return 10 if notice else 7
+            area = request.filters.get("regional_area")
+            issuer = f"{hit.title} {hit.site}"
+            if (area and notice and area in issuer and _REGIONAL_ISSUER.search(issuer)
+                    and _REGIONAL_GRANT_LIST.search(hit.title)):
+                return 4
+            return None
         if not matched or not re.search(TOPICS[topic][0], excerpt):
             return None
         if topic == "procurement" and not _EQUIPMENT.search(excerpt):
@@ -138,16 +161,27 @@ class RegionalProjectsConnector(BochaSearchConnector):
         project = project_hint(request.filters.get("regional_project"))
         scholar, unit = self._target_context(request)
         names = region_names(ctx.policy, project)
+        grant_discovery = (request.card_id == "Q05" and request.track == "academic" and not project
+                           and bool(request.filters.get("academic_regional_grant_discovery")))
         seeds = f'"{project}"' if project else f'"{unit}" "{scholar}"'
-        region = _AREA.match(unit)
+        place = _NATIONAL_RESEARCH_BODY.sub("", unit) if grant_discovery else unit
+        region = _AREA.match(place)
+        region_name = region[0] if region else ""
         sid = (request.sources or self.source_ids)[0]
+        if grant_discovery and not (unit and scholar):
+            return make_result(self.name, ObsStatus.BLOCKED, request=request.to_dict(),
+                               per_source={sid: source_status(sid, ObsStatus.BLOCKED, count=0)},
+                               stop_reason="P_DEPENDENCY_UNMET", request_count=0)
         registered = (ctx.policy.get("regional_project_indices", {}) or {}).get(project, {}) if ctx.policy else {}
         results = []
         steps = {}
-        for topic, (_, terms) in TOPICS.items():
+        topic_queries = (_REGIONAL_GRANT_QUERIES if grant_discovery else
+                         {name: terms for name, (_, terms) in TOPICS.items()})
+        for topic, terms in topic_queries.items():
             if results and ctx.reserve_request is not None and not ctx.reserve_request():
                 break
-            query = f'{seeds} {region[0] if region and topic in {"approval", "funding"} else ""} {terms}'.strip()
+            area = region_name if topic in {"approval", "funding"} else ""
+            query = " ".join(part for part in (seeds, area, terms) if part)
             index = registered.get("procurement_index") if topic == "procurement" else ""
             catalog = authority_catalog_item(ctx.policy, topic, project, unit, scholar)
             if catalog:
@@ -160,18 +194,22 @@ class RegionalProjectsConnector(BochaSearchConnector):
                 domain = registered.get(f"{topic}_domain", "")
                 result = super().search(replace(request, query=query, max_results=min(15, request.max_results),
                     filters={**request.filters, "regional_topic": topic, "regional_names": names,
+                             "academic_regional_grant_discovery": grant_discovery, "regional_area": region_name,
                              "regional_domain": domain}), ctx)
                 route = {"provider": self.provider.name, "query": query, "domain": domain}
             result.items = [item for item in result.items if regional_publisher(item.url, ctx.policy)][:3]
             for item in result.items:
                 item.doc_type = DocType.PROCUREMENT_NOTICE if topic == "procurement" else DocType.PROJECT_RECORD
-                item.identifiers.update(discovery_route="regional_q05", evidence_topic=f"regional_{topic}",
-                                        regional_names=names or (unit,), regional_project=project,
+                item.identifiers.update(discovery_route="regional_q05_navigation" if grant_discovery else "regional_q05",
+                                        evidence_topic=f"regional_{topic}",
+                                        regional_names=names if grant_discovery else names or (unit,), regional_project=project,
                                         regional_scholar=scholar, regional_unit=unit)
             if result.status in (ObsStatus.OK, ObsStatus.EMPTY):
                 result.status = ObsStatus.OK if result.items else ObsStatus.EMPTY
             results.append(result)
             steps[topic] = {**route, "status": result.status.value, "count": len(result.items), "error": result.error}
+            if grant_discovery and result.stop_reason in {"SEARCH_AUTH_REQUIRED", "SEARCH_QUOTA_EXHAUSTED"}:
+                break
         payload = {**request.to_dict(), "discovery_routes": {sid: {"provider": "regional_projects", "steps": steps}}}
         merged = aggregate_results(self.name, results, request=payload)
         # A matching window and a commitment of funds cost more to miss than extra notices for one topic.

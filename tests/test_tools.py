@@ -1259,7 +1259,7 @@ class OpenAlexConnectorTest(ToolLayerTestCase):
         transport = FakeTransport([("/institutions?", json_http({"results": [campus]})),
                                    ("/works?", json_http({"results": []}))])
         context = self.ctx()
-        context.reserve_request = mock.Mock(return_value=True)
+        context.reserve_request = mock.Mock(side_effect=[True, False])
         result = OpenAlexConnector(transport=transport).search(SearchRequest(
             query="Ming Li Example University 作者 论文", card_id="Q02", track="academic", sources=("S03",),
             filters={"author_name": "Ming Li", "institution": "示例大学"}), context)
@@ -1269,6 +1269,84 @@ class OpenAlexConnectorTest(ToolLayerTestCase):
         self.assertEqual(query["sort"], ["publication_date:desc"])
         self.assertIn("from_publication_date:", query["filter"][0])
         self.assertIn("to_publication_date:", query["filter"][0])
+
+    def test_scoped_author_id_fallback_keeps_dates_and_verifies_one_authorship(self):
+        campus = {"id": "https://openalex.org/I123456", "display_name": "Example University"}
+        outside = {"id": "https://openalex.org/I654321", "display_name": "Another University"}
+        profiles = [
+            {"id": "https://openalex.org/A201", "display_name": "Ming Li",
+             "last_known_institutions": [outside]},
+            {"id": "https://openalex.org/A202", "display_name": "M. Li",
+             "display_name_alternatives": ["Li Ming"], "last_known_institutions": [campus]},
+            {"id": "https://openalex.org/A203", "display_name": "Ning Li",
+             "last_known_institutions": [campus]},
+        ]
+
+        def row(identifier: int, name: str, unit: dict) -> dict:
+            return {"author": {"id": f"https://openalex.org/A{identifier}", "display_name": name},
+                    "institutions": [unit]}
+
+        papers = [
+            {"title": "Correct author and institution", "id": "https://openalex.org/W501",
+             "authorships": [row(202, "Li Ming", campus)]},
+            {"title": "Same name and affiliation, another ID", "id": "https://openalex.org/W502",
+             "authorships": [row(999, "Ming Li", campus)]},
+            {"title": "Another name with the indexed ID", "id": "https://openalex.org/W503",
+             "authorships": [row(202, "Hua Wang", campus)]},
+            {"title": "Target university belongs to a coauthor", "id": "https://openalex.org/W504",
+             "authorships": [row(202, "Ming Li", outside), row(999, "Hua Wang", campus)]},
+        ]
+
+        def works(request: HttpRequest) -> HttpResponse:
+            filters = parse_qs(urlsplit(request.url).query)["filter"][0]
+            return json_http({"results": papers if "author.id:" in filters else []})
+
+        transport = FakeTransport([("/institutions?", json_http({"results": [campus]})),
+                                   ("/authors?", json_http({"results": profiles})), ("/works?", works)])
+        context = self.ctx()
+        context.reserve_request = mock.Mock(return_value=True)
+        result = OpenAlexConnector(transport=transport).search(SearchRequest(
+            query="Ming Li Example University 作者", card_id="Q02", track="academic", sources=("S03",),
+            filters={"author_name": "Ming Li", "institution": "Example University",
+                     "from_publication_date": "2024-01-01", "to_publication_date": "2026-11-25"}), context)
+        self.assertEqual([urlsplit(call.url).path for call in transport.calls],
+                         ["/institutions", "/works", "/authors", "/works"])
+        self.assertEqual(result.request_count, 4)
+        self.assertEqual(context.reserve_request.call_count, 3)
+        self.assertEqual(parse_qs(urlsplit(transport.calls[2].url).query)["search"], ["Ming Li"])
+        initial = parse_qs(urlsplit(transport.calls[1].url).query)["filter"][0].split(",")
+        fallback = parse_qs(urlsplit(transport.calls[3].url).query)["filter"][0].split(",")
+        self.assertIn("raw_author_name.search:Ming Li", initial)
+        self.assertNotIn("raw_author_name.search:Ming Li", fallback)
+        author_filter = next(value for value in fallback if value.startswith("author.id:"))
+        self.assertEqual(author_filter.partition(":")[2].split("|")[0], "A202")
+        self.assertNotIn("A203", author_filter)
+        self.assertEqual([value for value in initial if not value.startswith("raw_author_name.search:")],
+                         [value for value in fallback if not value.startswith("author.id:")])
+        self.assertIn("institutions.id:I123456", fallback)
+        self.assertIs(result.status, ObsStatus.OK)
+        self.assertEqual([item.title for item in result.items], [papers[0]["title"]])
+        self.assertEqual(result.items[0].identifiers["author_affiliation_status"], "matched")
+
+    def test_author_id_fallback_respects_budget_before_each_extra_request(self):
+        campus = {"id": "https://openalex.org/I123456", "display_name": "Example University"}
+        profile = {"id": "https://openalex.org/A202", "display_name": "Ming Li",
+                   "last_known_institutions": [campus]}
+        for reserve, paths in (([True, False], ["/institutions", "/works"]),
+                               ([True, True, False], ["/institutions", "/works", "/authors"])):
+            with self.subTest(paths=paths):
+                transport = FakeTransport([("/institutions?", json_http({"results": [campus]})),
+                                           ("/authors?", json_http({"results": [profile]})),
+                                           ("/works?", json_http({"results": []}))])
+                context = self.ctx()
+                context.reserve_request = mock.Mock(side_effect=reserve)
+                result = OpenAlexConnector(transport=transport).search(SearchRequest(
+                    query="Ming Li Example University", card_id="Q02", track="academic", sources=("S03",),
+                    filters={"author_name": "Ming Li", "institution": "Example University"}), context)
+                self.assertEqual([urlsplit(call.url).path for call in transport.calls], paths)
+                self.assertEqual(result.request_count, len(paths))
+                self.assertEqual(context.reserve_request.call_count, len(reserve))
+                self.assertEqual(result.items, [])
 
     def test_read_documents_each_author_with_their_own_affiliation(self):
         work = {**OPENALEX_PAYLOAD["results"][0], "authorships": [
@@ -1969,6 +2047,85 @@ class RegistryExecutionTest(ToolLayerTestCase):
         self.assertEqual([(entry["mode"], entry["items"]) for entry in attempts], [
             ("official_publisher", 0), ("open_official", 1),
         ])
+
+    def test_index_funding_requires_a_retained_exact_field_and_linked_read(self):
+        from dataclasses import replace
+
+        from mca_harness.app import load_rules
+        from mca_harness.domain import AccessLevel
+        from mca_harness.runtime.academic_seeds import paper_funding_seeds
+        from mca_harness.tools.connectors.bocha import BochaSearchConnector
+        from mca_harness.tools.web_search import SearchHit
+
+        funder = "National Natural Science Foundation of China"
+        reference = "52474159"
+        openalex = {
+            **OPENALEX_PAYLOAD["results"][0],
+            "awards": [{"funder_display_name": funder, "funder_award_id": reference},
+                       {"funder_display_name": funder, "funder_award_id": "2026"}],
+        }
+        crossref = {
+            **CROSSREF_PAYLOAD["message"]["items"][0],
+            "funder": [{"name": funder, "award": [reference, reference, None]},
+                       {"name": "Other foundation", "award": "not-an-array"}],
+        }
+        routes = (
+            ("S03", openalex['doi'], OpenAlexConnector, "api.openalex.org", openalex),
+            ("S04", f"https://doi.org/{crossref['DOI']}", CrossrefConnector,
+             "api.crossref.org", {"message": crossref}),
+        )
+        funding_calls = []
+
+        class GrantProvider:
+            name = "search-stub"
+
+            def search(self, query, *, count, domain):
+                funding_calls.append(query)
+                return [SearchHit("资助项目批准清单", "https://www.nsfc.gov.cn/projects/2026.html",
+                                  f"批准号：{reference}")]
+
+        registry = self.registry({"search": BochaSearchConnector(provider=GrantProvider())},
+                                 config=load_rules())
+        for source, url, connector, host, response in routes:
+            with self.subTest(source=source):
+                result = connector(transport=FakeTransport([(host, json_http(response))])).read(
+                    ReadRequest(url=url, source_id=source), self.ctx())
+                retained, = result.documents
+                document, text = retained.document, retained.text
+                self.assertEqual(document.identifiers["index_funding_records"], [
+                    {"funder": funder, "identifier": reference},
+                ])
+                self.assertIn(document.access_level, (AccessLevel.ABSTRACT, AccessLevel.METADATA))
+                lead, = paper_funding_seeds(document, text)
+                self.assertEqual((lead.identifier, lead.issuer_context, lead.recipient_hint),
+                                 (reference, funder, ""))
+                self.assertEqual(lead.quote, text.splitlines()[lead.line - 1])
+                changed_text = text.replace(reference, "52474158")
+                self.assertEqual(paper_funding_seeds(document, changed_text), ())
+                self.assertEqual(paper_funding_seeds(replace(document, identifiers={}), text), ())
+                self.assertEqual(paper_funding_seeds(replace(document, source_id="S29"), text), ())
+                self.store.record_observation(ToolObservation(
+                    f"TO-{source}", RUN_ID, OPP_ID, f"T-{source}", "read_document",
+                    document_ids=(document.document_id,), created_at=NOW), [document],
+                    {document.document_id: text})
+
+                proof = {"origin_document_id": document.document_id, "kind": "project_number",
+                         "identifier": reference, "quotes": [lead.quote],
+                         "funding_acknowledgment": True}
+                for forged in ({"quotes": [lead.quote.replace(funder, "Other foundation")]},
+                               {"identifier": "52474158"}, {"funding_acknowledgment": False}):
+                    task = make_task(
+                        card_id="Q05", tool="search_records", sources=("S29",),
+                        params={"query": "找项目", "evidence_followup": {**proof, **forged}},
+                    )
+                    blocked = registry.execute(task, self.opportunity, self.entity, now=NOW)
+                    self.assertEqual(blocked.observation.stop_reason, RC.P_DEPENDENCY_UNMET)
+                task = make_task(card_id="Q05", tool="search_records", sources=("S29",),
+                                 params={"query": "找项目", "evidence_followup": proof})
+                looked_up = registry.execute(task, self.opportunity, self.entity, now=NOW)
+                self.assertEqual(looked_up.observation.items[0].identifiers["grant_reference"],
+                                 reference)
+        self.assertEqual(len(funding_calls), 2)
 
     def test_grant_equipment_budget_stays_bound_to_the_award_and_named_pi(self):
         from mca_harness.app import load_rules

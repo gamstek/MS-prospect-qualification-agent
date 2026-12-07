@@ -51,6 +51,69 @@ class OpenPaperMethodsTests(unittest.TestCase):
     def setUp(self):
         self.ctx = ConnectorContext(run_id="R-test", now="2026-11-29T06:00:00Z")
 
+    def test_archive_miss_recovers_doi_bound_public_supplement_pdf(self):
+        from mca_harness.tools.connectors.paper_supplements import FIGSHARE_ARTICLES
+
+        record_url = f"{FIGSHARE_ARTICLES}/1011"
+        file_url = "https://ndownloader.figshare.com/files/3402"
+        pdf = b"%PDF-1.7 test body"
+        text = "Supporting Information\nExperimental Section\n" + "Physical measurements were recorded. " * 20
+        calls = []
+        ctx = ConnectorContext(policy=make_ctx().config.policy, run_id="R-test", now=NOW,
+                               reserve_request=lambda: True)
+
+        def transport(request):
+            calls.append(request)
+            if request.url.startswith(BASE_URL):
+                return HttpResponse(200, b'{"resultList":{"result":[]}}')
+            if request.url.endswith("/search"):
+                self.assertEqual(json.loads(request.body)["resource_doi"], DOI)
+                return HttpResponse(200, json.dumps([
+                    {"id": 1011, "resource_doi": DOI, "title": "Sample characterization"},
+                    {"id": 1012, "resource_doi": DOI + ".else"},
+                ]).encode())
+            if request.url == record_url:
+                return HttpResponse(200, json.dumps({"id": 1011, "resource_doi": DOI, "is_public": True,
+                    "published_date": "2025-03-16", "title": "Sample characterization", "doi": DOI + ".s001",
+                    "files": [{"id": 3402, "download_url": file_url, "name": "paper_si_1.pdf", "size": len(pdf)}],
+                }).encode())
+            if request.url == file_url:
+                return HttpResponse(302, headers={"Location":
+                    "https://s3-eu-west-1.amazonaws.com/pstorage-publisher/3402/paper_si_1.pdf?signature=value"})
+            return HttpResponse(200, pdf, headers={"Content-Type": "application/pdf"})
+
+        connector = OpenPaperMethodsConnector(transport=transport)
+        search = connector.search(SearchRequest(query=DOI, sources=("S39",), filters={"doi": DOI}), ctx)
+        self.assertEqual(search.items[0].url, record_url)
+        self.assertEqual(search.request_count, 2)
+        request = ReadRequest(url=record_url, source_id="S39", document_ref=DOI)
+        with patch("mca_harness.tools.connectors.paper_supplements.extract_document_text",
+                   return_value={"text": text, "pdf_page_ranges": [[0, len(text)]]}):
+            result = connector.read(request, ctx)
+        self.assertEqual(result.request_count, 3)
+        archived, = result.documents
+        self.assertEqual(archived.document.url, file_url)
+        self.assertEqual(archived.document.access_level, AccessLevel.ARTICLE_TEXT)
+        self.assertEqual(archived.document.identifiers["doi"], DOI)
+        self.assertTrue(archived.document.identifiers["methods_available"])
+        self.assertEqual(archived.text, text)
+        different = connector.read(ReadRequest(url=record_url, source_id="S39", document_ref=DOI + ".else"), ctx)
+        self.assertEqual(different.request_count, 1)
+        self.assertIs(different.status, ObsStatus.BLOCKED)
+
+    def test_open_archive_miss_does_not_start_repository_search_without_budget(self):
+        calls = []
+        ctx = ConnectorContext(policy=make_ctx().config.policy, reserve_request=lambda: False)
+
+        def transport(request):
+            calls.append(request.url)
+            return HttpResponse(200, b'{"resultList":{"result":[]}}')
+
+        result = OpenPaperMethodsConnector(transport=transport).search(
+            SearchRequest(query=DOI, sources=("S39",), filters={"doi": DOI}), ctx)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(result.request_count, 1)
+
     def test_jats_retains_named_contribution_from_back_before_long_results(self):
         text = _xml().replace(b'<contrib contrib-type="author">', b'<contrib>')
         text = text.replace(b"</body></article>", b"</body><back><sec><title>Author Contributions</title>"

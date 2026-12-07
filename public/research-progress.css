@@ -364,11 +364,12 @@ a.research-report-open:hover {
   color: var(--research-accent);
 }
 
-/* Keep the native step controls and show one spinner on the active stage. */
+/* Replacing Chainlit's text gradient requires restoring the text fill. */
 [data-step-type="tool"] .loading-shimmer {
   animation: none;
   background: none;
   color: inherit;
+  -webkit-text-fill-color: currentColor;
 }
 
 [data-step-type="tool"] .loading-shimmer::before {
@@ -468,6 +469,24 @@ a.research-report-open:hover {
 .research-report-reader .page-text a {
   color: var(--research-accent);
   text-underline-offset: 0.15em;
+}
+
+div[class~="sm:max-w-sm"]:has(img[alt="七维 Q 卡核验雷达图"]) {
+  max-width: min(100%, 48rem);
+  width: 100%;
+}
+
+div[data-radix-aspect-ratio-wrapper]:has(img[alt="七维 Q 卡核验雷达图"]),
+div:has(> img[alt="七维 Q 卡核验雷达图"]) {
+  display: contents;
+}
+
+img[alt="七维 Q 卡核验雷达图"] {
+  display: block;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: auto;
 }
 
 .research-report-reader h2 {

@@ -9,7 +9,11 @@ from html import escape
 from urllib.parse import urlsplit
 
 from .. import util
-from ..academic_papers import describe_paper_methods, paper_identity, paper_manual_review_rows, paper_original_review_rows, paper_task_material
+from ..academic_papers import (
+    indexed_author_affiliation_matches, is_indexed_paper,
+    PAPER_NEED_LEAD, describe_paper_methods, paper_identity, paper_manual_review_rows, paper_need_quote,
+    paper_original_review_rows, paper_task_material,
+)
 from ..decision.pilot import BOTTLENECK_FACTS, MATERIAL_TASK_FACTS, build_pilot_plan
 from ..decision.workflow import ORIGINAL_LEVELS, bound_procurement, scope_claims, workflow_enabled
 from ..domain import AccessLevel, ClaimStatus, Dimension, DocType, ObsStatus, RC, Support, Tier, Track, WindowStatus
@@ -17,6 +21,10 @@ from ..errors import StoreError
 from ..evidence.verifier import citation_issue
 from ..experiment_review import experiment_review, find_experiment_focus
 from ..operation_timeline import STAGE_LABELS
+from ..runtime.affiliation_conflict import (
+    AFFILIATION_SCOPE, academic_affiliation_candidates, classify_academic_affiliation,
+)
+from ..tools.connectors.academic_portal import campus_root
 from ..tools.connectors.procurement import labelled_lot_refs
 from .publish import reader_source_target
 from .report import (
@@ -54,6 +62,10 @@ _PROCUREMENT_FACT = "willingness.procurement_event"
 _FUNDING_FACTS = {
     "purchase.project_fund_general", "purchase.unit_project_fund", "purchase.amount_or_owner",
     "purchase.special_purpose_amount_owner_window",
+}
+_CARD_COVERAGE_LABELS = {
+    "verified": "有支持证据", "no_support": "已查，未获支持证据", "unavailable": "来源受限",
+    "pending": "待核验", "not_applicable": "当前机会不适用",
 }
 
 
@@ -158,7 +170,8 @@ def _named_document_link(document, locator=""):
 
 
 class _ReaderReport:
-    def __init__(self, run, config, views, track, traceable, read_document):
+    def __init__(self, run, config, views, track, traceable, read_document, *,
+                 read_affiliation_document=None):
         self.run = run
         self.config = config
         self.track = track
@@ -172,25 +185,69 @@ class _ReaderReport:
         self.documents = views["documents"]
         self.traceable = traceable
         self.read_document = read_document
+        self.read_affiliation_document = read_affiliation_document or read_document
         self.paper_methods = {}
         self.original_texts = {}
         self.facts = defaultdict(list)
         self.claims = {}
+        self.observations = views["observations"]
+        observations_by_opportunity = defaultdict(list)
+        for observation in self.observations:
+            observations_by_opportunity[observation.opportunity_id].append(observation)
         for claim in views["claims"]:
             if claim.opportunity_id in self.opportunities:
                 self.claims[claim.claim_id] = claim
                 if claim.status == ClaimStatus.ACCEPTED:
+                    opportunity = self.opportunities[claim.opportunity_id]
+                    if (opportunity.track == Track.ACADEMIC and claim.judgment_key == "DIR-IDENTITY"
+                            and (doc := self.documents.get(claim.document_id)) and is_indexed_paper(doc)
+                            and not indexed_author_affiliation_matches(
+                                doc, claim.citations, self.entities.get(opportunity.entity_id), opportunity,
+                                observations_by_opportunity[claim.opportunity_id], config)):
+                        continue
                     self.facts[claim.opportunity_id].append(claim)
         self.conflicts = [item for item in views["conflicts"]
                           if item.opportunity_id in self.opportunities and item.status == "open"]
         self.receipt = views["receipt"]
-        self.observations = views["observations"]
         self.tasks = views.get("tasks", ())
         self.research_comparisons = defaultdict(list)
+        self.q_card_coverage = {}
         for event in views.get("events", ()):
             payload = event.get("payload") or {}
+            if not isinstance(payload, Mapping):
+                continue
             if event.get("event_type") == "evidence_decision" and isinstance(payload.get("comparison"), Mapping):
                 self.research_comparisons[event.get("opportunity_id")].append(payload["comparison"])
+            if (event.get("event_type") == "q_card_coverage"
+                    and event.get("opportunity_id") in self.opportunities):
+                self.q_card_coverage[event["opportunity_id"]] = payload
+
+    def q_card_coverage_lines(self, key: str, *, detailed: bool = False) -> list[str]:
+        """Display the latest ledger receipt for the opportunity's research cards."""
+        coverage = self.q_card_coverage.get(key) or {}
+        cards = coverage.get("cards") or ()
+        if not isinstance(cards, (list, tuple)):
+            return []
+        rows = [row for row in cards if isinstance(row, Mapping)
+                and isinstance(row.get("card_id"), str) and re.fullmatch(r"Q\d+", row["card_id"])]
+        if not rows:
+            return []
+        attempted = coverage.get("attempted")
+        if type(attempted) is not int or not 0 <= attempted <= len(rows):
+            attempted = sum(type(row.get("observations")) is int and row["observations"] > 0
+                            for row in rows)
+        verified = sum(row.get("status") == "verified" for row in rows)
+        lines = [f"**Q 卡核验进度** 登记 {len(rows)} 张，已实查 {attempted} 张，"
+                 f"其中 {verified} 张取得支持证据。", ""]
+        if detailed:
+            lines.extend(["| Q 卡 | 核验事项 | 状态 | 说明 |", "| --- | --- | --- | --- |"])
+            for row in rows:
+                title = _text(util.public_event_text(row.get("task"), 120) or "核验事项待补充")
+                status = _CARD_COVERAGE_LABELS.get(str(row.get("status") or ""), "状态待核")
+                reason = _text(util.public_event_text(row.get("reason"), 180) or "—")
+                lines.append(f"| {row['card_id']} | {title} | {status} | {reason} |")
+            lines.append("")
+        return lines
 
     def evidence_question(self, key):
         for row in reversed(self.research_comparisons[key]):
@@ -356,6 +413,35 @@ class _ReaderReport:
                 self.original_texts[document_id] = ""
         return self.original_texts[document_id]
 
+    def paper_need_paragraphs(self, key):
+        if self.opportunities[key].track is not Track.ACADEMIC:
+            return []
+        paragraphs = []
+        seen = set()
+        for observation in reversed(self.observations):
+            if observation.opportunity_id != key:
+                continue
+            for lead in (observation.article_reading or {}).get("leads", ()):
+                doc_id = lead.get("document_id")
+                if (lead.get("kind") != PAPER_NEED_LEAD or doc_id not in observation.document_ids
+                        or not (doc := self.documents.get(doc_id))
+                        or (doc.publish_date and doc.publish_date > self.run.cutoff_date)):
+                    continue
+                value, quote = lead.get("value") or "", lead.get("quote") or ""
+                if not paper_need_quote(doc, self.original(doc_id), quote, value):
+                    continue
+                fingerprint = (paper_identity(doc), util.norm_for_match(value).casefold())
+                if fingerprint in seen:
+                    continue
+                source = _named_document_link(doc, "摘要")
+                signal, next_check = _text(lead.get("signal")), _text(lead.get("verify_next"))
+                if source and signal and next_check:
+                    seen.add(fingerprint)
+                    paragraphs.append(f"- {signal.rstrip('。')}。可向目标团队核实{next_check.rstrip('。')}。 {source}")
+                if len(paragraphs) >= 2:
+                    return paragraphs
+        return paragraphs
+
     def detail_claims(self, key, *dimensions):
         score = self.scores.get(key)
         preferred = {ref for dimension in dimensions if score and (row := score.dimensions.get(dimension.value))
@@ -447,6 +533,65 @@ class _ReaderReport:
         return (f"本轮沿论文致谢中的资助号 {ids} 回查。致谢记录了论文的资助线索，"
                 f"项目的负责人、依托单位及批准金额仍需对照资助方的原表。 {' · '.join(dict.fromkeys(row[3] for row in linked.values()))}")
 
+    def affiliation_scope_lines(self, key: str, *, include_source: bool = True) -> list[str]:
+        """Explain a separately checked appointment without promoting it to scoring evidence."""
+        opportunity = self.opportunities[key]
+        entity = self.entities.get(opportunity.entity_id)
+        if entity is None or opportunity.track is not Track.ACADEMIC:
+            return []
+        observations = tuple(obs for obs in self.observations if obs.opportunity_id == key)
+        candidates = academic_affiliation_candidates(entity, observations, self.config.policy)
+        if not candidates:
+            return []
+        indexed = {candidate.candidate_id: candidate for candidate in candidates}
+        diagnosed = []
+        for observation in observations:
+            if observation.tool != "read_document":
+                continue
+            for document_id in observation.document_ids:
+                document = self.documents.get(document_id)
+                if document is None:
+                    continue
+                ids = document.identifiers
+                candidate = indexed.get(ids.get("affiliation_candidate_id"))
+                if (ids.get("candidate_scope") != AFFILIATION_SCOPE or candidate is None
+                        or ids.get("affiliation_observation_id") != candidate.observation_id
+                        or campus_root(document.url, self.config.policy)
+                        != campus_root(candidate.url, self.config.policy)):
+                    continue
+                diagnosed.append(document)
+        candidates_with_current = []
+        for document in diagnosed:
+            try:
+                text = (self.read_affiliation_document(document.document_id)
+                        if self.read_affiliation_document else "")
+            except StoreError:
+                continue
+            if diagnosis := classify_academic_affiliation(document, text, entity, self.run.cutoff_date):
+                candidates_with_current.append((diagnosis, document))
+        # Multiple reported current units may be concurrent. Keep the scope open if they disagree.
+        current_units = {item.current_unit for item, _ in candidates_with_current}
+        if len(current_units) == 1:
+            diagnosis, document = max(candidates_with_current, key=lambda item: item[0].input_period_closed)
+            origin = _named_document_link(document) if include_source else ""
+            site = _text(diagnosis.current_unit)
+            supplied = _text(entity.primary_unit)
+            if diagnosis.input_period_closed:
+                until = _text(diagnosis.previous_until)
+                since = _text(diagnosis.current_since)
+                start = f"自 {since} 年起" if re.fullmatch(r"\d{4}", since) else f"自 {since} 起" if since else ""
+                old_end = f"至 {until} 年" if re.fullmatch(r"\d{4}", until) else f"至 {until}"
+                return [f"**任职变更** 官方资料记载其在输入单位{old_end}任职，{start}在{site}任职。"
+                        f"本次仍按{supplied}口径评估。{f' {origin}' if origin else ''}", ""]
+            return [f"**现任单位线索** 官方资料列出的现任单位为{site}。与输入记录的历史关系仍待核实。"
+                    f"本次沿用{supplied}。{f' {origin}' if origin else ''}", ""]
+        if diagnosed:
+            origin = _named_document_link(diagnosed[0]) if include_source else ""
+            return ["**任职待核** 已回读同名官方资料，当前单位或任职时段仍待核实。"
+                    f"本次沿用输入单位。{f' {origin}' if origin else ''}", ""]
+        return ["**任职待核** 检索命中同名官方资料，待回读核对输入单位及任职时段。"
+                "本次沿用输入单位。", ""]
+
     def overview(self, keys, *, summary=False):
         lines = []
         for key in keys:
@@ -476,6 +621,7 @@ class _ReaderReport:
             else:
                 decision = "现阶段建议保留为待评估对象。下一轮先确认实际执行单位与具体科研、研发或检测任务，再评估建设和采购条件。"
             lines.extend([f"**评估意见** {decision}", ""])
+            lines.extend(self.affiliation_scope_lines(key))
             if association:
                 lines.extend([f"**对象依据** {self.finding(association[0], lead=True)}", ""])
             if plans or funding:
@@ -484,6 +630,8 @@ class _ReaderReport:
                 lines.extend([f"**{label}** {basis}", ""])
             if not summary and demands:
                 lines.extend([f"**需求依据** {self.finding(demands[0])}", ""])
+            if summary:
+                lines.extend(self.q_card_coverage_lines(key))
         if len(keys) < len(self.order):
             lines.append("其他评估对象及其跟进意见见[详细报告](report.md)。" if summary else "其他评估对象的依据和行动建议见报告正文。")
         return lines or ["没有形成客户评估。"]
@@ -550,7 +698,10 @@ class _ReaderReport:
             lines.extend(["学术方向按学者、所在团队和实际实验执行方确定归属。团队资料用于核对身份，论文方法和作者贡献用于识别实验分工，课题组或实验平台的运行记录用于评估持续工作量。", ""])
         if Track.INDUSTRY in self.tracks:
             lines.extend(["产业方向按法人、实施基地和具体项目核对。年报用于确认主营业务和经营规模，项目及采购文件用于核实执行单位、建设标的和投入安排，检测或放行记录用于评估实际工作负荷。", ""])
-        lines.append("评估依次考察执行主体、建设意愿和可验证需求。试点建议由同一执行单位和项目下的工序记录、实施权限及验收条件共同支撑。")
+        lines.extend(["评估依次考察执行主体、建设意愿和可验证需求。试点建议由同一执行单位和项目下的工序记录、实施权限及验收条件共同支撑。", ""])
+        for key in self.order:
+            if coverage := self.q_card_coverage_lines(key, detailed=True):
+                lines.extend([*self.heading(key), *coverage])
         return lines
 
     def paper_leads(self, keys):
@@ -1027,10 +1178,12 @@ class _ReaderReport:
                 lines.append(f"- 核对{name}（{unit}）的完整姓名与单位后再评估。")
         return lines or ["待取得可核对的对象资料后安排跟进。"]
 
-def render_reader_report(*, run, config, views, track=None, kind="report", traceable=None, read_document=None):
+def render_reader_report(*, run, config, views, track=None, kind="report", traceable=None,
+                         read_document=None, read_affiliation_document=None):
     """Render either the decision brief or the fuller customer analysis."""
     track = Track(track) if track else None
-    report = _ReaderReport(run, config, views, track, traceable, read_document)
+    report = _ReaderReport(run, config, views, track, traceable, read_document,
+                           read_affiliation_document=read_affiliation_document)
     subject = report.label(report.order[0]) if len(report.order) == 1 else ""
     suffix = "简洁版" if kind == "summary" else "详细版"
     title = f"{subject}｜自主实验室客户评估（{suffix}）" if subject else f"自主实验室客户评估（{suffix}）"

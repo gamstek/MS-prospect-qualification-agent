@@ -8,8 +8,15 @@ __pycache__/
 !.chainlit/translations/zh-CN.json
 .acl-recovery/
 runs/
+/run/
 .pytest_cache/
 .DS_Store
 .env
 .env.local
 .env.*.local
+
+# 本地名单、临时核验和设备手册
+/.tmp-test/
+/dataset/
+/docs/「国仪量子」产品全册20260424.pdf
+/「国仪量子」产品全册20260424.pdf

@@ -18,6 +18,7 @@ from ..domain import (
     OpportunityScore, QueryTask, Run, ToolObservation,
 )
 from .. import util
+from .evidence_recovery import prior_original_reads
 from .retry_policy import build_card_states
 from .research_review import comparison_followups, research_review
 
@@ -59,12 +60,23 @@ class PlanningContext:
     research_review: tuple[dict, ...] = ()
     pending_originals: tuple[dict, ...] = ()
     comparison_followups: tuple[dict, ...] = ()
+    evidence_review: str = ""
+    original_reads: tuple[dict, ...] = ()
+    unread_passages: tuple[dict, ...] = ()
+    action_feedback: tuple[dict, ...] = ()
+    current_scored_claim_ids: tuple[str, ...] = ()
+    current_dimension_anchors: Mapping[str, int | None] = field(default_factory=dict)
 
     def card_ids(self) -> list[str]:
         return [c.card_id for c in self.available_cards]
 
     def gap_keys(self) -> list[str]:
         return [g.judgment_key or g.reason_code for g in self.gaps]
+
+    @property
+    def has_supplied_academic_target(self) -> bool:
+        return (self.opportunity.track.value == "academic" and self.entity.identity_status != "ambiguous"
+                and bool(self.entity.canonical_name and self.entity.primary_unit))
 
     def evidence_refs(self) -> tuple[str, ...]:
         claims = tuple(dict.fromkeys(claim.claim_id for claim in self.claims if claim.status is ClaimStatus.ACCEPTED))[-4:]
@@ -88,6 +100,9 @@ class ReadingContext:
     claims: tuple[Claim, ...] = ()
     already_seen: frozenset[str] = frozenset()
     question: str = ""
+    paper_questions: tuple[tuple[str, str], ...] = ()
+    requested_passages: tuple[str, ...] = ()
+    preferred_passages: tuple[str, ...] = ()
 
     def doc_for_item(self, item: ObservationItem) -> DocumentVersion | None:
         explicit = item.raw.get("document_id") if isinstance(item.raw, dict) else None
@@ -178,6 +193,7 @@ def build_planning_context(
         research_review=tuple(research_review(gaps, claims, document_map, tasks, observations)),
         pending_originals=tuple(pending_originals),
         comparison_followups=tuple(comparison_followups(tasks, observations, claims, document_map)),
+        original_reads=prior_original_reads(observations, tasks, document_map, claims, config.policy),
         card_states=tuple(build_card_states(
             tasks, observations,
             original_ids={doc.document_id for doc in documents
@@ -190,6 +206,9 @@ def build_reading_context(
     *, run: Run, opportunity: Opportunity, entity: Entity,
     observation: ToolObservation, documents: Mapping[str, DocumentVersion],
     texts: Mapping[str, str], claims: Sequence[Claim], question: str = "",
+    paper_questions: tuple[tuple[str, str], ...] = (),
+    requested_passages: tuple[str, ...] = (),
+    preferred_passages: tuple[str, ...] = (),
 ) -> ReadingContext:
     seen = frozenset(
         f"{c.judgment_key}|{c.document_id}|{c.quote}" for c in claims
@@ -197,7 +216,9 @@ def build_reading_context(
     return ReadingContext(
         run=run, opportunity=opportunity, entity=entity, observation=observation,
         items=tuple(observation.items), documents=documents, texts=texts,
-        claims=tuple(claims), already_seen=seen, question=question,
+        claims=tuple(claims), already_seen=seen, question=question, paper_questions=paper_questions,
+        requested_passages=requested_passages,
+        preferred_passages=preferred_passages,
     )
 
 
@@ -213,6 +234,7 @@ def context_summary(ctx: PlanningContext) -> dict[str, Any]:
         "card_state": [state for state in ctx.card_states if state.get("retry")],
         "budget": ctx.budget.to_dict(),
         "claims_accepted": sum(1 for c in ctx.claims if c.status.value == "accepted"),
+        "subject_given": ctx.has_supplied_academic_target,
         "documents": len(ctx.documents),
         "observations": len(ctx.observations),
     }
@@ -234,7 +256,6 @@ def score_summary(score: OpportunityScore | None) -> dict[str, Any]:
         return {}
     return {
         "s": score.s, "l": score.l, "u": score.u, "coverage": score.coverage,
-        "confidence": score.confidence.value if score.confidence else None,
         "tier": score.tier.value if score.tier else None,
         "dimensions": {
             key: {"anchor": dim.anchor, "claims": list(dim.claim_ids)}

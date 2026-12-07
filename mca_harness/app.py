@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
@@ -277,8 +278,7 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
         low_publicity_quota=int(thresholds.low_publicity_quota),
         seed=run.seed,
     )
-    # ingest each file without sampling; the batch applies one global 100/20/4
-    # decision across both tracks (V2 §1: "首查 20 个" is a batch budget).
+    # Ingest each file without sampling, then apply one batch-wide plan across both tracks.
     ingest_sampling = ingest_mod.SamplingConfig(
         enabled=False, threshold=sampling.threshold, first_check=sampling.first_check,
         low_publicity_quota=sampling.low_publicity_quota, seed=sampling.seed)
@@ -355,7 +355,8 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
         "low_publicity_sampled": plan.low_publicity_sampled,
         "threshold": sampling.threshold, "first_check": sampling.first_check,
         "low_publicity_quota": sampling.low_publicity_quota, "seed": sampling.seed,
-        "scope": "batch（跨轨统一 100/20/4）",
+        "scope": (f"batch（跨轨统一 {sampling.threshold}/{sampling.first_check}/"
+                  f"{sampling.low_publicity_quota}）"),
     }
     receipt["sampling_note"] = plan.note
     store.save_receipt(run_id, receipt)
@@ -698,8 +699,19 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
         with tempfile.TemporaryDirectory(prefix=".mca-reports-", dir=Path(run_dir)) as tmp:
             staging = Path(tmp) / "rendered"
             staging.mkdir()
-            manifest = _render_report_files(config, store, run, staging, reports_dir, strict=strict,
-                                            cancel_token=cancel_token)
+            try:
+                manifest = _render_report_files(config, store, run, staging, reports_dir, strict=strict,
+                                                cancel_token=cancel_token)
+            except McaError as error:
+                if error.detail.pop("brief_ready", False) and not (reports_dir / "manifest.json").is_file():
+                    if cancel_token is not None:
+                        cancel_token.check()
+                    with suppress(OSError):
+                        _publish_report_files(
+                            staging, reports_dir, cancel_token=cancel_token, brief_only=True,
+                        )
+                        error.detail["summary_file"] = str(reports_dir / "summary.md")
+                raise
             if cancel_token is not None:
                 cancel_token.check()
             _publish_report_files(staging, reports_dir, cancel_token=cancel_token)
@@ -729,15 +741,27 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
                         now=manifest["generated_at"])
         return {"run_id": run.run_id, "reports_dir": str(reports_dir), "files": manifest["files"],
                 "snapshot_id": manifest["snapshot_id"], "manifest": manifest}
+    except McaError as error:
+        with suppress(Exception):
+            store.log_event(run.run_id, "reporting", "reports_failed", {
+                "phase": error.detail.get("phase") or ("report_service" if isinstance(error, ConfigError) else "reporting"),
+                "error_code": error.code,
+                "http_status": error.detail.get("http_status"),
+                "topics": error.detail.get("topics", []),
+                "summary_published": bool(error.detail.get("summary_file")),
+            }, now=_now())
+        raise
     finally:
         store.close()
 
 
-def _publish_report_files(staging: Path, reports_dir: Path, *,
-                          cancel_token: CancellationToken | None = None) -> None:
-    files = sorted(path for path in staging.rglob("*") if path.is_file())
-    manifest = staging / "manifest.json"
-    files.remove(manifest)
+def _publish_report_files(
+    staging: Path, reports_dir: Path, *, cancel_token: CancellationToken | None = None,
+    brief_only: bool = False,
+) -> None:
+    marker = staging / ("summary.md" if brief_only else "manifest.json")
+    artifacts = staging.glob("q-radar-*.png") if brief_only else staging.rglob("*")
+    files = sorted(path for path in artifacts if path.is_file() and path != marker)
     replaced: list[tuple[Path, Path | None]] = []
     retired: list[tuple[Path, Path]] = []
     try:
@@ -756,7 +780,9 @@ def _publish_report_files(staging: Path, reports_dir: Path, *,
             source.replace(target)
             replaced.append((target, backup))
 
-        legacy_names = ("academic_report.md", "industry_report.md", "analysis.md")
+        legacy_names = (
+            () if brief_only else ("academic_report.md", "industry_report.md", "analysis.md")
+        )
         reports_path = reports_dir.resolve()
         run_path = reports_dir.parent.resolve()
         archive = run_path / ".mca-report-history" / staging.parent.name
@@ -771,7 +797,10 @@ def _publish_report_files(staging: Path, reports_dir: Path, *,
             source.replace(archived)
             retired.append((source, archived))
 
-        manifest.replace(reports_dir / manifest.name)
+        util.ensure_dir(reports_dir)
+        if not replaced and cancel_token is not None:
+            cancel_token.check()
+        marker.replace(reports_dir / marker.name)
     except OSError:
         for original, archived in reversed(retired):
             archived.replace(original)
@@ -812,7 +841,7 @@ def _frozen_publication_views(config: Config, store: Store, run: Run) -> tuple[S
     digest = snapshot.payload.get(f"view_digest_v{digest_version}")
     if digest and digest != store.frozen_view_digest(run_id, version=digest_version):
         raise ContractError("批次业务记录在冻结后发生变化，报告不可发布；请重新冻结受影响机会")
-    views["scores"] = {score.opportunity_id: score for score in frozen_scores}
+    views["scores"] = {score.opportunity_id: score for score in sorted(frozen_scores, key=lambda row: row.computed_at or "")}
     return snapshot, views
 
 
@@ -822,7 +851,7 @@ def _publication_evidence(config: Config, store: Store, views: Mapping[str, Any]
     from .reporting import publish as publish_mod
 
     issues = report_mod.traceability_check(
-        scores=views["scores"], claims=views["claims"], documents=views["documents"], config=config)
+        scores=views["scores"], claims=views["claims"], documents=views["documents"], config=config, cutoff=cutoff)
     original_issues, traceable = publish_mod.check_original_evidence(
         views["claims"], views["documents"], read_text=store.get_verified_document_text,
         min_quote=int(config.thresholds.get("report.min_quote_chars", 8)), cutoff=cutoff)
@@ -835,27 +864,48 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         raise PolicyDenied("本批 policy.permissions.report_publish=false，禁止发布报告",
                            detail={"reason_code": "P_REPORT_PUBLISH_DENIED"})
     run_id = run.run_id
-    snapshot, views = _frozen_publication_views(config, store, run)
-    from .reporting.reader import render_reader_report
-    from .reporting.narrative import zhipu_report_writer
+    try:
+        snapshot, views = _frozen_publication_views(config, store, run)
+    except ContractError as error:
+        error.detail.setdefault("phase", "report_evidence")
+        raise
+    from .reporting import publish as publish_mod
     from .reporting import workbook as workbook_mod
+    from .reporting.narrative import zhipu_report_writer
+    from .reporting.q_radar import insert_report_intro, stage_q_card_radars
+    from .reporting.reader import render_reader_report
 
     issues, traceable = _publication_evidence(config, store, views, cutoff=run.cutoff_date)
     if issues and strict:
         raise ContractError("报告可追溯性检查未通过：" + "; ".join(issues[:5]),
-                            detail={"issues": issues[:20]})
+                            detail={"phase": "report_evidence", "issues": issues[:20]})
 
     generated_at = _now()
-    paths: dict[str, str] = {}
-    summary = render_reader_report(run=run, config=config, views=views, kind="summary", traceable=traceable)
+    radar_charts, images = stage_q_card_radars(
+        staging, run, config, views, snapshot_id=snapshot.snapshot_id, traceable=traceable,
+    )
+    paths = {key: str(path) for key, path in images.items()}
+    summary = render_reader_report(
+        run=run, config=config, views=views, kind="summary", traceable=traceable,
+        read_affiliation_document=store.get_verified_document_text,
+    )
+    summary = insert_report_intro(summary, radar_charts[:5])
+    source_urls = {document.url for document in views["documents"].values()}
+    source_urls.update(item.url for observation in views["observations"] for item in observation.items)
+    summary_validation = publish_mod.validate_summary_text(summary, source_urls=source_urls, reader_format=True)
     summary_path = staging / "summary.md"
     util.write_text(summary_path, summary)
     paths["summary"] = str(summary_path)
 
-    with zhipu_report_writer(config, cancel_token) as writer:
-        comprehensive = writer.render(run, config, views, traceable=traceable,
-                                      read_document=store.get_verified_document_text)
-        generation = {"provider": "zhipu", "model": writer.model, "calls": writer.calls}
+    try:
+        with zhipu_report_writer(config, cancel_token) as writer:
+            comprehensive = writer.render(run, config, views, traceable=traceable,
+                                          read_document=store.get_verified_document_text)
+            generation = {"provider": "zhipu", "model": writer.model, "calls": writer.calls}
+    except McaError as error:
+        error.detail["brief_ready"] = not issues and summary_validation.get("ok") is True
+        raise
+    comprehensive = insert_report_intro(comprehensive, radar_charts)
     comprehensive_path = staging / "report.md"
     util.write_text(comprehensive_path, comprehensive)
     paths["report"] = str(comprehensive_path)
@@ -870,12 +920,7 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
 
     # publication gate: reports must be structurally valid and only cite
     # evidence that exists in the frozen ledger
-    from .reporting import publish as publish_mod
-    validation: dict[str, dict] = {}
-    source_urls = {document.url for document in views["documents"].values()}
-    source_urls.update(item.url for observation in views["observations"] for item in observation.items)
-    validation["summary"] = publish_mod.validate_summary_text(
-        summary, source_urls=source_urls, reader_format=True)
+    validation: dict[str, dict] = {"summary": summary_validation}
     validation["comprehensive"] = publish_mod.validate_comprehensive_text(
         comprehensive, source_urls=source_urls, reader_format=True)
     validation_errors = [f"{name}: {error}"
@@ -884,7 +929,7 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
                          for error in result.get("errors") or ["校验未通过"]]
     if validation_errors and strict:
         raise ContractError("报告发布校验未通过：" + "; ".join(validation_errors[:8]),
-                            detail={"validation": validation})
+                            detail={"phase": "report_publication", "validation": validation})
 
     # machine-readable journal (audit rows, no rewriting of evidence)
     journal_rows = store.list_event_rows(run_id)

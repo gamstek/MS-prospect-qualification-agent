@@ -2,7 +2,7 @@
 
 `config/` 是材料领域潜在商业客户发掘 Agent 的版本化规则目录。它把 [V2 业务方案](../材料领域潜在商业客户发掘%20Agent%20设计方案%20V2.md) 和 [Harness 技术设计](../材料客户发掘%20Agent%20与%20Harness%20技术设计.md) 中的检索、核验、评分和报告要求转成程序可读取的配置。
 
-项目的 [`dataset/`](../dataset/) 提供待研究的学者和企业名单，[`runs/`](../runs/) 保存各批次的证据、评分、审计和报告，[`audit/`](../audit/) 保存人才名单复核用的导出、缓存与核验结果。模型地址、模型名和 API 密钥通过 [`.env` 或环境变量](../README.md#11-llm智谱openai-compatible配置) 提供。
+将待研究的学者和企业名单放入本地 `dataset/`。运行产物写入本地 `runs/`，人才名单复核的导出和缓存放在本地 `audit/`。模型地址、模型名和 API 密钥通过 [`.env` 或环境变量](../README.md#11-llm智谱openai-compatible配置) 提供。
 
 ## 配置文件
 
@@ -13,21 +13,25 @@
 | [`cards/cards.v1.json`](cards/cards.v1.json) | 30 张 `Qxx` 检索作业卡。每张卡定义适用轨道、来源编号、中英文查询模板、应摘录的事实、易误判项和判断键。`source_queries` 为指定来源提供更贴合该来源的检索词。 |
 | [`sources/sources.v1.json`](sources/sources.v1.json) | 36 条 `Sxx` 来源声明。登记入口、连接器、访问方式、读取层级、可用字段和启用状态。例如 `S03` 为 OpenAlex，`S04` 为 Crossref，`S33` 为高校官方师资与项目目录。请求和解析由 [连接器](../mca_harness/tools/__init__.py) 实现。 |
 | [`rubric.v1.json`](rubric.v1.json) | 登记方向、痛点、购买力、自动化、意愿、集成、合规七个维度，以及两轨权重、事实类别、判断键和各维度的 0–5 分锚点。缺维时保留分数区间，正式总分留空。 |
-| [`thresholds.v1.json`](thresholds.v1.json) | 管时间窗、资格、置信度、抽样、请求与模型调用预算、上下文和停止条件。当前一般证据窗口为 36 个月，科研项目窗口为 60 个月，产业营收资格门槛为 5 亿元。70 和 40 是分档的分数阈值，分档还检查资格、置信度及机会窗口。 |
+| [`thresholds.v1.json`](thresholds.v1.json) | 管时间窗、资格、抽样、请求与模型调用预算、上下文和停止条件。当前一般证据窗口为 36 个月，科研项目窗口为 60 个月，产业营收资格门槛为 5 亿元。70 和 40 是分档的分数阈值，分档还检查资格及机会窗口。 |
 | [`policy.v1.json`](policy.v1.json) | 管工具和域名白名单、权限、数据分类、个人信息、留存及审计字段。当前允许公开检索、候选事实提交和报告生成，外联、报价、设备控制和 CRM 写回关闭。运行审计写入批次的 `ledger.sqlite`。 |
 | [`scenarios.v1.json`](scenarios.v1.json) | 7 个材料场景，登记初核问题、一期方案参考、改选条件和关联卡。当前 [报告第 6 节](../mca_harness/reporting/report.py#L1908) 会按材料方向引用场景建议及补证卡号。 |
 | [`device_table/ciqtek_v2026_04.json`](device_table/ciqtek_v2026_04.json) | 从国仪量子 2026 年 4 月产品册整理的 44 条设备记录，用于试点匹配与集成评估。表中保留出处和已披露能力。集成 4 分要核对双方接口及设备行，5 分还需联合验证记录。 |
 | [`report_map.v1.json`](report_map.v1.json) | 定义 Markdown 报告的八节结构、字段和空值提示，以及 Excel 的七张表和列。报告程序据此呈现检索、证据、评分、排序和补证结果。 |
 
+`time_windows.allow_undated_evidence` 当前为 `true`。未标公开日的材料继续核对主体、引文和事实，可用于原件直接支持的判断。正式征集仍有效、采购窗口或当前专项预算等需要明确时点的判断，保留原文作为背景并标注待核。
+
+`budgets.requests_per_opportunity` 当前允许每个机会最多 150 次实际检索与回读请求，`budgets.requests_per_run` 允许整批最多 3,600 次，`budgets.model_calls_per_opportunity` 单独限制每个机会的研究模型调用，当前为 120 次。`batch.large_batch_threshold` 的 150 指名单对象数，超过该数量时进入首轮抽样。 [预算与抽样配置](thresholds.v1.json)
+
 ## 身份卡和来源标记怎样配合
 
 以学术轨的一条名单为例，导入后先生成包含规范姓名、单位和身份状态的对象记录。手册将 `Q01` 放入首轮候选，卡上登记了 `S33` 高校官方目录、`S01` ORCID、`S02` ROR 和 `S29` 博查。找到原件后，核验器检查姓名、任职关系和引文。核实的身份事实可使用 `DIR-IDENTITY` 判断键，归入 `direction.identity`，用于资格判定。材料方向得分由实际方法、实验或任务类证据支撑。 [身份卡](cards/cards.v1.json#L5) · [判断键](rubric.v1.json#L399) · [资格判定](../mca_harness/decision/scoring.py#L458)
 
-`source_id` 记录渠道，`access_level` 记录实际读取层级，`source_family` 等字段用于识别同一原件及其衍生记录。比如同一篇论文经 OpenAlex 和 Crossref 各命中一次，仍只形成一份独立来源。当前规则下，索引和元数据最多支撑 2 分锚点，摘要最多支撑 3 分锚点。高置信要求独立原始来源对同一判断交叉支持。 [读取层级](thresholds.v1.json#L17) · [同源判定](../mca_harness/evidence/independence.py#L115)
+`source_id` 记录渠道，`access_level` 记录实际读取层级，`source_family` 等字段用于识别同一原件及其衍生记录。比如同一篇论文经 OpenAlex 和 Crossref 各命中一次，仍只形成一份独立来源。当前规则下，索引和元数据最多支撑 2 分锚点，摘要最多支撑 3 分锚点。定位得到的单份原件可以支持其直接证明的事实。 [读取层级](thresholds.v1.json#L16) · [同源判定](../mca_harness/evidence/independence.py)
 
 `S33` 按姓名和单位发现高校的公开师资、项目和实验室页面。`S08` 按单位和设备词发现校方共享平台，再沿公开目录链接或站内检索入口读取设备登记。两路先核对官网归属，再回读具体原件。 [来源与读取方式](../docs/DATA_SOURCES.md)
 
-Q03、Q06、Q10、Q12、Q13 和 Q24 扩展了原件入口。这些卡的候选原件按优先级安排回读，优先覆盖不同来源，阅读时带上发起检索的卡片问题。Q27 核专项立项与改造，Q28 核实际运行基线，Q29 核客户现场对接条件，Q30 核使用与试点决策职责。四张新卡均列入两轨的定向补查候选，按证据缺口和剩余预算发卡。 [Q 卡与 S 来源映射](../docs/DATA_SOURCES.md)
+Q03、Q06、Q10、Q12、Q13 和 Q24 扩展了原件入口。这些卡的候选原件按优先级安排回读，阅读时带上检索卡的问题。Q27 核专项立项与改造，Q28 核实际运行基线，Q29 核客户现场对接条件，Q30 核使用与试点决策职责。开启 `budgets.complete_q_coverage` 时，单对象主机会按手册顺序安排首次核验，并从逐卡回执查看支持证据、来源受限和待核前置条件。 [Q 卡与 S 来源映射](../docs/DATA_SOURCES.md)
 
 ## 批次快照和修改检查
 

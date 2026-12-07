@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from mca_harness.errors import InputError
+from mca_harness.errors import ConfigError, InputError
 
 
 def message(content, elements=()):
@@ -53,6 +54,38 @@ class FrozenComparisonChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.text.splitlines()[1].split("\t")[:2],
                          ["苏良碧", "中国科学院上海硅酸盐研究所"])
         self.assertTrue(offline)
+
+    async def test_live_browser_uses_model_fields_before_research_and_history_naming(self):
+        self._replace_chat(profile="live")
+        settings = self.ui.LlmConfig("http://127.0.0.1:1/v1", "", "fixture")
+        response = {"targets": [{"index": 1, "name": "单智伟", "unit": "西安交通大学"}]}
+        with (patch.object(self.ui.LlmConfig, "from_env", return_value=settings),
+              patch.object(self.ui.LlmPlanner, "_chat", return_value=response) as chat,
+              patch.object(self.ui, "_show_run", new_callable=AsyncMock) as show_run):
+            await self.ui.research(message("单智伟 西安交通大学"))
+        chat.assert_called_once()
+        self.assertEqual(json.loads(chat.call_args.args[1]), [{"index": 1, "input": "单智伟 西安交通大学"}])
+        request, offline, _ = show_run.await_args.args
+        self.assertFalse(offline)
+        self.assertEqual(request.name, "单智伟")
+        self.assertEqual(request.text.splitlines()[1], "单智伟\t西安交通大学")
+
+    async def test_report_rate_limit_is_shown_after_the_saved_research(self):
+        steps, messages = self._replace_chat(profile="offline")
+        failure = ConfigError("LLM HTTP/协议错误（HTTP 429），不应显示的诊断细节")
+        with (patch.object(self.ui, "get_data_layer", return_value=None),
+              patch.object(self.ui.app, "create_run", return_value={"run_dir": self.archive, "opportunities": 1}),
+              patch.object(self.ui.app, "run_batch", return_value={"status": "partial", "cancelled": False}),
+              patch.object(self.ui.app, "generate_reports", side_effect=failure),
+              self.assertLogs(self.ui.LOGGER, level="ERROR")):
+            await self.ui.research(message("测试对象 | 测试大学"))
+        parent, report = steps
+        self.assertIn("阶段结果已保存在本地账本", parent.output)
+        self.assertTrue(parent.is_error)
+        self.assertIn("报告", report.name)
+        self.assertIn("HTTP 429", report.output)
+        self.assertNotIn("诊断细节", report.output)
+        self.assertEqual(messages, [])
 
     async def test_concurrent_turn_is_rejected_before_first_browser_announcement_finishes(self):
         _, messages = self._replace_chat(profile="offline")
@@ -139,6 +172,44 @@ class FrozenComparisonChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(scholar, messages[-1].content)
             self.assertIn(company, messages[-1].content)
             self.assertIn("覆盖", messages[-1].content)
+
+    async def test_natural_general_question_and_continuation_use_the_chat_model(self):
+        from mca_harness.runtime.planner import LlmPlanner
+
+        steps, messages = self._replace_chat()
+        session = self.ui.context.session
+        history_path = self.root.parent / "chat.sqlite"
+        history = self.ui.LocalHistoryDataLayer(history_path)
+        session.user = await history.create_user(self.ui.LOCAL_USER)
+        await history.update_thread(session.thread_id, user_id=session.user.id)
+        first = "什么是实验过程溯源？"
+        captured = []
+
+        def model(_planner, _system, message, **kwargs):
+            packet = json.loads(message)
+            captured.append(packet)
+            self.assertIsNone(packet["assessment"])
+            self.assertEqual(packet["evidence"], {})
+            return {"items": [{"kind": "knowledge", "text": "记录样品从接收到处理和结果回传的全过程。",
+                               "citations": []}]}
+
+        with (patch.object(self.ui, "get_data_layer", return_value=history),
+              patch.object(self.ui.app, "create_run") as research_run,
+              patch.object(LlmPlanner, "_chat", model),
+              patch.dict(os.environ, {"MCA_LLM_BASE_URL": "http://127.0.0.1:1/v1", "MCA_LLM_API_KEY": "fake",
+                                      "MCA_LLM_MODEL": "glm-5.3-flash"})):
+            await self.ui.research(message(first))
+            self.assertIn("全过程", messages[-1].content)
+            self.assertEqual(steps[-1].name, "回答问题")
+            await history.create_step({
+                "id": "saved-model-answer", "threadId": session.thread_id, "type": "assistant_message",
+                "output": messages[-1].content, "metadata": messages[-1].metadata,
+            })
+            await self.ui.research(message("那怎么做？"))
+            self.assertEqual(captured[1]["history"][0]["question"], first)
+            self.assertIn("结果回传", captured[1]["history"][0]["answer"])
+            research_run.assert_not_called()
+        self.assertEqual(await history.list_thread_research_run_ids(session.thread_id, session.user.id), [])
 
     async def test_chat_streams_engine_steps_then_publishes_real_artifacts(self):
         first_step_sent = threading.Event()

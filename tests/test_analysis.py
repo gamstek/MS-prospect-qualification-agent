@@ -34,7 +34,6 @@ from mca_harness.domain import (  # noqa: E402
     AccessLevel,
     Claim,
     ClaimStatus,
-    Confidence,
     Conflict,
     Dimension,
     DimensionScore,
@@ -145,7 +144,6 @@ def _make_claim(claim_id: str, opportunity: Opportunity, entity: Entity,
         claim_scope="unit",
         applicable_unit=entity.primary_unit or entity.canonical_name,
         fact_class=f"{dimension.value}.test_fact",
-        confidence=Confidence.MEDIUM,
         status=status,
         reason_code="OK_ACCEPTED" if accepted else "R_QUOTE_NOT_FOUND",
         validated_anchor=3 if accepted else None,
@@ -179,7 +177,7 @@ def _fixture_evidence_digest(claims: list[Claim]) -> str:
 
 
 def _make_score(opportunity: Opportunity, claim_ids_by_dimension: dict[str, tuple[str, ...]],
-                *, tier: Tier, rank: int, confidence: Confidence,
+                *, tier: Tier, rank: int,
                 evidence_digest: str, config: _StubConfig, anchor: int = 3,
                 qualification: dict | None = None) -> OpportunityScore:
     weights = config.rubric.weights[opportunity.track.value]
@@ -191,7 +189,6 @@ def _make_score(opportunity: Opportunity, claim_ids_by_dimension: dict[str, tupl
             anchor=anchor,
             claim_ids=tuple(claim_ids_by_dimension[dimension.value]),
             fact_classes=(f"{dimension.value}.test_fact",),
-            confidence=confidence,
         )
         total += weights[dimension.value] * anchor / 5
     return OpportunityScore(
@@ -204,7 +201,6 @@ def _make_score(opportunity: Opportunity, claim_ids_by_dimension: dict[str, tupl
         l=total,
         u=total,
         coverage=1.0,
-        confidence=confidence,
         complete=True,
         tier=tier,
         rank=rank,
@@ -214,7 +210,7 @@ def _make_score(opportunity: Opportunity, claim_ids_by_dimension: dict[str, tupl
         window_status=opportunity.window_status.value,
         evidence_digest=evidence_digest,
         config_digest=config.digest,
-        ordering={"total": total, "confidence_rank": confidence.rank},
+        ordering={"total": total},
         computed_at="2026-11-25T00:00:00",
     )
 
@@ -309,11 +305,11 @@ def build_view() -> dict:
         [claim for claim in claims if claim.opportunity_id == industry_opp.opportunity_id])
     academic_score = _make_score(
         academic_opp, academic_claim_ids, tier=Tier.VERIFY, rank=2,
-        confidence=Confidence.MEDIUM, evidence_digest=academic_digest, config=config,
+        evidence_digest=academic_digest, config=config,
         qualification={"status": "pending", "reasons": ["营收/项目经费待核"]})
     industry_score = _make_score(
         industry_opp, industry_claim_ids, tier=Tier.PRIORITY, rank=1,
-        confidence=Confidence.HIGH, evidence_digest=industry_digest, config=config)
+        evidence_digest=industry_digest, config=config)
     gaps = [
         Gap(gap_id="G-ACA-0001", run_id=run.run_id,
             opportunity_id=academic_opp.opportunity_id,
@@ -410,7 +406,7 @@ class BuildAnalysisTests(unittest.TestCase):
         self.assertNotIn("C-IND-0099", claim_ids)
         for record in evidence:
             self.assertEqual("accepted", record["status"])
-            self.assertEqual(12, len(record))
+            self.assertNotIn("confidence", record)
 
     def test_no_formal_score_uses_required_insufficient_wording(self) -> None:
         view = copy.deepcopy(self.view)
@@ -485,7 +481,7 @@ class BuildAnalysisTests(unittest.TestCase):
             self.assertAlmostEqual(score.l, record["l"])
             self.assertAlmostEqual(score.u, record["u"])
             self.assertAlmostEqual(score.coverage, record["coverage"])
-            self.assertEqual(score.confidence.value, record["confidence"])
+            self.assertNotIn("confidence", record)
             self.assertEqual(score.tier.value, record["tier"])
             self.assertEqual(score.complete, record["complete"])
             accepted = _accepted_ids(self.view)

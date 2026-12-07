@@ -19,7 +19,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlsplit
 
 from .. import util
-from ..domain import DocType
+from ..domain import AccessLevel, DocType
 from ..errors import StoreError
 
 CLAIM_ID_RE = re.compile(r"\bC-[A-Za-z0-9][A-Za-z0-9-]{2,}\b")
@@ -113,15 +113,48 @@ def inventory_observed_date(document: Any, cutoff: str | None) -> date | None:
 
 
 def evidence_date_is_traceable(claim: Any, document: Any, cutoff: str | None) -> bool:
+    from ..evidence.verifier import UNDATED_EVIDENCE, original_date_note
+
     if document is None:
         return False
     if util.parse_date(getattr(document, "publish_date", None)):
+        return True
+    if UNDATED_EVIDENCE in (getattr(claim, "reasons", ()) or ()) or original_date_note(claim):
+        return True
+    if is_traceable_profile_evidence(claim, document, cutoff):
         return True
     support = getattr(claim, "support", None)
     return (getattr(support, "value", support) == "background"
             and getattr(claim, "judgment_key", "") == "AUT-MENTION" and getattr(claim, "validated_anchor", None) is None
             and inventory_observed_date(document, cutoff) is not None
             and util.norm_text(getattr(claim, "quote", "")) == util.norm_text(f"设备名称：{document.identifiers['facility_name']}"))
+
+
+def is_traceable_profile_evidence(claim: Any, document: Any, cutoff: str | None) -> bool:
+    """Recognize profile evidence admitted for ordinary facts by the verifier."""
+    from ..evidence.academic_originals import (
+        PROFILE_SNAPSHOT, academic_snapshot_available, profile_direction_observed_day,
+    )
+
+    key = getattr(claim, "judgment_key", "")
+    support = getattr(getattr(claim, "support", None), "value", None)
+    anchor = getattr(claim, "validated_anchor", None)
+    background = support == "background" and anchor is None
+    identity = key == "DIR-IDENTITY" and support == "support" and anchor is None
+    if anchor is not None:
+        return profile_direction_observed_day(claim, document, cutoff) is not None
+    direction = key == "DIR-MENTION" and support == "support"
+    return (document is not None and getattr(document, "source_id", "") in {"S29", "S33"}
+            and getattr(document, "access_level", None) in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            and (background or identity or direction)
+            and PROFILE_SNAPSHOT in (getattr(claim, "reasons", ()) or ())
+            and academic_snapshot_available(document, cutoff))
+
+
+def profile_evidence_observed_date(claim: Any, document: Any, cutoff: str | None) -> date | None:
+    from ..evidence.academic_originals import academic_snapshot_day
+
+    return academic_snapshot_day(document, cutoff) if is_traceable_profile_evidence(claim, document, cutoff) else None
 
 
 def validate_report_text(text: str, *, claims: Sequence[Any], config: Any,

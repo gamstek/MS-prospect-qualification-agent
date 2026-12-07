@@ -6,8 +6,10 @@ from pathlib import Path
 
 from mca_harness.config import load_config
 from mca_harness.domain import AccessLevel, DocType, DocumentVersion, Entity, Opportunity, Track
+from mca_harness.evidence.academic_originals import academic_profile_has_subject
 from mca_harness.runtime.academic_seeds import (
-    academic_work_seeds, funded_research_owner, paper_funding_seeds, paper_grant_publisher, paper_instrument_topic,
+    academic_work_seeds, funded_research_owner, paper_funding_seeds, paper_grant_publisher,
+    paper_instrument_topic, profile_funding_seeds,
 )
 
 
@@ -27,6 +29,22 @@ class AcademicWorkSeedTests(unittest.TestCase):
     def seeds(self, text, *, document=None, entity=None):
         return academic_work_seeds(document or self.document, text, entity=entity or self.entity,
                                    opportunity=self.opportunity, config=self.config, cutoff="2026-11-30")
+
+    def test_personal_profile_recovers_dated_funding_after_long_menu_and_contacts(self):
+        funded = "(1) 国家自然科学基金委员会，面上项目，62518003，材料测量，2024-01 至 2027-12，在研，主持。"
+        original = "北京大学公开导航\n" * 86 + "\n".join((
+            "林晓明", "职称：教授", "邮箱：contact@example.edu.cn", "承担科研项目情况", funded,
+            "团队成员", "(2) 面上项目，62518004，另一项研究，主持。",
+        ))
+        document = replace(self.document, title="林晓明 ---- 北京大学材料学院", publish_date=None)
+        self.assertTrue(academic_profile_has_subject(document, original, self.entity))
+        grant, = profile_funding_seeds(document, original, entity=self.entity,
+                                       config=self.config, cutoff="2026-11-30")
+        self.assertEqual((grant.identifier, grant.quote), ("62518003", funded))
+        program_only = replace(document, title="研究团队 ---- 北京大学材料学院")
+        other_profile = original.replace("林晓明\n", "章礼明\n").replace("团队成员\n", "团队成员\n林晓明\n")
+        self.assertEqual(profile_funding_seeds(program_only, other_profile, entity=self.entity,
+                                               config=self.config, cutoff="2026-11-30"), ())
 
     def test_project_title_and_receiving_person_ignore_general_grant_amount(self):
         text = (

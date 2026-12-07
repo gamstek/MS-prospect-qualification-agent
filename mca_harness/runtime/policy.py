@@ -17,7 +17,9 @@ from ..domain import (
     RC, ActionName, ActionProposal, Opportunity, QueryTask, validate_action,
 )
 from ..errors import PolicyDenied
+from ..errors import StoreError
 from ..store import Store
+from .q_coverage import coverage_cards
 
 #: actions allowed per outer stage
 STAGE_ACTIONS: dict[str, set[str]] = {
@@ -28,6 +30,12 @@ STAGE_ACTIONS: dict[str, set[str]] = {
     "gap_check": {"search", "finish", "request_review"},
     "freezing": {"finish"},
 }
+
+
+def full_q_coverage(config: Config, opportunity: Opportunity) -> bool:
+    return (bool(config.thresholds.get("budgets.complete_q_coverage", False))
+            and not opportunity.parent_opportunity_id
+            and opportunity.opportunity_type == "research_task")
 
 
 @dataclass
@@ -78,9 +86,17 @@ class PolicyEnforcer:
     def budget(self, run_id: str, opportunity_id: str) -> BudgetSnapshot:
         used = self.store.budget_used(run_id, opportunity_id)
         run_used = self.store.budget_used(run_id)
+        card_limit = self.cards_limit
+        if self.config.thresholds.get("budgets.complete_q_coverage", False):
+            try:
+                opportunity = self.store.get_opportunity(opportunity_id, run_id)
+            except StoreError:
+                opportunity = None
+            if opportunity is not None and full_q_coverage(self.config, opportunity):
+                card_limit = max(card_limit, len(coverage_cards(self.config, opportunity.track)))
         return BudgetSnapshot(
             cards_used=int(used.get("cards", 0)),
-            cards_limit=self.cards_limit,
+            cards_limit=card_limit,
             rounds_used=int(used.get("rounds", 0)),
             rounds_limit=self.targeted_rounds,
             requests_used=int(used.get("requests", 0)),

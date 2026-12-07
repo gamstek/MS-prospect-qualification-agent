@@ -28,7 +28,6 @@ from mca_harness.domain import (  # noqa: E402
     BusinessWorkflow,
     Claim,
     ClaimStatus,
-    Confidence,
     Conflict,
     Dimension,
     DimensionScore,
@@ -56,7 +55,8 @@ from mca_harness.reporting import (  # noqa: E402
 )
 from mca_harness.reporting import workbook as workbook_module  # noqa: E402
 from mca_harness.reporting.comprehensive import render_comprehensive_report  # noqa: E402
-from mca_harness.reporting.publish import validate_report_text  # noqa: E402
+from mca_harness.reporting.narrative import _ReportWriter, _TOPICS  # noqa: E402
+from mca_harness.reporting.publish import validate_report_text, validate_summary_text  # noqa: E402
 from mca_harness.reporting.reader import render_reader_report  # noqa: E402
 from mca_harness.reporting.report import business_workflow_lines, business_workflow_wait_reason  # noqa: E402
 
@@ -162,7 +162,6 @@ def _make_claim(claim_id: str, opportunity: Opportunity, entity: Entity,
         claim_scope="unit",
         applicable_unit=entity.primary_unit or entity.canonical_name,
         fact_class=fact_class,
-        confidence=Confidence.MEDIUM,
         status=status,
         reason_code="OK_ACCEPTED",
         validated_anchor=3,
@@ -174,7 +173,7 @@ def _make_claim(claim_id: str, opportunity: Opportunity, entity: Entity,
 
 
 def _make_score(opportunity: Opportunity, anchor: int, claim_ids_by_dim: dict[str, tuple],
-                *, tier: Tier, rank: int, confidence: Confidence,
+                *, tier: Tier, rank: int,
                 evidence_digest: str, qualification: dict) -> OpportunityScore:
     config = _StubConfig()
     weights = config.rubric.weights[opportunity.track.value]
@@ -187,7 +186,6 @@ def _make_score(opportunity: Opportunity, anchor: int, claim_ids_by_dim: dict[st
             anchor=anchor,
             claim_ids=claim_ids,
             fact_classes=(_ACADEMIC_KEYS[dimension][1],),
-            confidence=confidence,
         )
         total += weights[dimension.value] * anchor / 5
     return OpportunityScore(
@@ -200,7 +198,6 @@ def _make_score(opportunity: Opportunity, anchor: int, claim_ids_by_dim: dict[st
         l=total,
         u=total,
         coverage=1.0,
-        confidence=confidence,
         complete=True,
         tier=tier,
         rank=rank,
@@ -210,7 +207,7 @@ def _make_score(opportunity: Opportunity, anchor: int, claim_ids_by_dim: dict[st
         window_status=opportunity.window_status.value,
         evidence_digest=evidence_digest,
         config_digest="cfg-digest-report-tests",
-        ordering={"total_desc": total, "confidence_desc": confidence.rank},
+        ordering={"total_desc": total},
         computed_at="2026-11-25T00:00:00",
     )
 
@@ -302,11 +299,11 @@ def build_view() -> dict:
         industry_claim_ids[dimension.value] = (claim_id,)
     academic_score = _make_score(
         academic_opp, _ACADEMIC_ANCHOR, academic_claim_ids, tier=Tier.VERIFY, rank=2,
-        confidence=Confidence.MEDIUM, evidence_digest="digest-academic",
+        evidence_digest="digest-academic",
         qualification={"status": "pending", "reasons": ["营收/项目经费待核"]})
     industry_score = _make_score(
         industry_opp, _INDUSTRY_ANCHOR, industry_claim_ids, tier=Tier.PRIORITY, rank=1,
-        confidence=Confidence.HIGH, evidence_digest="digest-industry",
+        evidence_digest="digest-industry",
         qualification={"status": "pass", "revenue": 120.5, "revenue_scope": "group"})
     gaps = [
         Gap(gap_id="G-ACA-0001", run_id=run.run_id, opportunity_id=academic_opp.opportunity_id,
@@ -790,6 +787,60 @@ class TrackReportTests(unittest.TestCase):
 # summary
 # --------------------------------------------------------------------------- #
 class ReaderReportTests(unittest.TestCase):
+    def test_q_card_coverage_preserves_path_order_and_distinguishes_missing_evidence(self):
+        view = build_view()
+        view["documents"] = {doc.document_id: doc for doc in view["documents"]}
+        academic, industry = view["opportunities"]
+        event = {"event_type": "q_card_coverage", "opportunity_id": academic.opportunity_id,
+                 "payload": {"total": 5, "attempted": 3, "cards": [
+                     {"card_id": "Q01", "task": "身份核验", "status": "verified",
+                      "supporting_claims": 1, "observations": 1},
+                     {"card_id": "Q04", "task": "共享仪器", "status": "no_support",
+                      "reason": "未找到该团队的上机记录", "observations": 1},
+                     {"card_id": "Q03", "task": "实验流程", "status": "unavailable",
+                      "reason": "出版方访问受限", "observations": 1},
+                     {"card_id": "Q05", "task": "经费归口", "status": "pending",
+                      "reason": "请求预算已用完", "observations": 0},
+                     {"card_id": "Q16", "task": "设备改造", "status": "not_applicable",
+                      "reason": "本机会没有已购设备", "observations": 0},
+                 ]}}
+        view["events"] = [
+            {**event, "payload": {"attempted": 0, "cards": [
+                {"card_id": "Q99", "task": "旧回执", "status": "pending"}]}},
+            {**event, "opportunity_id": industry.opportunity_id, "payload": {"attempted": 1, "cards": [
+                {"card_id": "Q09", "task": "企业财报", "status": "no_support"}]}},
+            event,
+        ]
+        kwargs = {"run": view["run"], "config": view["config"], "views": view, "track": "academic"}
+        summary = render_reader_report(**kwargs, kind="summary")
+        self.assertIn("登记 5 张，已实查 3 张，其中 1 张取得支持证据", summary)
+        self.assertNotIn("企业财报", summary)
+        source_urls = [doc.url for doc in view["documents"].values()]
+        self.assertTrue(validate_summary_text(summary, source_urls=source_urls, reader_format=True)["ok"])
+
+        detail = render_reader_report(**kwargs)
+        scope = detail.split("## 评估范围与依据", 1)[1].split("\n## ", 1)[0]
+        self.assertLess(scope.index("| Q04 |"), scope.index("| Q03 |"))
+        self.assertIn("| Q04 | 共享仪器 | 已查，未获支持证据 | 未找到该团队的上机记录 |", scope)
+        self.assertIn("| Q03 | 实验流程 | 来源受限 | 出版方访问受限 |", scope)
+        self.assertIn("| Q05 | 经费归口 | 待核验 | 请求预算已用完 |", scope)
+        self.assertIn("| Q16 | 设备改造 | 当前机会不适用 | 本机会没有已购设备 |", scope)
+        self.assertNotIn("旧回执", detail)
+        self.assertNotIn("企业财报", detail)
+
+        view["observations"] = []
+        writer = _ReportWriter(mock.Mock(), "fixture", 0, max_tokens=1024)
+        mock_draft = {topic: {"refs": [], "findings": "", "gaps": "待补原件。", "review": ""}
+                      for topic in _TOPICS}
+        with mock.patch.object(writer, "draft", return_value=mock_draft):
+            published = writer.render(view["run"], view["config"], view,
+                                      traceable=set(), read_document=lambda _: "")
+        self.assertIn("| Q03 | 实验流程 | 来源受限 | 出版方访问受限 |", published)
+        self.assertIn("| Q09 | 企业财报 | 已查，未获支持证据", published)
+
+        view.pop("events")
+        self.assertNotIn("Q 卡核验进度", render_reader_report(**kwargs))
+
     def test_detailed_report_treats_cross_source_comparison_as_a_verification_question(self):
         view = build_view()
         opportunity, entity = view["opportunities"][0], view["entities"][0]
