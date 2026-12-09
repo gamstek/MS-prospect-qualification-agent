@@ -69,7 +69,9 @@ class IndustryWorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.pilot.stage, "单环节")
         self.assertEqual(score.qualification["status"], "pending")
         self.assertEqual(type(score).from_dict(score.to_dict()).industry_workflow, workflow)
-        self.assertTrue(_rows_tiered([score], [self.entity], [self.opp], CFG, claims)[0][14].startswith("单环节｜"))
+        columns = next(sheet["columns"] for sheet in CFG.report_map["workbook"]["sheets"] if sheet["source"] == "tiered")
+        row = _rows_tiered([score], [self.entity], [self.opp], CFG, claims)[0]
+        self.assertTrue(row[columns.index("试点配置")].startswith("单环节｜"))
 
     def test_information_needs_attributable_originals_and_not_consolidated_revenue(self) -> None:
         revenue = self.claim("C-REV", "PUR-GROUP-REVENUE", "集团合并财务报表营业收入为12.5亿元人民币",

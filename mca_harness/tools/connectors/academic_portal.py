@@ -3,21 +3,31 @@
 from __future__ import annotations
 
 import re
+import ssl
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from html.parser import HTMLParser
+from urllib.error import URLError
 from urllib.parse import urldefrag, urljoin, urlsplit
 
 from ... import util
+from ...config import Policy
 from ...domain import ObsStatus
 from ..reader import decode_body, extract_document_text, looks_like_challenge
 from ..web_search import SearchAuthError, SearchError, SearchQuotaExhaustedError, is_public_result
-from .base import HttpRequest, TransportError, classify_http_status, html_headers, make_result, source_status
+from .base import (
+    HttpRequest, HttpResponse, TransportError, classify_http_status, html_headers, make_result,
+    source_status,
+)
 
 
 _ACADEMIC_SUFFIXES = (".edu.cn", ".ac.cn", ".cas.cn", ".ac.uk", ".edu.hk", ".edu.tw", ".edu.au", ".edu")
 _CAMPUS_LABEL = re.compile(r"^([^，、。；：:]{2,40}?(?:大学|科学院|研究院|研究所))(?:[\s·-]*.+)$")
 _SITE_SUFFIX = re.compile(r".{0,30}(?:网站|官网|新闻网|新闻中心|主页|学院|系|科研处|科技处|科研院|中心|实验室|"
                           r"共享(?:服务|管理)?平台|管理平台|设备平台|管理系统|师资队伍)$")
+_COPYRIGHT = re.compile(r"^\s*(?:版权所有|主办单位|网站名称)\s*[:：]?\s*")
+_ICP_SUFFIX = re.compile(r"\s+(?:[\u3400-\u9fff]{1,3}\s*)?ICP\s*(?:备|证)\s*\d[\d-]*号.*$", re.I)
+TLS_CERTIFICATE_UNVERIFIED = "TLS_CERTIFICATE_UNVERIFIED"
 
 
 def campus_root(url: str, policy=None) -> str:
@@ -33,6 +43,42 @@ def campus_root(url: str, policy=None) -> str:
         if host.endswith(suffix):
             return host[:-len(suffix)].rsplit(".", 1)[-1] + suffix
     return ""
+
+
+def certificate_verification_failed(error: BaseException) -> bool:
+    """Recognize a certificate error wrapped by the configured HTTP transport."""
+    current: BaseException | None = error
+    while current is not None:
+        reason = current.reason if isinstance(current, URLError) else current
+        if isinstance(reason, ssl.SSLCertVerificationError):
+            return True
+        current = current.__cause__
+    return False
+
+
+def campus_https_alias(url: str, policy: Policy | None) -> str:
+    """Return a conventional HTTPS host alias at the same campus, if allowed."""
+    try:
+        parts = urlsplit(url)
+        if parts.scheme == "http":
+            if (parts.port not in (None, 80) or parts.username or parts.password
+                    or (policy is not None and not policy.domain_allowed(url))):
+                return ""
+            parts = parts._replace(scheme="https", netloc=parts.hostname or "")
+        root = campus_root(parts.geturl(), policy)
+    except ValueError:
+        return ""
+    if not root:
+        return ""
+    host = parts.hostname or ""
+    if host.startswith("www."):
+        alias = host.removeprefix("www.")
+    elif host == root:
+        alias = f"www.{host}"
+    else:
+        return ""
+    candidate = parts._replace(netloc=alias).geturl()
+    return candidate if campus_root(candidate, policy) == root else ""
 
 
 def institution_labels(unit: str) -> tuple[str, ...]:
@@ -52,7 +98,10 @@ def publisher_matches(unit: str, title: str, original: str = "", publisher: str 
     labels = [publisher, *re.split(r"[-—–_|｜·]", title), *lines[:18], *lines[-15:]]
     names = tuple(util.norm_for_match(name).casefold() for name in institution_labels(unit))
     for value in labels:
-        label = util.norm_for_match(re.sub(r"^(?:版权所有|主办单位|网站名称)\s*[:：]?\s*", "", value)).casefold()
+        value, footer = _COPYRIGHT.subn("", util.nfkc(value), count=1)
+        if footer:
+            value = _ICP_SUFFIX.sub("", value)
+        label = util.norm_for_match(value).casefold()
         if any(label == name or (label.startswith(name) and _SITE_SUFFIX.fullmatch(label[len(name):])) for name in names):
             return True
     return False
@@ -178,13 +227,27 @@ class PortalLookup:
             return None
         allowed = lambda target: campus_root(target, self.ctx.policy) == root
         try:
-            result = self.connector.transport(HttpRequest(
-                url, method=method, body=body, headers={**html_headers(), **(headers or {})},
-                redirect_allowed=allowed, timeout=self.connector.timeout,
-                max_body_bytes=1024 * 1024))
-        except (OSError, TransportError):
-            self._problem(step, ObsStatus.DEGRADED, "高校公开页面请求失败", "DIRECTORY_UNAVAILABLE")
-            return None
+            result = self._fetch_response(url, method, body, headers, allowed)
+        except (OSError, TransportError) as exc:
+            if not certificate_verification_failed(exc):
+                self._problem(step, ObsStatus.DEGRADED, "高校公开页面请求失败", "DIRECTORY_UNAVAILABLE")
+                return None
+            self._problem(step, ObsStatus.DEGRADED, "高校公开页面 HTTPS 证书校验失败",
+                          TLS_CERTIFICATE_UNVERIFIED)
+            alternate = (campus_https_alias(url, self.ctx.policy)
+                         if method == "GET" and not body else "")
+            if not alternate:
+                return None
+            step = {"action": "read", "url": alternate, "alternate_for": url}
+            if not self._reserve(step):
+                return None
+            url = alternate
+            try:
+                result = self._fetch_response(url, method, body, headers, allowed)
+            except (OSError, TransportError):
+                self._problem(step, ObsStatus.DEGRADED, "同校 HTTPS 备用入口不可用",
+                              TLS_CERTIFICATE_UNVERIFIED)
+                return None
         status = classify_http_status(result.status)
         if status != ObsStatus.OK or not allowed(result.url or url):
             self._problem(step, status if status != ObsStatus.OK else ObsStatus.BLOCKED,
@@ -220,6 +283,14 @@ class PortalLookup:
         return PortalPage(final_url, str(page.get("title") or ""), text, html, tuple(links),
                           tuple(parser.site_labels), tuple(page.get("project_rows") or ()), tuple(fields))
 
+    def _fetch_response(self, url: str, method: str, body: bytes,
+                        headers: Mapping[str, str] | None,
+                        allowed: Callable[[str], bool]) -> HttpResponse:
+        return self.connector.transport(HttpRequest(
+            url, method=method, body=body, headers={**html_headers(), **(headers or {})},
+            redirect_allowed=allowed, timeout=self.connector.timeout, max_body_bytes=1024 * 1024,
+        ))
+
     def confirms_campus(self, page: PortalPage, unit: str, *, check_home: bool = False) -> bool:
         root = campus_root(page.url, self.ctx.policy)
         if not root:
@@ -234,7 +305,13 @@ class PortalLookup:
 
     def result(self, items=()):
         status, error, reason = (ObsStatus.OK, "", "") if items else self.issue
-        return make_result(self.connector.name, status, items=items, request=self.payload,
-                           request_count=self.requests, error=error or None, stop_reason=reason or None,
-                           per_source={self.source_id: source_status(self.source_id, status, count=len(items),
-                               error=error or None, limited=status == ObsStatus.BLOCKED)})
+        certificate_failed = any(step.get("reason") == TLS_CERTIFICATE_UNVERIFIED
+                                 for step in self.attempts)
+        if certificate_failed and status is ObsStatus.DEGRADED:
+            reason = TLS_CERTIFICATE_UNVERIFIED
+        result = make_result(self.connector.name, status, items=items, request=self.payload,
+                             request_count=self.requests, error=error or None, stop_reason=reason or None,
+                             per_source={self.source_id: source_status(self.source_id, status, count=len(items),
+                                 error=error or None, limited=status == ObsStatus.BLOCKED)})
+        result.retry_allowed = not certificate_failed
+        return result

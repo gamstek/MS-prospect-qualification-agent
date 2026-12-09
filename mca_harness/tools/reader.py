@@ -27,6 +27,7 @@ import subprocess
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from dataclasses import replace
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -1193,6 +1194,64 @@ class DocumentReader:
         )
 
     def _read_url(self, request: ReadRequest, ctx: ConnectorContext) -> ToolResult:
+        from .connectors.academic_portal import (
+            TLS_CERTIFICATE_UNVERIFIED, campus_https_alias, campus_root,
+            certificate_verification_failed,
+        )
+
+        policy = self.policy or ctx.policy
+        input_request = request
+        campus_scope = ""
+        if request.source_id in {"S29", "S33"} and request.url.startswith("http://"):
+            candidate = "https://" + request.url.removeprefix("http://")
+            if campus_scope := campus_root(candidate, policy):
+                request = replace(request, url=candidate)
+        try:
+            result = (self._fetch_url(request, ctx, campus_scope=campus_scope) if campus_scope
+                      else self._fetch_url(request, ctx))
+            if request is not input_request:
+                result.request = {**input_request.to_dict(), "discovery_routes": {request.source_id: {
+                    "provider": "official_campus_read", "steps": [
+                        {"action": "read", "url": request.url, "alternate_for": input_request.url,
+                         "status": result.status.value, "reason": result.stop_reason or "SAME_HOST_HTTPS"},
+                    ],
+                }}}
+            return result
+        except (TransportError, OSError) as exc:
+            if not certificate_verification_failed(exc):
+                raise
+            result = self._degraded(request, f"读原件 HTTPS 证书校验失败: {exc}")
+            result.stop_reason = TLS_CERTIFICATE_UNVERIFIED
+
+        alternate = campus_https_alias(request.url, policy)
+        steps = [{"action": "read", "url": request.url, "status": result.status.value,
+                  "reason": TLS_CERTIFICATE_UNVERIFIED}]
+        if alternate and (ctx.reserve_request is None or ctx.reserve_request()):
+            try:
+                alias_request = replace(request, url=alternate)
+                result = self._fetch_url(alias_request, ctx,
+                                         campus_scope=campus_root(alternate, policy))
+            except (TransportError, OSError) as exc:
+                result = self._degraded(request, f"同校 HTTPS 备用入口不可用: {exc}")
+                if certificate_verification_failed(exc):
+                    result.stop_reason = TLS_CERTIFICATE_UNVERIFIED
+            result.request_count = 2
+            steps.append({"action": "read", "url": alternate, "alternate_for": request.url,
+                          "status": result.status.value, "reason": result.stop_reason or ""})
+            if result.status is ObsStatus.DEGRADED:
+                result.stop_reason = TLS_CERTIFICATE_UNVERIFIED
+        elif alternate:
+            steps.append({"action": "read", "url": alternate, "status": ObsStatus.BLOCKED.value,
+                          "reason": "P_BUDGET_EXHAUSTED"})
+        result.retry_allowed = False
+        source_id = request.source_id or util.domain_of(request.url) or "web"
+        result.request = {**input_request.to_dict(), "discovery_routes": {
+            source_id: {"provider": "official_campus_read", "steps": steps},
+        }}
+        return result
+
+    def _fetch_url(self, request: ReadRequest, ctx: ConnectorContext, *, campus_scope: str = ""
+                   ) -> ToolResult:
         if self.offline_only or getattr(ctx, "offline_only", False):
             return blocked_result(
                 self.name, "offline_only 模式禁止读取网络原件",
@@ -1223,12 +1282,21 @@ class DocumentReader:
                         request.source_id or "url", ObsStatus.BLOCKED, limited=True,
                         error="domain not allowed")},
                 )
+        redirect_allowed = policy.domain_allowed if policy is not None else None
+        if campus_scope:
+            from .connectors.academic_portal import campus_root
+
+            redirect_policy = policy or ctx.policy
+
+            def redirect_allowed(url: str) -> bool:
+                return campus_root(url, redirect_policy) == campus_scope
+
         http_request = HttpRequest(
             url=request.url,
             headers={**html_headers(), "Accept-Encoding": "identity"},
             timeout=self.timeout,
             max_body_bytes=MAX_PUBLIC_DOCUMENT_BYTES,
-            redirect_allowed=policy.domain_allowed if policy is not None else None,
+            redirect_allowed=redirect_allowed,
         )
         response = self.transport(http_request)
         status = classify_http_status(response.status)
@@ -1236,9 +1304,9 @@ class DocumentReader:
         final_url = response.url or request.url
         location = next((value for key, value in response.headers.items()
                          if str(key).lower() == "location"), "")
-        if policy is not None and (not policy.domain_allowed(final_url) or
+        if redirect_allowed is not None and (not redirect_allowed(final_url) or
                 (300 <= response.status < 400 and location and
-                 not policy.domain_allowed(urljoin(final_url, location)))):
+                 not redirect_allowed(urljoin(final_url, location)))):
             return blocked_result(
                 self.name, "跳转后的原件域名不在白名单",
                 stop_reason="P_POLICY_DENIED", request=request.to_dict(),
@@ -1257,6 +1325,8 @@ class DocumentReader:
                                       else "ACCESS_DENIED")
             return make_result(self.name, status, per_source=per_source,
                                request=request.to_dict(), error=error)
+        if campus_scope:
+            request = replace(request, url=final_url)
         try:
             body = _public_document_body(response.body)
         except (OSError, EOFError, ValueError, zlib.error):

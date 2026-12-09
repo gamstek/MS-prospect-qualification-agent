@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
+from urllib.parse import quote, urlsplit
 
 from .. import util
 from ..domain import (
@@ -404,10 +405,21 @@ class _RestrictedRedirect(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+def _http_wire_url(url: str) -> str:
+    """Encode raw path and query characters for HTTP without re-encoding existing escapes."""
+    parts = urlsplit(url)
+    path = quote(parts.path, safe="/:@!$&'()*+,;=%")
+    query = quote(parts.query, safe="/?:@!$&'()*+,;=%[]")
+    if (path, query) == (parts.path, parts.query):
+        return url
+    return parts._replace(path=path, query=query).geturl()
+
+
 def urllib_transport(request: HttpRequest) -> HttpResponse:
     """标准库 GET 实现。HTTP 错误码作为响应返回，网络层错误抛 TransportError。"""
+    wire_url = _http_wire_url(request.url)
     req = urllib.request.Request(
-        request.url,
+        wire_url,
         data=request.body or None,
         method=request.method or "GET",
         headers=dict(request.headers),
@@ -418,11 +430,12 @@ def urllib_transport(request: HttpRequest) -> HttpResponse:
     try:
         with opener(req, timeout=float(request.timeout)) as resp:
             body = resp.read() if request.max_body_bytes is None else resp.read(request.max_body_bytes + 1)
+            final_url = getattr(resp, "geturl", lambda: wire_url)()
             return HttpResponse(
                 status=int(getattr(resp, "status", 200) or 200),
                 body=body,
                 headers={str(k).lower(): str(v) for k, v in resp.headers.items()},
-                url=getattr(resp, "geturl", lambda: request.url)(),
+                url=request.url if final_url == wire_url else final_url,
             )
     except urllib.error.HTTPError as exc:
         try:

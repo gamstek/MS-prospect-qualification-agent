@@ -30,10 +30,13 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from . import util
 from .domain import (
-    Claim, Conflict, DocumentVersion, Entity, Gap, ObservationItem, Opportunity,
-    OpportunityScore, QueryTask, Run, Snapshot, ToolObservation, WindowStatus,
+    Claim, Conflict, DocumentVersion, Entity, Gap, ObservationItem, ObsStatus, Opportunity,
+    OpportunityScore, QueryTask, RC, Run, Snapshot, TaskStatus, ToolObservation, WindowStatus,
 )
 from .errors import StoreError
+
+# Historical ledgers keep these rows for snapshot verification.
+_CURRENT_GAP_FILTER = "COALESCE(json_extract(payload, '$.reason_code'), '') != 'G_LOW_CONFIDENCE'"
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -100,6 +103,13 @@ CREATE TABLE IF NOT EXISTS observations (
   payload TEXT NOT NULL,
   PRIMARY KEY (run_id, observation_id)
 );
+CREATE TABLE IF NOT EXISTS tool_work (
+  run_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  requests INTEGER NOT NULL DEFAULT 0,
+  pending_result TEXT,
+  PRIMARY KEY (run_id, task_id)
+);
 CREATE TABLE IF NOT EXISTS documents (
   document_id TEXT PRIMARY KEY,
   run_id TEXT NOT NULL,
@@ -140,7 +150,7 @@ CREATE TABLE IF NOT EXISTS claims (
   dimension TEXT NOT NULL,
   support TEXT NOT NULL,
   status TEXT NOT NULL,
-  confidence TEXT NOT NULL,
+  confidence TEXT NOT NULL, -- legacy digest column, empty for new claims
   fact_class TEXT NOT NULL,
   created_at TEXT,
   payload TEXT NOT NULL,
@@ -248,22 +258,27 @@ def _loads(payload: str) -> dict:
 class Store:
     """Thin, explicit data-access layer.  Not thread-safe by itself: one lock."""
 
-    def __init__(self, path: str | Path, *, frozen_read_only: bool = False) -> None:
+    def __init__(self, path: str | Path, *, frozen_read_only: bool = False,
+                 read_only: bool = False) -> None:
         self.path = Path(path)
         self.base_dir = self.path.parent
         self.documents_dir = self.base_dir / "documents"
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._frozen_read_only = frozen_read_only
+        self._read_only = read_only or frozen_read_only
         self.event_bus: Any | None = None
 
     # -- lifecycle -------------------------------------------------------- #
     def connect(self) -> "Store":
         if self._conn is None:
-            if self._frozen_read_only:
-                # The archive consumer checks that no uncheckpointed WAL exists.
-                uri = self.path.resolve().as_uri() + "?mode=ro&immutable=1"
-                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+            if self._read_only:
+                uri = self.path.resolve().as_uri() + "?mode=ro"
+                if self._frozen_read_only:
+                    # The archive consumer checks that no uncheckpointed WAL exists.
+                    uri += "&immutable=1"
+                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False,
+                                             isolation_level=None)
                 self._conn.row_factory = sqlite3.Row
                 return self
             util.ensure_dir(self.base_dir)
@@ -434,21 +449,42 @@ class Store:
 
     # -- tasks ------------------------------------------------------------ #
     def add_task(self, task: QueryTask) -> None:
+        self.add_tasks((task,))
+
+    def add_tasks(self, tasks: Sequence[QueryTask], *, count_first_cards: bool = False) -> None:
+        """Persist a whole scheduled group and its first-card charges in one transaction."""
+        if not tasks:
+            return
         with self._tx() as conn:
-            conn.execute(
-                "INSERT INTO query_tasks (run_id, task_id, opportunity_id, status, tool, card_id,"
-                " idempotency_key, depends_on, created_at, payload) VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (task.run_id, task.task_id, task.opportunity_id, task.status.value, task.tool,
-                 task.card_id, task.idempotency_key, _dumps(list(task.depends_on)),
-                 task.created_at, _dumps(task.to_dict())),
-            )
+            for task in tasks:
+                if count_first_cards and task.card_id and conn.execute(
+                    "SELECT 1 FROM query_tasks WHERE run_id=? AND opportunity_id=?"
+                    " AND card_id=? LIMIT 1",
+                    (task.run_id, task.opportunity_id, task.card_id),
+                ).fetchone() is None:
+                    self._increment_budget(conn, task.run_id, task.opportunity_id, "cards", 1)
+                conn.execute(
+                    "INSERT INTO query_tasks (run_id, task_id, opportunity_id, status, tool,"
+                    " card_id, idempotency_key, depends_on, created_at, payload)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (task.run_id, task.task_id, task.opportunity_id, task.status.value, task.tool,
+                     task.card_id, task.idempotency_key, _dumps(list(task.depends_on)),
+                     task.created_at, _dumps(task.to_dict())),
+                )
 
     def update_task(self, task: QueryTask) -> None:
         with self._tx() as conn:
-            conn.execute(
-                "UPDATE query_tasks SET status=?, payload=? WHERE run_id=? AND task_id=?",
-                (task.status.value, _dumps(task.to_dict()), task.run_id, task.task_id),
-            )
+            self._update_task_row(conn, task)
+
+    @staticmethod
+    def _update_task_row(conn: sqlite3.Connection, task: QueryTask) -> bool:
+        cursor = conn.execute(
+            "UPDATE query_tasks SET status=?, payload=?"
+            " WHERE run_id=? AND task_id=? AND opportunity_id=?",
+            (task.status.value, _dumps(task.to_dict()), task.run_id, task.task_id,
+             task.opportunity_id),
+        )
+        return cursor.rowcount == 1
 
     def get_task(self, task_id: str, run_id: str | None = None) -> QueryTask:
         if run_id:
@@ -489,21 +525,126 @@ class Store:
             )
             return cur.rowcount == 1
 
+    def stage_tool_result(self, observation: ToolObservation, documents: Sequence[DocumentVersion],
+                          texts: Mapping[str, str]) -> None:
+        """Save a returned execution before the runner waits for other tools or the model."""
+        if observation.stop_reason == RC.P_DUPLICATE_TASK and observation.request_count == 0:
+            return
+        payload = _dumps({
+            "observation": observation.to_dict(),
+            "documents": [doc.to_dict() for doc in documents],
+            "texts": {key: util.redact_pii(text) for key, text in texts.items()},
+        })
+        with self._tx() as conn:
+            conn.execute(
+                "INSERT INTO tool_work (run_id, task_id, pending_result) VALUES (?,?,?)"
+                " ON CONFLICT (run_id, task_id)"
+                " DO UPDATE SET pending_result=excluded.pending_result",
+                (observation.run_id, observation.task_id, payload),
+            )
+
+    def staged_tool_result(self, run_id: str, task_id: str) -> tuple[
+            ToolObservation, tuple[DocumentVersion, ...], dict[str, str]] | None:
+        """Return the exact durable observation and originals awaiting verification."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT pending_result FROM tool_work WHERE run_id=? AND task_id=?",
+                (run_id, task_id),
+            ).fetchone()
+        if not row or row["pending_result"] is None:
+            return None
+        result = _loads(row["pending_result"])
+        return (ToolObservation.from_dict(result["observation"]),
+                tuple(DocumentVersion.from_dict(doc) for doc in result["documents"]),
+                result["texts"])
+
+    def recover_tool_work(self, run_id: str, opportunity_id: str, *,
+                          now: str) -> list[dict[str, str | int]]:
+        """Restore resumable task state under the batch lock without changing request charges."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT q.payload, d.idempotency_key AS claimed, w.requests,"
+                " w.pending_result IS NOT NULL AS staged FROM query_tasks q"
+                " LEFT JOIN dedup d ON d.run_id=q.run_id AND d.idempotency_key=q.idempotency_key"
+                " AND d.kind='tool_call' AND d.ref=q.task_id"
+                " LEFT JOIN tool_work w ON w.run_id=q.run_id AND w.task_id=q.task_id"
+                " WHERE q.run_id=? AND q.opportunity_id=?"
+                " AND (d.idempotency_key IS NOT NULL OR w.pending_result IS NOT NULL"
+                " OR q.status IN ('queued','running'))",
+                (run_id, opportunity_id),
+            ).fetchall()
+            observations = conn.execute(
+                "SELECT payload FROM observations WHERE run_id=? AND opportunity_id=?"
+                " ORDER BY rowid",
+                (run_id, opportunity_id),
+            ).fetchall()
+            completed = {}
+            for row in observations:
+                data = _loads(row["payload"])
+                if (data.get("stop_reason") != RC.P_DUPLICATE_TASK
+                        or data.get("request_count", 0) > 0):
+                    completed[data["task_id"]] = data
+            recovered: list[dict[str, str | int]] = []
+            for row in rows:
+                task = QueryTask.from_dict(_loads(row["payload"]))
+                observation = completed.get(task.task_id)
+                unfinished = task.status in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+                if observation is not None and unfinished:
+                    task.status = (TaskStatus.BLOCKED if observation["status"] == ObsStatus.BLOCKED
+                                   else TaskStatus.DONE)
+                    task.stop_reason = observation.get("stop_reason")
+                    action = "keep_completed_observation"
+                elif observation is not None:
+                    continue
+                elif row["staged"]:
+                    task.status = TaskStatus.QUEUED
+                    action = "reuse_saved_result"
+                elif row["claimed"] is not None or task.status is TaskStatus.RUNNING:
+                    conn.execute(
+                        "DELETE FROM dedup WHERE run_id=? AND idempotency_key=?"
+                        " AND kind='tool_call'",
+                        (run_id, task.idempotency_key),
+                    )
+                    task.status = TaskStatus.QUEUED
+                    action = "retry_without_saved_result"
+                else:
+                    continue
+                if task.status is TaskStatus.QUEUED:
+                    task.stop_reason = task.last_error = None
+                task.updated_at = now
+                self._update_task_row(conn, task)
+                entry: dict[str, str | int] = {"task_id": task.task_id, "action": action}
+                if row["requests"] is not None:
+                    entry["recorded_requests"] = int(row["requests"])
+                recovered.append(entry)
+        return recovered
+
     # -- observations and documents --------------------------------------- #
     def record_observation(self, observation: ToolObservation,
                            documents: Sequence[DocumentVersion] = (),
                            texts: Mapping[str, str] | None = None,
                            checkpoint: Any | None = None,
                            claims: Sequence[Claim] = (), *,
-                           inserted_claims: list[Claim] | None = None) -> int:
-        """Persist observation + originals + texts + evidence + checkpoint atomically.
+                           inserted_claims: list[Claim] | None = None,
+                           completed_task: QueryTask | None = None,
+                           finished_task: QueryTask | None = None) -> int:
+        """Commit the observation, originals, texts, claims, and checkpoint together.
 
-        Technical design §7.2 requires the observation, its evidence links and the
-        checkpoint to be committed in one transaction.  ``claims`` therefore lives
-        here (and not in a separate ``add_claim`` call after the commit).
-        Returns the number of newly inserted claims; an optional receipt is filled
-        only after the transaction commits.
+        When supplied, completed_task is the updated task for this observation.
+        It is committed with the result so a resumed dispatcher cannot see the
+        result with the task still queued. Returns the number of newly inserted
+        claims, and fills the optional claim receipt only after commit.
         """
+        if finished_task is not None:
+            if completed_task is not None:
+                raise StoreError("only one completed task may be supplied")
+            completed_task = finished_task
+        if completed_task is not None and (
+            completed_task.run_id != observation.run_id
+            or completed_task.task_id != observation.task_id
+            or completed_task.opportunity_id != observation.opportunity_id
+        ):
+            raise StoreError("completed task does not match the observation")
         texts = texts or {}
         with self._tx() as conn:
             conn.execute(
@@ -535,6 +676,14 @@ class Store:
             inserted = [claim for claim in claims if self._insert_claim(conn, claim)]
             if checkpoint is not None:
                 self._insert_checkpoint(conn, checkpoint)
+            if completed_task is not None:
+                if not self._update_task_row(conn, completed_task):
+                    raise StoreError(f"task not found: {completed_task.task_id}")
+                if observation.stop_reason != RC.P_DUPLICATE_TASK:
+                    conn.execute(
+                        "UPDATE tool_work SET pending_result=NULL WHERE run_id=? AND task_id=?",
+                        (observation.run_id, observation.task_id),
+                    )
         if inserted_claims is not None:
             inserted_claims.extend(inserted)
         return len(inserted)
@@ -657,7 +806,7 @@ class Store:
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (claim.run_id, claim.claim_id, claim.opportunity_id, claim.entity_id, claim.document_id,
                  claim.judgment_key, claim.dimension.value, claim.support.value, claim.status.value,
-                 claim.confidence.value, claim.fact_class, claim.created_at, _dumps(claim.to_dict())),
+                 "", claim.fact_class, claim.created_at, _dumps(claim.to_dict())),
             )
             return cur.rowcount > 0
         except sqlite3.IntegrityError:
@@ -692,6 +841,9 @@ class Store:
                 continue
             observation = ToolObservation.from_dict(data)
             if not observation.document_ids:
+                continue
+            if observation.actual_params.get("verification_deferred"):
+                out.append(observation)
                 continue
             placeholders = ",".join("?" for _ in observation.document_ids)
             found = self.conn.execute(
@@ -796,8 +948,8 @@ class Store:
 
     def update_claim(self, claim: Claim) -> None:
         with self._tx() as conn:
-            conn.execute("UPDATE claims SET status=?, confidence=?, payload=? WHERE run_id=? AND claim_id=?",
-                         (claim.status.value, claim.confidence.value, _dumps(claim.to_dict()),
+            conn.execute("UPDATE claims SET status=?, payload=? WHERE run_id=? AND claim_id=?",
+                         (claim.status.value, _dumps(claim.to_dict()),
                           claim.run_id, claim.claim_id))
 
     def get_claim(self, claim_id: str, run_id: str | None = None) -> Claim:
@@ -886,11 +1038,12 @@ class Store:
         params = [opportunity_id] + ([run_id] if run_id else [])
         row = self.conn.execute(
             "SELECT payload FROM scores WHERE opportunity_id=?" + run_filter +
-            " ORDER BY computed_at DESC LIMIT 1", params).fetchone()
+            " ORDER BY computed_at DESC, rowid DESC LIMIT 1", params).fetchone()
         return OpportunityScore.from_dict(_loads(row["payload"])) if row else None
 
     def list_scores(self, run_id: str) -> list[OpportunityScore]:
-        rows = self.conn.execute("SELECT payload FROM scores WHERE run_id=?", (run_id,)).fetchall()
+        rows = self.conn.execute(
+            "SELECT payload FROM scores WHERE run_id=? ORDER BY computed_at, rowid", (run_id,)).fetchall()
         return [OpportunityScore.from_dict(_loads(r["payload"])) for r in rows]
 
     def save_snapshot(self, snapshot: Snapshot) -> None:
@@ -934,7 +1087,7 @@ class Store:
 
     def list_gaps(self, opportunity_id: str | None = None, run_id: str | None = None,
                   status: str | None = "open") -> list[Gap]:
-        clauses: list[str] = []
+        clauses = [_CURRENT_GAP_FILTER]
         params: list[Any] = []
         if opportunity_id:
             clauses.append("opportunity_id=?")
@@ -945,9 +1098,7 @@ class Store:
         if status:
             clauses.append("status=?")
             params.append(status)
-        sql = "SELECT payload FROM gaps"
-        if clauses:
-            sql += " WHERE " + " AND ".join(clauses)
+        sql = "SELECT payload FROM gaps WHERE " + " AND ".join(clauses)
         sql += " ORDER BY priority DESC, gap_id"
         return [Gap.from_dict(_loads(r["payload"])) for r in self.conn.execute(sql, params).fetchall()]
 
@@ -980,6 +1131,14 @@ class Store:
         """Attach an optional event bus; publish happens only after audit commit."""
         self.event_bus = bus
 
+    def get_checkpoint(self, run_id: str, checkpoint_id: str) -> dict[str, Any] | None:
+        """Read an exact checkpoint without advancing the opportunity cursor."""
+        row = self.conn.execute(
+            "SELECT payload FROM checkpoints WHERE run_id=? AND checkpoint_id=?",
+            (run_id, checkpoint_id),
+        ).fetchone()
+        return _loads(row["payload"]) if row else None
+
     def get_last_checkpoint(self, run_id: str, opportunity_id: str) -> dict | None:
         # Several stages can commit within one clock tick; keep their write order.
         row = self.conn.execute(
@@ -987,6 +1146,23 @@ class Store:
             " ORDER BY created_at DESC, rowid DESC LIMIT 1",
             (run_id, opportunity_id)).fetchone()
         return _loads(row["payload"]) if row else None
+
+    def round_execution_refs(
+        self, run_id: str, opportunity_id: str, round_index: int,
+    ) -> dict[str, list[str]]:
+        """Return committed primary collection results in their write order."""
+        rows = self.conn.execute(
+            "SELECT payload FROM checkpoints WHERE run_id=? AND opportunity_id=?"
+            " AND json_extract(payload, '$.state.round_index')=?"
+            " AND json_type(payload, '$.state.round_execution')='object'"
+            " ORDER BY rowid",
+            (run_id, opportunity_id, round_index),
+        )
+        refs: dict[str, list[str]] = {}
+        for row in rows:
+            record = _loads(row["payload"])["state"]["round_execution"]
+            refs[record["observation_id"]] = record["document_ids"]
+        return refs
 
     # -- audit ------------------------------------------------------------ #
     def log_event(self, run_id: str, stage: str, event_type: Any, payload: Mapping[str, Any],
@@ -1042,23 +1218,43 @@ class Store:
             params.append(int(limit))
         return [dict(row) for row in self.conn.execute(sql, params).fetchall()]
 
-    def list_events(self, run_id: str, limit: int | None = None) -> list[dict]:
-        sql = "SELECT payload FROM audit WHERE run_id=? ORDER BY seq"
+    def list_events(self, run_id: str, limit: int | None = None, *,
+                    opportunity_id: str | None = None, event_type: str | None = None) -> list[dict]:
+        sql = "SELECT payload FROM audit WHERE run_id=?"
         params: list[Any] = [run_id]
+        if opportunity_id is not None:
+            sql += " AND opportunity_id=?"
+            params.append(opportunity_id)
+        if event_type is not None:
+            sql += " AND event_type=?"
+            params.append(event_type)
+        sql += " ORDER BY seq"
         if limit:
             sql += " LIMIT ?"
             params.append(limit)
         return [_loads(r["payload"]) for r in self.conn.execute(sql, params).fetchall()]
 
     # -- budget / sequences ----------------------------------------------- #
-    def add_budget(self, run_id: str, scope_id: str, counter: str, amount: int = 1) -> int:
+    @staticmethod
+    def _increment_budget(conn: sqlite3.Connection, run_id: str, scope_id: str,
+                          counter: str, amount: int) -> None:
+        conn.execute(
+            "INSERT INTO budget (run_id, scope_id, counter, value) VALUES (?,?,?,?)"
+            " ON CONFLICT (run_id, scope_id, counter) DO UPDATE SET value=value+excluded.value",
+            (run_id, scope_id, counter, amount),
+        )
+
+    def add_budget(self, run_id: str, scope_id: str, counter: str, amount: int = 1, *,
+                   task_id: str = "") -> int:
         with self._tx() as conn:
-            conn.execute(
-                "INSERT INTO budget (run_id, scope_id, counter, value) VALUES (?,?,?,0)"
-                " ON CONFLICT(run_id, scope_id, counter) DO NOTHING", (run_id, scope_id, counter))
-            conn.execute(
-                "UPDATE budget SET value = value + ? WHERE run_id=? AND scope_id=? AND counter=?",
-                (int(amount), run_id, scope_id, counter))
+            self._increment_budget(conn, run_id, scope_id, counter, int(amount))
+            if task_id and counter == "requests":
+                conn.execute(
+                    "INSERT INTO tool_work (run_id, task_id, requests) VALUES (?,?,?)"
+                    " ON CONFLICT (run_id, task_id)"
+                    " DO UPDATE SET requests=requests+excluded.requests",
+                    (run_id, task_id, int(amount)),
+                )
             row = conn.execute(
                 "SELECT value FROM budget WHERE run_id=? AND scope_id=? AND counter=?",
                 (run_id, scope_id, counter)).fetchone()
@@ -1103,7 +1299,7 @@ class Store:
             "accepted_claims": one("SELECT COUNT(*) FROM claims WHERE run_id=? AND status='accepted'", run_id),
             "conflicts": one("SELECT COUNT(*) FROM conflicts WHERE run_id=?", run_id),
             "scores": one("SELECT COUNT(*) FROM scores WHERE run_id=?", run_id),
-            "gaps_open": one("SELECT COUNT(*) FROM gaps WHERE run_id=? AND status='open'", run_id),
+            "gaps_open": one(f"SELECT COUNT(*) FROM gaps WHERE run_id=? AND status='open' AND {_CURRENT_GAP_FILTER}", run_id),
             "audit_events": one("SELECT COUNT(*) FROM audit WHERE run_id=?", run_id),
         }
 
@@ -1114,15 +1310,17 @@ class Store:
         payload = []
         for row in rows:
             data = _loads(row["payload"])
-            payload.append({
+            entry = {
                 "claim_id": row["claim_id"],
                 "document_id": row["document_id"],
                 "judgment_key": row["judgment_key"],
                 "fact_class": row["fact_class"],
                 "status": row["status"],
-                "confidence": row["confidence"],
                 "quote": data.get("quote", ""),
-            })
+            }
+            if row["confidence"]:
+                entry["confidence"] = row["confidence"]
+            payload.append(entry)
         return util.digest_obj(payload)
 
     def frozen_view_digest(self, run_id: str, *, version: int = 2) -> str:

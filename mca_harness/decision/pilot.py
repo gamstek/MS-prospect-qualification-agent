@@ -6,6 +6,7 @@ import re
 from typing import Any, Sequence
 
 from .. import util
+from ..academic_papers import COOPERATIVE_PAPER_TASK_REASON
 from ..domain import Claim, ClaimStatus, Dimension, Opportunity, OpportunityScore, PilotPlan, Support, Track, WindowStatus
 
 
@@ -87,7 +88,8 @@ def build_pilot_plan(
     integration = dims.get(Dimension.INTEGRATION.value)
     compliance = dims.get(Dimension.COMPLIANCE.value)
     task = next((claim for claim in matching_claims(scoped, score, Dimension.DIRECTION)
-                 if claim.fact_class in MATERIAL_TASK_FACTS), None)
+                 if claim.fact_class in MATERIAL_TASK_FACTS
+                 and COOPERATIVE_PAPER_TASK_REASON not in claim.reasons), None)
     ids = [claim.claim_id for claim in bottlenecks if re.search(pattern, claim.quote)]
     if task is not None:
         ids.append(task.claim_id)

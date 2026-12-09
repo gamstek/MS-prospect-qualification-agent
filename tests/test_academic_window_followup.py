@@ -3,15 +3,27 @@
 from dataclasses import replace
 from unittest.mock import patch
 
-from mca_harness.domain import AccessLevel, DocType, ObservationItem, ToolObservation, WindowStatus
-from mca_harness.evidence.gap import G_WINDOW_UNKNOWN, build_gaps
+from mca_harness.domain import (
+    AccessLevel,
+    DocType,
+    ObservationItem,
+    QueryTask,
+    ToolObservation,
+    WindowStatus,
+)
 from mca_harness.errors import PolicyDenied
+from mca_harness.evidence.gap import G_WINDOW_UNKNOWN, build_gaps
+from mca_harness.evidence.procurement import academic_procurement_followup_stages
 from mca_harness.runtime.runner import ResearchRunner
-from mca_harness.tools.connectors.bocha import BochaSearchConnector, academic_work_source
+from mca_harness.tools.connectors.bocha import (
+    BochaSearchConnector,
+    academic_work_matches,
+    academic_work_source,
+)
 from mca_harness.tools.registry import ToolRegistry
 from mca_harness.tools.web_search import SearchHit
-from tests.test_acceptance import AcceptanceBase, NOW
-from tests.test_scoring import make_doc
+from tests.test_acceptance import NOW, AcceptanceBase
+from tests.test_scoring import make_claim, make_doc
 
 
 class AcademicWindowFollowupTests(AcceptanceBase):
@@ -123,10 +135,62 @@ class AcademicWindowFollowupTests(AcceptanceBase):
                         if (proof := task.params.get("evidence_followup", {})).get("kind") == "project_procurement")
         self.assertEqual(routes, [(1, "title"), (2, "team")])
 
+    def test_measured_paper_uses_verified_campus_and_excludes_unrelated_procurement(self):
+        profile = make_doc(
+            "D-combined", run_id=self.run.run_id, url=f"https://faculty.{self.host}/lin.htm",
+            title="山海大学 林秋实--中文主页--首页", publisher=f"faculty.{self.host}", source_id="S29",
+            doc_type=DocType.NEWS, access_level=AccessLevel.ARTICLE_TEXT,
+        )
+        self.read_original("combined-header", profile, "林秋实\n材料科学研究。")
+        paper = make_doc("D-method", run_id=self.run.run_id, source_id="S39", doc_type=DocType.PAPER,
+                         access_level=AccessLevel.FULL_TEXT, publish_date="2026-05-18",
+                         title="An archival title with markup")
+        quote = ("Samples were characterized using a Hitachi 7800\n"
+                 "electron microscope operated at 80 kV.")
+        self.read_original("method", paper, "Supporting information\n\n" + quote)
+        self.ledger.add_claim(make_claim(
+            "C-method", "direction.material_method_task", 3, judgment_key="DIR-PARTIAL",
+            document_id=paper.document_id, run_id=self.run.run_id, opportunity_id=self.opp.opportunity_id,
+            entity_id=self.entity.entity_id,
+        ))
+        observed = self.ledger.list_observations(self.run.run_id, self.opp.opportunity_id)
+        specs = self.runner._evidence_followup_specs(self.run, self.opp, self.entity, observed)
+        card, source, goal, query, proof, params = next(row for row in specs if row[4]["kind"] == "paper_procurement")
+        self.assertEqual((card, source, proof["quotes"]), ("Q14", "S29", [quote]))
+        self.assertIn('"山海大学" "电子显微镜"', query)
+        self.assertNotIn("林秋实", query)
+        task = QueryTask("QT-probe", self.run.run_id, self.opp.opportunity_id, card, goal,
+                         "search_records", (source,), dict(params, query=query, evidence_followup=proof))
+        scope = self.registry._plan_search(task, self.opp, self.entity).request.filters["verified_academic_work"]
+        self.assertEqual(scope["campus_roots"], [self.host])
+        self.assertTrue(academic_work_matches("山海大学透射电镜采购公告", scope))
+        self.assertFalse(academic_work_matches("山海大学实验动物中心清洗设备中标公告", scope))
+        self.assertFalse(academic_work_matches("其他大学透射电镜采购公告", scope))
+        forged = replace(task, params=dict(task.params, evidence_followup={**proof, "quotes": ["不存在的引文"]}))
+        with self.assertRaises(PolicyDenied):
+            self.registry._plan_search(forged, self.opp, self.entity)
+        self.runner._run_evidence_followups(self.run, self.opp, self.entity, 1, now=NOW, errors=[])
+        dispatched = {task.card_id: task.params["evidence_followup"]["kind"]
+                      for task in self.ledger.list_tasks(self.opp.opportunity_id, self.run.run_id)
+                      if task.tool == "search_records" and "evidence_followup" in task.params}
+        self.assertEqual(dispatched, {"Q04": "paper_instrument_topic", "Q14": "paper_procurement"})
+
+    def test_historical_campus_tender_requires_a_named_role_for_followup(self):
+        title = "山海大学全光谱成像系统公开招标公告"
+        text = "采购人：山海大学\n项目编号：SH-2024-0958\n"
+        self.assertEqual(academic_procurement_followup_stages(title, text, self.entity), ("outcome", "fulfillment"))
+        self.assertFalse(academic_procurement_followup_stages(
+            title, text, self.entity, within_priority_window=False,
+        ))
+        self.assertEqual(academic_procurement_followup_stages(
+            title, text + "使用课题组：林秋实团队\n", self.entity, within_priority_window=False,
+        ), ("outcome", "fulfillment"))
+
     def test_only_attributed_official_purchase_registers_a_lot_window(self):
         title = "高温腐蚀测试设备采购公告"
+        self.entity = replace(self.entity, group_name="功能陶瓷实验室")
         text = (f"{title}\n采购人：山海大学\n项目编号：SH-2026-0958\n包号：01\n"
-                "采购内容：高温腐蚀测试设备\n使用课题组：林秋实团队\n"
+                "采购内容：高温腐蚀测试设备\n使用课题组：功能陶瓷实验室\n"
                 "提交投标文件截止时间：2026年12月02日 09:30\n")
         notice = make_doc("D-notice", run_id=self.run.run_id, title=title,
                           url=f"https://purchase.{self.host}/notice.htm", source_id="S29",
@@ -135,7 +199,7 @@ class AcademicWindowFollowupTests(AcceptanceBase):
                                                                  "campus_roots": [self.host]}})
         wrong = replace(notice, document_id="D-wrong", url=f"https://purchase.{self.host}/other.htm")
         other_lot = replace(notice, document_id="D-lot-2", url=f"https://purchase.{self.host}/lot2.htm")
-        self.read_original("wrong", wrong, text.replace("林秋实团队", "其他实验室"))
+        self.read_original("wrong", wrong, text.replace("功能陶瓷实验室", "其他实验室"))
         self.runner._bind_procurement_lots(self.run, self.opp, self.entity, now=NOW)
         self.assertEqual(len(self.ledger.list_opportunities(self.run.run_id)), 1)
         self.read_original("notice", notice, text)

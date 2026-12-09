@@ -14,12 +14,17 @@ single place that decides *what* is sent to a model and how it is trimmed:
 from __future__ import annotations
 
 import json
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
-from ..domain import AccessLevel, Claim, ClaimStatus, DocumentVersion, ObservationItem, ToolObservation
+from ..academic_papers import PAPER_NEED_LEAD, paper_identity
+from ..domain import AccessLevel, Claim, ClaimStatus, DocType, DocumentVersion, ObservationItem, ToolObservation
 from ..runtime.context import PlanningContext, ReadingContext
-from .reading_passages import Passage, index_passages, rank_passages, select_passages
+from .affiliation_conflict import AFFILIATION_SCOPE, academic_affiliation_candidates
+from .reading_passages import (
+    Passage, document_passages, rank_passages, select_paper_passages, select_passages,
+)
 
 TRUNCATION_MARKER = "\n…[上下文已裁剪]"
 
@@ -112,16 +117,21 @@ def _observation_digest(observation: ToolObservation, budget: ContextBudget) -> 
                 "status": str((status or {}).get("status", "")),
                 "count": int((status or {}).get("count", 0) or 0),
                 "error": _clip((status or {}).get("error", ""), 160),
+                "stop_reason": (status or {}).get("stop_reason") or (status or {}).get("reason_code"),
             }
             for source, status in (observation.per_source or {}).items()
         },
         "titles": titles,
+        "read_candidates": [
+            {"item_id": item.item_id, "title": _clip(item.title, 100), "source_id": item.source_id}
+            for item in items[:3] if item.item_id and item.url
+        ],
         "error": _clip(observation.error, budget.max_observation_chars // 2),
         "stop_reason": observation.stop_reason,
     }
 
 
-def _known_fact_digest(claim: Claim, budget: ContextBudget) -> dict:
+def _known_fact_digest(claim: Claim, budget: ContextBudget, scored_claim_ids: set[str]) -> dict:
     return {
         "claim_id": claim.claim_id,
         "judgment_key": claim.judgment_key,
@@ -129,9 +139,66 @@ def _known_fact_digest(claim: Claim, budget: ContextBudget) -> dict:
         "fact": _clip(claim.fact, budget.max_observation_chars),
         "quote": _clip(claim.quote, budget.max_claim_quote_chars),
         "document_id": claim.document_id,
-        "confidence": claim.confidence.value,
         "fact_class": claim.fact_class,
+        "status": claim.status.value,
+        "support": claim.support.value,
+        "validated_anchor": claim.validated_anchor,
+        "counted_in_score": claim.claim_id in scored_claim_ids,
+        "applicable_unit": _clip(claim.applicable_unit, 90),
+        "claim_scope": claim.claim_scope,
     }
+
+
+def _ledger_claim_state(claim: Claim, scored: bool = False) -> str:
+    if claim.status is ClaimStatus.ACCEPTED:
+        if claim.support.value == "background":
+            return "background"
+        if scored:
+            return "scored"
+        if claim.validated_anchor is not None:
+            return "accepted_anchor_unscored"
+        return "accepted_without_anchor"
+    if claim.status in (ClaimStatus.GAP, ClaimStatus.PROPOSED):
+        return "pending"
+    return claim.status.value
+
+
+def _unresolved_claim_states(claims: Sequence[Claim]) -> list[dict]:
+    rows = {}
+    for claim in reversed(claims):
+        if claim.status is ClaimStatus.ACCEPTED:
+            continue
+        key = (claim.document_id, claim.judgment_key, claim.reason_code, claim.status)
+        rows.setdefault(key, {
+            "claim_id": claim.claim_id, "document_id": claim.document_id,
+            "judgment_key": claim.judgment_key, "status": _ledger_claim_state(claim),
+            "reason_code": claim.reason_code,
+            "reason": _clip("；".join(claim.reasons), 130),
+        })
+        if len(rows) >= 4:
+            break
+    return list(rows.values())
+
+
+def _source_failures(observations: Sequence[ToolObservation]) -> list[dict]:
+    """Keep a compact endpoint-specific record of errors across planning rounds."""
+    rows = {}
+    for observation in reversed(observations):
+        for source, state in observation.per_source.items():
+            if not isinstance(state, Mapping):
+                continue
+            status = state.get("status")
+            if status not in {"unknown_empty", "blocked", "degraded"}:
+                continue
+            reason = _clip(state.get("stop_reason") or state.get("reason_code"), 110) or None
+            error = _clip(state.get("error"), 140)
+            key = (source, status, reason or observation.stop_reason, error)
+            rows.setdefault(key, {
+                "source_id": source, "observation_id": observation.observation_id,
+                "status": status, "source_reason": reason,
+                "observation_stop_reason": observation.stop_reason, "error": error,
+            })
+    return sorted(rows.values(), key=lambda row: not (row["source_reason"] or row["observation_stop_reason"]))[:6]
 
 
 def _trim_payload(payload: dict, budget: ContextBudget) -> tuple[dict, dict]:
@@ -139,10 +206,16 @@ def _trim_payload(payload: dict, budget: ContextBudget) -> tuple[dict, dict]:
     import json
 
     omitted = {"observations": 0, "known_facts": 0, "gaps": 0, "cards": 0}
-    for key, keep in (("recent_observations", 0), ("known_facts", 0), ("research_review", 1),
+    for key, keep in (("original_reads", 3), ("recent_observations", 0), ("known_facts", 0), ("research_review", 1),
                       ("comparison_followups", 0), ("pending_originals", 1), ("gaps", 1),
+                      ("unresolved_document_fields", 1),
+                      ("unread_passages", 1), ("action_feedback", 1), ("affiliation_candidates", 1),
+                      ("source_failures", 1), ("unresolved_claim_states", 1),
                       ("available_cards", 1), ("research_review", 0), ("pending_originals", 0),
-                      ("gaps", 0), ("available_cards", 0)):
+                      ("original_reads", 0), ("unresolved_document_fields", 0),
+                      ("gaps", 0), ("available_cards", 0), ("unread_passages", 0),
+                      ("action_feedback", 0), ("affiliation_candidates", 0), ("source_failures", 0),
+                      ("unresolved_claim_states", 0)):
         seq = payload.get(key)
         if not isinstance(seq, list):
             continue
@@ -180,6 +253,8 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
     entity = ctx.entity
     opportunity = ctx.opportunity
     accepted = _accepted_claims(ctx.claims)
+    scored_claim_ids = set(ctx.current_scored_claim_ids)
+    scoped = tuple(obs for obs in ctx.observations if obs.opportunity_id == opportunity.opportunity_id)
     today = ctx.run.cutoff_date or ""
     payload: dict[str, Any] = {
         "task": "继续一次单轮研究：根据缺口选择下一批受控动作，或结束并说明原因。",
@@ -194,6 +269,7 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
             "group": entity.group_name,
             "track": entity.track.value,
             "identity_status": entity.identity_status,
+            "target_bound_by_input": ctx.has_supplied_academic_target,
             "material_direction": entity.material_direction,
             "title": entity.title_label,
         },
@@ -233,11 +309,13 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
                 "sources": list(card.source_ids or ()),
                 "target_gap": card.target_gap,
                 "expected_facts": list(card.expected_facts or ())[:4],
+                **({"coverage_revisit": True}
+                   if card.card_id in ctx.coverage_revisit_cards else {}),
             }
             for card in ctx.available_cards
         ],
         "known_facts": [
-            _known_fact_digest(claim, budget)
+            _known_fact_digest(claim, budget, scored_claim_ids)
             for claim in accepted[-budget.max_known_facts:]
         ],
         "recent_observations": [
@@ -271,18 +349,62 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
             "documents": len(ctx.documents),
             "conflicts": sum(1 for c in ctx.claims if c.status is ClaimStatus.CONFLICT),
         },
+        "evidence_state": dict(Counter(_ledger_claim_state(claim, claim.claim_id in scored_claim_ids)
+                                       for claim in ctx.claims)),
+        "current_dimension_anchors": dict(ctx.current_dimension_anchors),
         "instructions": (
             "只输出结构化动作 JSON；不得编造事实或引用不存在的证据；"
             "工具错误/空结果应换来源、换卡，或按 card_state 的重试口径重试一次，而不是停止整批；"
+            "当前事实与采购窗口以 known_facts、evidence_state 和 opportunity 为准；"
+            "已接纳的背景与仍待核的材料分别判断。"
             "无进展时 finish 并说明停止原因。"
         ),
     }
+    if ctx.coverage_revisit_cards:
+        payload["instructions"] += (
+            "宿主将照常发出本轮必查卡。若 coverage_revisit 标记的旧卡有实质补证价值，"
+            "最多提议一次 search。params 填单一声明来源 sources 和 query，"
+            "另填 revisit_basis，其含引用原文或候选题名的 anchor，及已核 claim_id"
+            "或同卡候选的 observation_id、item_id。query 须含该锚点。"
+            "比较上次查询，只有增加新原文锚点或确实换入口才值得提议。"
+        )
     if ctx.research_review:
         payload["research_review"] = list(ctx.research_review)
     if ctx.pending_originals:
         payload["pending_originals"] = list(ctx.pending_originals)
     if ctx.comparison_followups:
         payload["comparison_followups"] = list(ctx.comparison_followups)
+    if ctx.evidence_review:
+        payload["evidence_review"] = {
+            "summary": _clip(ctx.evidence_review, 240), "status": "模型复核线索，待以账本状态核对",
+        }
+    if failures := _source_failures(scoped):
+        payload["source_failures"] = failures
+    if decisions := _unresolved_claim_states(ctx.claims):
+        payload["unresolved_claim_states"] = decisions
+    if ctx.unread_passages:
+        payload["unread_passages"] = list(ctx.unread_passages[:5])
+    if ctx.action_feedback:
+        payload["action_feedback"] = list(ctx.action_feedback[:5])
+    if candidates := academic_affiliation_candidates(entity, scoped):
+        diagnosed = {doc.identifiers.get("affiliation_candidate_id"): doc.document_id
+                     for doc in ctx.documents if doc.identifiers.get("candidate_scope") == AFFILIATION_SCOPE}
+        payload["affiliation_candidates"] = [
+            {**vars(candidate), "diagnostic_document_id": diagnosed.get(candidate.candidate_id),
+             "scope": "用于核查任职时段，当前评估单位沿用输入"}
+            for candidate in candidates
+        ]
+    if ctx.original_reads:
+        states = ("read", "abstract", "index_only", "failed")
+        open_cards = {card for gap in ctx.gaps for card in gap.suggested_cards}
+        reads = sorted(reversed(ctx.original_reads), key=lambda item: item.get("card_id") not in open_cards)
+        payload["original_read_counts"] = {state: sum(item["status"] == state for item in reads) for state in states}
+        payload["original_reads"] = [
+            {**item, "url": _clip(item.get("url"), 250), "title": _clip(item.get("title"), 115)}
+            for item in reads[:10]
+        ]
+    if fields := _unresolved_document_fields(ctx):
+        payload["unresolved_document_fields"] = fields
     payload, omitted = _trim_payload(payload, budget)
     navigation = {}
     for observation in reversed(ctx.observations[-max(1, budget.max_observations):]):
@@ -302,37 +424,48 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
     article_leads = _article_leads(ctx, budget)
     if article_leads:
         payload["article_leads"] = article_leads
-        payload["instructions"] += "article_leads 可用于构造定向查询或选择回读材料，仅作补证线索。"
+        payload["instructions"] += "article_leads 是论文和网页正文给出的定向查询或回读入口，仅作补证线索。"
         while article_leads and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
             article_leads.pop()
         if not article_leads:
             payload.pop("article_leads")
-    pending_fields = []
-    seen_fields = set()
-    for observation in reversed(ctx.observations):
-        for field in observation.article_reading.get("missing_fields", ()):
-            key = (field.get("document_id"), field.get("field"))
-            if key in seen_fields or key[0] not in observation.document_ids or not key[1]:
-                continue
-            seen_fields.add(key)
-            pending_fields.append({"document_id": key[0], "field": _clip(key[1], 80),
-                                   "reason": _clip(field.get("reason"), 160)})
-            if len(pending_fields) >= 6:
-                break
-        if len(pending_fields) >= 6:
-            break
-    if pending_fields:
-        payload["unresolved_document_fields"] = pending_fields
-        while pending_fields and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
-            pending_fields.pop()
-        if not pending_fields:
-            payload.pop("unresolved_document_fields")
     payload["context_meta"] = {
         "budget": budget.to_dict(),
         "estimated_tokens": estimate_tokens(__import__("json").dumps(payload, ensure_ascii=False)),
         "omitted": omitted,
     }
     return payload
+
+
+def _unresolved_document_fields(ctx: PlanningContext) -> list[dict[str, str]]:
+    """Attach ledger document identifiers and reading boundaries to open questions."""
+    documents = {document.document_id: document for document in ctx.documents}
+    fields = {}
+    for observation in reversed(ctx.observations):
+        for reported in (observation.article_reading or {}).get("missing_fields", ()):
+            if not isinstance(reported, Mapping):
+                continue
+            document_id, field = reported.get("document_id"), reported.get("field")
+            if (not isinstance(document_id, str) or document_id not in observation.document_ids
+                    or document_id not in documents or not isinstance(field, str) or not field):
+                continue
+            key = (document_id, field)
+            if key in fields:
+                continue
+            document = documents[document_id]
+            row = {"document_id": document_id, "field": _clip(field, 80),
+                   "reason": _clip(reported.get("reason"), 160),
+                   "title": _clip(document.title, 120), "source_id": document.source_id,
+                   "access_level": document.access_level.value}
+            if document.doc_type == DocType.PAPER and (identifier := paper_identity(document)):
+                if identifier.startswith("10.") and "/" in identifier:
+                    row["doi"] = _clip(identifier, 200)
+            if next_source := reported.get("verify_next"):
+                row["verify_next"] = _clip(next_source, 140)
+            fields[key] = row
+            if len(fields) >= 6:
+                return list(fields.values())
+    return list(fields.values())
 
 
 def _article_leads(ctx: PlanningContext, budget: ContextBudget) -> list[dict]:
@@ -352,9 +485,13 @@ def _article_leads(ctx: PlanningContext, budget: ContextBudget) -> list[dict]:
                 continue
             seen.add(key)
             leads.append({"document_id": document_id, "kind": kind[:60], "value": value,
+                          "origin": "web" if lead.get("origin") == "web" else "article",
                           "quote": _clip(lead.get("quote"), budget.max_claim_quote_chars),
                           "locator": _clip(lead.get("locator"), 180),
-                          "title": _clip(lead.get("title"), 200), "doi": str(lead.get("doi") or "")[:300]})
+                          "title": _clip(lead.get("title"), 200), "doi": str(lead.get("doi") or "")[:300],
+                          **({"signal": _clip(lead.get("signal"), 160),
+                              "verify_next": _clip(lead.get("verify_next"), 160),
+                              "q_card": _clip(lead.get("q_card"), 12)} if kind == PAPER_NEED_LEAD else {})})
             if len(leads) >= 8:
                 return leads
     return leads
@@ -362,6 +499,8 @@ def _article_leads(ctx: PlanningContext, budget: ContextBudget) -> list[dict]:
 
 def _select_documents(ctx: ReadingContext, budget: ContextBudget) -> list[DocumentVersion]:
     documents = list(ctx.documents.values())
+    if getattr(ctx, "review_card", None) is not None:
+        return documents[:budget.max_documents]
     order: dict[str, int] = {}
     for index, item in enumerate(ctx.items or ()):
         doc = ctx.doc_for_item(item)
@@ -390,17 +529,20 @@ def _reverse_date(raw: str | None) -> int:
 def pack_reading_context(
     ctx: ReadingContext, budget: ContextBudget | None = None, *, question: str = "",
     requested_passages: Sequence[str] = (), seen_passages: Sequence[str] = (),
-    diversify_passages: bool = True,
+    diversify_passages: bool = True, preferred_passages: Sequence[str] = (),
 ) -> dict:
     """Build the bounded reading payload; quotes/document ids stay traceable."""
     budget = budget or ContextBudget()
     question = _clip(question, 400)
-    focused_reading = bool(question or requested_passages or seen_passages)
-    requested = set(requested_passages)
+    requested = set(requested_passages or ctx.requested_passages)
+    focused_reading = bool(question or requested or seen_passages or preferred_passages)
     seen = set(seen_passages)
+    diversity_question = question if diversify_passages and not (requested or seen) else ""
+    paper_question = " ".join((diversity_question, *(text for _, text in ctx.paper_questions)))
     selected = _select_documents(ctx, budget)
     documents: list[dict] = []
     directory: dict[str, list[Passage]] = {}
+    passage_priorities: dict[str, int] = {}
     for document in selected:
         text = ctx.text_for(document.document_id)
         identifiers = document.identifiers or {}
@@ -426,10 +568,13 @@ def pack_reading_context(
             "text_chars": len(text),
         }
         if focused_reading and document.access_level in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT} and text:
-            chunk_chars = max(1, min(1_500, document_chars // 3))
-            spans = index_passages(document.document_id, text, ranges, chunk_chars)
+            spans = document_passages(document.document_id, text, identifiers, budget.max_document_chars)
             ranked = rank_passages(spans, text, question)
             required_prefix = 1
+            if getattr(ctx, "review_card", None) is not None and document.doc_type is not DocType.PAPER:
+                preferred_order = {ref: index for index, ref in enumerate(preferred_passages)}
+                ranked.sort(key=lambda span: preferred_order.get(span.passage_id, len(preferred_order)))
+                required_prefix = max(1, sum(span.passage_id in preferred_order for span in ranked))
             if not requested and not seen and spans and spans[0].section == "页首" and text.startswith("题名："):
                 # The JATS preamble contains auditable author affiliation, not an abstract.
                 ranked = [spans[0], *(span for span in ranked if span is not spans[0])]
@@ -445,9 +590,23 @@ def pack_reading_context(
                 entry["text_truncated"] = True
                 eligible = [span for span in ranked if (span.passage_id in requested if requested
                                                         else span.passage_id not in seen)]
-                diversity_question = question if diversify_passages and not (requested or seen) else ""
-                picked = select_passages(eligible, text, diversity_question,
-                                         document_chars, required_prefix=required_prefix)
+                if (document.doc_type is DocType.PAPER and not requested
+                        and (diversity_question or preferred_passages)):
+                    valid_ids = {span.passage_id for span in eligible}
+                    picked = select_paper_passages(
+                        eligible, text, paper_question if diversity_question else "", document_chars,
+                        author_names=(ctx.entity.canonical_name, *ctx.entity.aliases),
+                        preferred=tuple(ref for ref in preferred_passages if ref in valid_ids),
+                        required_prefix=required_prefix,
+                    )
+                    passage_priorities.update((span.passage_id, rank)
+                                              for rank, span in enumerate(picked))
+                else:
+                    picked = select_passages(eligible, text, diversity_question,
+                                             document_chars, required_prefix=required_prefix)
+                    if getattr(ctx, "review_card", None) is not None:
+                        passage_priorities.update((span.passage_id, rank)
+                                                  for rank, span in enumerate(picked))
                 entry["passages"] = [
                     {
                         **span.reference(document.document_id), "text": text[span.start:span.end],
@@ -511,6 +670,7 @@ def pack_reading_context(
         "opportunity": {
             "opportunity_id": ctx.opportunity.opportunity_id,
             "execution_unit": ctx.opportunity.execution_unit,
+            "named_research_group": _clip(getattr(ctx.entity, "group_name", None) or "", 120),
             "site": ctx.opportunity.site,
             "site_title": ctx.opportunity.title if ctx.opportunity.origin_document_id else "",
             "unit_aliases": list(ctx.opportunity.unit_aliases),
@@ -531,6 +691,8 @@ def pack_reading_context(
                 "judgment_key": claim.judgment_key,
                 "document_id": claim.document_id,
                 "quote": _clip(claim.quote, budget.max_claim_quote_chars),
+                "support": claim.support.value,
+                "validated_anchor": claim.validated_anchor,
             }
             for claim in accepted[-budget.max_known_facts:]
         ],
@@ -567,7 +729,11 @@ def pack_reading_context(
             if focused_reading:
                 passage_document = next((doc for doc in reversed(documents) if len(doc.get("passages", ())) > 1), None)
                 if passage_document is not None:
-                    passage_document["passages"].pop()
+                    spans = passage_document["passages"]
+                    last_priority = max(range(len(spans)), key=lambda pos: (
+                        passage_priorities.get(spans[pos]["passage_id"], pos), pos,
+                    ))
+                    spans.pop(last_priority)
                     continue
             removed = documents.pop()
             payload["omitted_documents"] = payload.get("omitted_documents", 0) + 1

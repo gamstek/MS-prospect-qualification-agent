@@ -20,7 +20,6 @@ from mca_harness.domain import (
     DimensionScore,
     Claim,
     ClaimStatus,
-    Confidence,
     Gap,
     Opportunity,
     OpportunityScore,
@@ -57,16 +56,13 @@ def make_opp(
 def dim_score(
     dimension: Dimension,
     anchor: int | None,
-    confidence: Confidence = Confidence.MEDIUM,
     notes: tuple = (),
 ) -> DimensionScore:
     return DimensionScore(
         dimension,
         anchor,
         (f"C-{dimension.value}",) if anchor is not None else (),
-        (),
-        confidence,
-        notes,
+        notes=notes,
     )
 
 
@@ -74,7 +70,6 @@ def make_score(
     dims: dict[str, DimensionScore] | None = None,
     *,
     s: float | None = 40.0,
-    confidence: Confidence = Confidence.MEDIUM,
     complete: bool = False,
     qualification: str = "pass",
     window: str = "open_solicitation",
@@ -90,7 +85,6 @@ def make_score(
         l=None if s is not None else 30.0,
         u=None if s is not None else 60.0,
         coverage=1.0 if s is not None else 0.5,
-        confidence=confidence,
         complete=complete,
         qualification={"status": qualification, "reasons": ["REVENUE_MISSING"], "revenue": {}},
         window_status=window,
@@ -149,12 +143,10 @@ class GapSourceTest(unittest.TestCase):
                 float(weights[g.dimension.value] * 10 + (len(DIMENSIONS) - DIMENSION_ORDER[g.dimension.value])),
             )
 
-    def test_low_confidence_gap(self):
-        dims = {"direction": dim_score(Dimension.DIRECTION, 3, Confidence.LOW)}
+    def test_established_anchor_does_not_create_an_extra_gap(self):
+        dims = {"direction": dim_score(Dimension.DIRECTION, 3)}
         gaps = gap_mod.build_gaps(make_opp(), make_score(dims), [], CFG, run_id=RUN_ID)
-        low = [g for g in gaps if g.reason_code == gap_mod.G_LOW_CONFIDENCE]
-        self.assertEqual(len(low), 1)
-        self.assertEqual(low[0].dimension, Dimension.DIRECTION)
+        self.assertFalse(any(g.dimension == Dimension.DIRECTION for g in gaps))
 
     def test_unresolved_conflict_gap(self):
         claim = make_claim("C-CF", status=ClaimStatus.CONFLICT)

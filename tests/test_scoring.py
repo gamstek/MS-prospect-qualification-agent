@@ -20,7 +20,6 @@ if str(ROOT) not in sys.path:
 from mca_harness import config as config_mod
 from mca_harness import util
 from mca_harness.config import Anchor, DeviceRow, DeviceTable
-from mca_harness.decision import confidence as confidence_mod
 from mca_harness.decision import device as device_mod
 from mca_harness.decision import scoring
 from mca_harness.domain import (
@@ -28,7 +27,6 @@ from mca_harness.domain import (
     AccessLevel,
     Claim,
     ClaimStatus,
-    Confidence,
     Dimension,
     DocType,
     DocumentVersion,
@@ -135,7 +133,6 @@ def make_claim(
         source_id="S17",
         support=support,
         fact_class=fact_class,
-        confidence=Confidence.MEDIUM,
         status=status,
         validated_anchor=anchor if validated else None,
     )
@@ -396,7 +393,6 @@ class AnchorRuleTest(unittest.TestCase):
         )
         dim = scoring.aggregate_dimension(Dimension.WILLINGNESS, [conflict], CFG)
         self.assertIsNone(dim.anchor)
-        self.assertEqual(dim.confidence, Confidence.LOW)
         self.assertIn("R_CONFLICT", dim.notes)
 
 
@@ -505,7 +501,6 @@ class CompleteScoreTest(unittest.TestCase):
             sum(weights[d.value] * score.dimensions[d.value].anchor / 5 for d in DIMENSIONS), 4
         )
         self.assertEqual(score.s, expected)
-        self.assertEqual(score.confidence, Confidence.MEDIUM)
         self.assertEqual(score.qualification["status"], "pass")
 
     def test_other_opportunity_claims_are_ignored(self):
@@ -716,7 +711,7 @@ class DeviceModuleTest(unittest.TestCase):
         self.assertEqual(partial.required_module_levels, {"表征": 5, "进样": None})
 
 
-class ConflictConfidenceTest(unittest.TestCase):
+class EvidenceScopeTest(unittest.TestCase):
     def test_direction_mentions_do_not_upgrade_a_material_task_anchor(self):
         claims = [
             make_claim("C-TASK", "direction.material_method_task", 3, document_id="D-1"),
@@ -730,7 +725,6 @@ class ConflictConfidenceTest(unittest.TestCase):
         direction = score.dimensions["direction"]
         self.assertEqual(direction.anchor, 3)
         self.assertEqual(direction.claim_ids, ("C-TASK",))
-        self.assertIs(direction.confidence, Confidence.LOW)
 
     def test_composite_anchor_uses_least_supported_required_judgment(self):
         claims = [
@@ -741,9 +735,8 @@ class ConflictConfidenceTest(unittest.TestCase):
                                              CFG, cutoff=CUTOFF)
         automation = score.dimensions["automation"]
         self.assertEqual(automation.anchor, 4)
-        self.assertIs(automation.confidence, Confidence.MEDIUM)
 
-    def test_evaluate_opportunity_lowers_confidence_on_conflict(self):
+    def test_evaluate_opportunity_records_a_conflicted_dimension(self):
         claims = example_claims_85pct()
         conflicted = make_claim(
             "C-CF", "pain.partial_metric", 2, judgment_key="PAIN-PARTIAL-METRIC",
@@ -753,8 +746,6 @@ class ConflictConfidenceTest(unittest.TestCase):
             make_opp(), claims + [conflicted], DOCUMENTS, CFG, now=NOW
         )
         self.assertIsNone(score.dimensions["pain"].anchor)
-        self.assertEqual(score.dimensions["pain"].confidence, Confidence.LOW)
-        self.assertEqual(score.confidence, Confidence.LOW)
         self.assertIn("CONFLICT:pain", score.reasons)
 
 

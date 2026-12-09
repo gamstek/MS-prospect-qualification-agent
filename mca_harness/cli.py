@@ -96,6 +96,10 @@ def build_parser() -> argparse.ArgumentParser:
                        help="本批关闭 ReAct，回退启发式；可与 --llm 组合使用普通 LLM planner")
     p_run.add_argument("--read-ranking", choices=("baseline", "rules"),
                        help="普通回读排序。rules 启用同主体和缺口排序试验，默认 baseline")
+    p_run.add_argument("--academic-engine", choices=("native", "langgraph"),
+                       help="学术对象编排引擎。首次运行时选择，默认 native")
+    p_run.add_argument("--react-planning-output", choices=("json", "structured"),
+                       help="ReAct 规划输出格式。首次运行时选择，默认 json")
     p_run.add_argument("--progress", dest="progress", action="store_true", default=None,
                        help="强制在 stderr 打印实时进度（默认交互终端自动开启）")
     p_run.add_argument("--no-progress", dest="progress", action="store_false",
@@ -187,6 +191,8 @@ def _run_command(args: argparse.Namespace, cancel_token: CancellationToken) -> i
                     max_opportunities=args.max_opportunities,
                     use_llm=args.llm, use_react=args.react, use_mcp=args.mcp,
                     stream_model=args.stream_model, read_ranking=args.read_ranking,
+                    academic_engine=args.academic_engine,
+                    react_planning_output=args.react_planning_output,
                     event_bus=bus, cancel_token=cancel_token)
             finally:
                 if printer is not None:

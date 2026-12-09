@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any, TypeVar
 from urllib.parse import quote, urlsplit
@@ -21,6 +23,10 @@ from chainlit.types import (
     Feedback, PageInfo, PaginatedResponse, Pagination, ThreadDict, ThreadFilter,
 )
 from chainlit.user import PersistedUser, User
+
+from .chainlit_conversation_index import SavedFollowup
+from .chainlit_conversation_input import ResearchInput
+from .chainlit_progress import SEARCH_STAGE_TITLE, clean_saved_analysis_markdown
 
 from mca_harness.chainlit_history_titles import ResearchSubject, subject_title
 
@@ -61,6 +67,14 @@ CREATE TABLE IF NOT EXISTS history_research_runs (
     thread_id TEXT NOT NULL, PRIMARY KEY (user_id, run_id)
 );
 CREATE INDEX IF NOT EXISTS history_research_runs_thread ON history_research_runs(user_id, thread_id);
+CREATE TABLE IF NOT EXISTS history_research_jobs (
+    thread_id TEXT NOT NULL REFERENCES history_threads(id) ON DELETE CASCADE,
+    message_id TEXT NOT NULL, ordinal INTEGER NOT NULL, run_id TEXT NOT NULL UNIQUE,
+    run_name TEXT NOT NULL, name TEXT NOT NULL, track TEXT NOT NULL, input_text TEXT NOT NULL,
+    cutoff_date TEXT NOT NULL, offline INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'done', 'cancelled')),
+    PRIMARY KEY (thread_id, message_id, ordinal)
+);
 CREATE TABLE IF NOT EXISTS history_research_subjects (
     user_id TEXT NOT NULL, run_id TEXT NOT NULL,
     thread_id TEXT NOT NULL REFERENCES history_threads(id) ON DELETE CASCADE,
@@ -75,6 +89,15 @@ CREATE TABLE IF NOT EXISTS history_thread_titles (
     academic_count INTEGER NOT NULL DEFAULT 0, industry_count INTEGER NOT NULL DEFAULT 0
 );
 """
+
+
+@dataclass(frozen=True)
+class ResearchJob:
+    request: ResearchInput
+    run_id: str
+    run_name: str
+    cutoff_date: str
+    offline: bool
 
 
 def _json(value: Any) -> str:
@@ -335,6 +358,16 @@ class LocalHistoryDataLayer(BaseDataLayer):
                         "value": step_row["value"], "comment": step_row["comment"],
                     }
                 thread["steps"].append(step)
+            run_steps = {step["id"] for step in thread["steps"] if step.get("type") == "tool"
+                         and step.get("name", "").startswith("运行过程 · ")}
+            for step in thread["steps"]:
+                if step.get("type") != "tool" or step.get("parentId") not in run_steps:
+                    continue
+                if step.get("name") == "检索公开资料":
+                    step["name"] = SEARCH_STAGE_TITLE
+                elif (step.get("name") in {"模型分析", "模型分析中", "研究分析"}
+                      and isinstance(step.get("output"), str)):
+                    step["output"] = clean_saved_analysis_markdown(step["output"])
             thread["elements"] = [
                 json.loads(element["payload"]) for element in db.execute(
                     "SELECT payload FROM history_elements WHERE thread_id = ? ORDER BY rowid", (thread_id,),
@@ -535,6 +568,29 @@ class LocalHistoryDataLayer(BaseDataLayer):
             )
         ])
 
+    async def list_thread_followups(self, thread_id: str, owner_id: str) -> list[SavedFollowup]:
+        def load(db: sqlite3.Connection) -> list[SavedFollowup]:
+            rows = db.execute(
+                """SELECT s.created_at, s.output,
+                json_extract(s.payload, '$.metadata.mca_followup.question') AS question,
+                json_extract(s.payload, '$.metadata.mca_followup.run_id') AS run_id
+                FROM history_steps s JOIN history_threads t ON t.id = s.thread_id
+                WHERE t.id = ? AND t.user_id = ?
+                AND json_extract(s.payload, '$.type') = 'assistant_message'
+                AND json_type(s.payload, '$.metadata.mca_followup.question') = 'text'
+                AND (json_extract(s.payload, '$.metadata.mca_followup.run_id') IS NULL OR EXISTS (
+                    SELECT 1 FROM history_research_runs r
+                    WHERE r.run_id = json_extract(s.payload, '$.metadata.mca_followup.run_id')
+                    AND r.thread_id = t.id AND r.user_id = t.user_id
+                ))
+                ORDER BY s.created_at DESC, s.rowid DESC LIMIT 12""",
+                (thread_id, owner_id),
+            )
+            return [SavedFollowup(row["run_id"], row["question"], row["output"] or "",
+                                  datetime.fromisoformat(row["created_at"])) for row in rows]
+
+        return await self._read(load)
+
     async def link_research_run(self, thread_id: str, owner_id: str, run_id: str) -> None:
         def link(db: sqlite3.Connection) -> None:
             exists = self._ensure_thread(db, thread_id, owner_id, _utc())
@@ -548,6 +604,62 @@ class LocalHistoryDataLayer(BaseDataLayer):
                 )
 
         await self._write(link)
+
+    async def enqueue_research_jobs(
+        self, thread_id: str, owner_id: str, message_id: str,
+        targets: Sequence[ResearchInput], *, offline: bool,
+    ) -> None:
+        """Save all targets and their run IDs before starting the first assessment."""
+        now = datetime.now(_BEIJING_TIME)
+        stamp = now.strftime("%Y%m%d-%H%M%S")
+
+        def save(db: sqlite3.Connection) -> None:
+            if not self._ensure_thread(db, thread_id, owner_id, _utc()):
+                return
+            for ordinal, target in enumerate(targets):
+                suffix = uuid4().hex[:8]
+                label = re.sub(r"[^\w ·-]", "_", target.name[:48]).strip(" _-") or "评估"
+                db.execute(
+                    """INSERT INTO history_research_jobs
+                    (thread_id, message_id, ordinal, run_id, run_name, name, track, input_text,
+                     cutoff_date, offline) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (thread_id, message_id, ordinal) DO NOTHING""",
+                    (thread_id, message_id, ordinal, f"R-WEB-{stamp}-{suffix}",
+                     f"{label}-{stamp}-{suffix}", target.name, target.track, target.text,
+                     now.date().isoformat(), int(offline)),
+                )
+
+        await self._write(save)
+
+    async def pending_research_jobs(
+        self, thread_id: str, owner_id: str, *, message_id: str | None = None,
+    ) -> list[ResearchJob]:
+        """Return unfinished targets in queue order, scoped to the chat owner."""
+        return await self._read(lambda db: [
+            ResearchJob(ResearchInput(row["name"], row["track"], row["input_text"]),
+                        row["run_id"], row["run_name"], row["cutoff_date"], bool(row["offline"]))
+            for row in db.execute(
+                """SELECT j.* FROM history_research_jobs j
+                JOIN history_threads t ON t.id = j.thread_id
+                WHERE t.id = ? AND t.user_id = ? AND j.state = 'pending'
+                AND (? IS NULL OR j.message_id = ?) ORDER BY j.rowid""",
+                (thread_id, owner_id, message_id, message_id),
+            )
+        ])
+
+    async def finish_research_jobs(
+        self, thread_id: str, owner_id: str, *, run_id: str | None = None,
+        message_id: str | None = None,
+    ) -> None:
+        """Finish one target or cancel the queue after an explicit stop."""
+        await self._write(lambda db: db.execute(
+            """UPDATE history_research_jobs SET state = ?
+            WHERE state = 'pending' AND thread_id IN
+            (SELECT id FROM history_threads WHERE id = ? AND user_id = ?)
+            AND (? IS NULL OR run_id = ?) AND (? IS NULL OR message_id = ?)""",
+            ("cancelled" if run_id is None else "done", thread_id, owner_id, run_id, run_id,
+             message_id, message_id),
+        ))
 
     async def list_unlabeled_research_runs(self, owner_id: str) -> list[tuple[str, str]]:
         return await self._read(lambda db: [

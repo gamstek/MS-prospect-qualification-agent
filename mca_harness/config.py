@@ -224,18 +224,6 @@ class Thresholds:
         return int(self.get("time_windows.project_months", 60))
 
     @property
-    def confidence_window_months(self) -> int:
-        return int(self.get("time_windows.confidence_months", 36))
-
-    @property
-    def high_min_sources(self) -> int:
-        return int(self.get("confidence.high_min_independent_sources", 2))
-
-    @property
-    def medium_min_sources(self) -> int:
-        return int(self.get("confidence.medium_min_independent_sources", 1))
-
-    @property
     def large_batch_threshold(self) -> int:
         return int(self.get("batch.large_batch_threshold", 100))
 

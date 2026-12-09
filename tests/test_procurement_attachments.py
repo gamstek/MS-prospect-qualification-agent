@@ -9,6 +9,7 @@ import zipfile
 from types import SimpleNamespace
 
 from mca_harness.domain import AccessLevel, DocType, ObsStatus, Track
+from mca_harness.runtime.context import ReadingContext
 from mca_harness.runtime.context_budget import pack_reading_context
 from mca_harness.tools.base import ConnectorContext, HttpResponse, ReadRequest, build_document
 from mca_harness.tools.connectors.guangdong_trading import GuangdongPublicTradingConnector
@@ -149,9 +150,9 @@ class ProcurementAttachmentsTests(unittest.TestCase):
         text = "阅标说明\n" * 1000 + "2、预算金额/最高投标限价:¥4,259,970.00元\n" + supply + "\n" + limits
         doc = notice(PARENT_URL, text)
         doc.identifiers["procurement_excerpt_ranges"] = _procurement_excerpt_ranges(text)
-        context = SimpleNamespace(
-            documents={doc.document_id: doc}, items=(), claims=(),
-            text_for=lambda _: text, run=SimpleNamespace(run_id="TEST", cutoff_date="2026-11-29"),
+        context = ReadingContext(
+            documents={doc.document_id: doc}, items=(), texts={doc.document_id: text},
+            observation=None, run=SimpleNamespace(run_id="TEST", cutoff_date="2026-11-29"),
             entity=SimpleNamespace(canonical_name=BUYER, primary_unit="", material_direction="仪器仪表"),
             opportunity=SimpleNamespace(opportunity_id="O-TEST", execution_unit=BUYER, site=BUYER,
                                        origin_document_id="", unit_aliases=(), buyer=BUYER,

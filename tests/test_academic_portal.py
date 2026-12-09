@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import ssl
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 from mca_harness.domain import ObsStatus, QueryTask, Track
 from mca_harness.tools import build_registry
-from mca_harness.tools.base import ConnectorContext, HttpResponse, SearchRequest
+from mca_harness.tools.base import ConnectorContext, HttpResponse, ReadRequest, SearchRequest, TransportError
+from mca_harness.tools.connectors.academic_portal import TLS_CERTIFICATE_UNVERIFIED
 from mca_harness.tools.connectors.institution_directory import InstitutionDirectoryConnector
 from mca_harness.tools.connectors.shared_instrument import SharedInstrumentConnector
 from mca_harness.tools.reader import DocumentReaderConnector
@@ -76,6 +79,106 @@ class AcademicPortalTests(AcceptanceBase):
             entity={"canonical_name": "乔宁", "primary_unit": self.university, "attrs": {"profile_url": profile}}), context)
         self.assertEqual([item.url for item in result.items], [profile])
         self.assertEqual(result.request_count, 1)
+
+    def test_direct_read_recovers_campus_certificate_failure_within_budget(self):
+        entity, opp = self.add_entity(track=Track.ACADEMIC, name="乔宁", unit=self.university)
+        primary = "https://www.lab.new-campus.edu.cn/faculty/qiao?year=2026"
+        alternate = f"{self.portal}/faculty/qiao?year=2026"
+        calls = []
+
+        def transport(request):
+            calls.append(request.url)
+            if request.url == primary:
+                error = ssl.SSLCertVerificationError(1, "unable to get local issuer certificate")
+                raise TransportError("request failed") from URLError(error)
+            self.assertEqual(request.url, alternate)
+            self.assertTrue(request.redirect_allowed(alternate))
+            self.assertFalse(request.redirect_allowed(alternate.replace("https:", "http:")))
+            self.assertFalse(request.redirect_allowed("https://other-campus.edu.cn/faculty/qiao"))
+            return self.html(alternate, "<title>乔宁 - 东川大学</title><p>乔宁副教授，研究多孔材料。</p>")
+
+        reader = DocumentReaderConnector(policy=self.config.policy, transport=transport)
+        registry = ToolRegistry(self.config, self.config.policy, self.ledger, {"reader": reader})
+        self.addCleanup(registry.close)
+        task = QueryTask("QT-TLS-ALIAS", self.run.run_id, opp.opportunity_id, "READ", "回读学者原件",
+                         "read_document", ("S29",), {"url": primary, "source_id": "S29"},
+                         idempotency_key="campus-tls")
+        result = registry.execute(task, opp, entity, now=NOW)
+        self.assertEqual(calls, [primary, alternate])
+        self.assertEqual(result.observation.status, ObsStatus.OK)
+        self.assertEqual(result.observation.request_count, 2)
+        self.assertEqual(result.observation.retry_count, 0)
+        self.assertEqual(self.ledger.budget_used(self.run.run_id, opp.opportunity_id)["requests"], 2)
+        self.assertEqual(result.documents[0].url, alternate)
+        steps = result.observation.actual_params["discovery_routes"]["S29"]["steps"]
+        self.assertEqual([step["url"] for step in steps], calls)
+        self.assertEqual(steps[0]["reason"], TLS_CERTIFICATE_UNVERIFIED)
+
+    def test_academic_http_candidate_is_read_over_same_host_https(self):
+        legacy = "http://lab.new-campus.edu.cn/faculty/qiao"
+        secure = legacy.replace("http:", "https:")
+
+        def transport(request):
+            self.assertEqual(request.url, secure)
+            self.assertFalse(request.redirect_allowed(legacy))
+            self.assertFalse(request.redirect_allowed("https://other-campus.edu.cn/faculty/qiao"))
+            return self.html(secure, "<title>乔宁 -- 东川大学</title><p>乔宁教授从事多孔材料制备。</p>")
+
+        reader = DocumentReaderConnector(policy=self.config.policy, transport=transport)
+        result = reader.read(ReadRequest(url=legacy, source_id="S29"),
+                             ConnectorContext(policy=self.config.policy))
+        self.assertEqual((result.status, result.request_count), (ObsStatus.OK, 1))
+        self.assertEqual(result.documents[0].document.url, secure)
+        route = result.request["discovery_routes"]["S29"]["steps"][0]
+        self.assertEqual((route["alternate_for"], route["reason"]), (legacy, "SAME_HOST_HTTPS"))
+
+    def test_direct_read_does_not_replace_unverified_campus_certificate(self):
+        primary = "https://www.lab.new-campus.edu.cn/faculty/qiao"
+        transport = Mock(side_effect=ssl.SSLCertVerificationError(1, "certificate not trusted"))
+        reader = DocumentReaderConnector(policy=self.config.policy, transport=transport)
+        context = ConnectorContext(policy=self.config.policy, reserve_request=lambda: False)
+        result = reader.read(ReadRequest(url=primary, source_id="S29"), context)
+        self.assertEqual(transport.call_count, 1)
+        self.assertEqual(result.request_count, 1)
+        self.assertFalse(result.retry_allowed)
+        self.assertEqual(result.stop_reason, TLS_CERTIFICATE_UNVERIFIED)
+        self.assertFalse(result.documents)
+
+    def test_direct_read_rejects_a_different_campus_from_the_alternate(self):
+        primary = "https://www.lab.new-campus.edu.cn/faculty/qiao"
+        displaced = "https://other-campus.edu.cn/faculty/qiao"
+        transport = Mock(side_effect=[ssl.SSLCertVerificationError(1, "certificate not trusted"),
+                                      self.html(displaced, "<title>其他大学</title>")])
+        reader = DocumentReaderConnector(policy=self.config.policy, transport=transport)
+        result = reader.read(ReadRequest(url=primary, source_id="S29"),
+                             ConnectorContext(policy=self.config.policy))
+        self.assertEqual(result.status, ObsStatus.BLOCKED)
+        self.assertEqual(result.stop_reason, "P_POLICY_DENIED")
+        self.assertEqual(result.request_count, 2)
+        self.assertFalse(result.documents)
+
+    def test_s33_follows_verified_campus_alias_after_certificate_failure(self):
+        primary = "https://www.lab.new-campus.edu.cn/faculty/qiao"
+        alternate = f"{self.portal}/faculty/qiao"
+        calls = []
+
+        def transport(request):
+            calls.append(request.url)
+            if request.url == primary:
+                raise ssl.SSLCertVerificationError(1, "certificate not trusted")
+            self.assertFalse(request.redirect_allowed("https://other-campus.edu.cn/faculty/qiao"))
+            return self.html(alternate, "<title>乔宁 - 东川大学</title>")
+
+        connector = InstitutionDirectoryConnector(transport=transport)
+        reserve = Mock(return_value=True)
+        context = ConnectorContext(config=self.config, policy=self.config.policy, reserve_request=reserve)
+        result = connector.search(SearchRequest("乔宁 教师", card_id="Q01", track="academic",
+            entity={"canonical_name": "乔宁", "primary_unit": self.university,
+                    "attrs": {"profile_url": primary}}), context)
+        self.assertEqual(calls, [primary, alternate])
+        self.assertEqual([item.url for item in result.items], [alternate])
+        self.assertEqual(result.request_count, 2)
+        reserve.assert_called_once_with()
 
     def test_s33_finds_faculty_directory_when_name_search_misses(self):
         directory, index, next_page, profile = (f"{self.portal}/{path}" for path in ("team", "q", "q/2", "qiao"))

@@ -517,6 +517,35 @@ def public_event_text(value: Any, limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+_SUMMARY_BOUNDARY = re.compile(
+    r"""(?P<sentence>[。！？?!]|(?<!\.)\.(?=\s|$|[”’"』」）)\]]))[”’"』」）)\]]*"""
+    r"|(?P<clause>[；;])"
+)
+_SUMMARY_OPEN_END = re.compile(
+    r"(?:[,，:：、；;…]|\.{3,}|[,，；;]\s*(?:则|便|就|故)"
+    r"|(?:例如|比如|因为|但是|并且|以及|同时|如果|以便|的|与|而|并|或)"
+    r"|\b(?:and|or|because|from|of|the|to|with))$",
+    re.IGNORECASE,
+)
+_SUMMARY_PREDICATE_END = re.compile(r"(?<![但凡就])是[\u3400-\u9fff]{1,12}的$")
+
+
+def complete_event_summary(value: object, limit: int) -> str:
+    """Retain the complete part of an explanation without inventing its missing tail."""
+    text = public_event_text(value, limit)
+    if not _SUMMARY_OPEN_END.search(text) or _SUMMARY_PREDICATE_END.search(text):
+        return text
+    boundary = next(reversed(tuple(_SUMMARY_BOUNDARY.finditer(text))), None)
+    if boundary is None:
+        return ""
+    if boundary.group("sentence"):
+        return text[:boundary.end()].strip()
+    prefix = text[:boundary.start()].strip()
+    if not prefix:
+        return ""
+    return prefix + ("。" if has_cjk(prefix) else ".")
+
+
 def has_cjk(text: str) -> bool:
     return bool(_CJK.search(text or ""))
 

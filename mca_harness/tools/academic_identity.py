@@ -93,15 +93,37 @@ def discovery_pinyin_name(canonical_name: str) -> str | None:
     return f"{given} {surname}"
 
 
-def author_name_keys(name: str) -> set[str]:
-    """Resolve full-name spelling and two-part order without matching initials."""
+def author_name_keys(name: str, *, fold_hyphens: bool = True) -> set[str]:
+    """Normalize name order and, optionally, join complete hyphenated components.
+
+    Args:
+        name: A literal name from a query, a byline, or an attributed original.
+        fold_hyphens: Also compare the joined spelling of full name segments.
+            Disable this when checking which literal forms were queried.
+
+    Returns:
+        Name comparison keys that retain all letters and never expand initials.
+    """
     normalized = util.norm_for_match(name).casefold()
     if not normalized:
         return set()
     keys = {normalized}
+    if util.has_cjk(name):
+        return keys
     parts = re.split(r"[\s,，]+", util.norm_text(name).strip())
-    if not util.has_cjk(name) and len(parts) == 2 and all(len(part) > 1 for part in parts):
+    reversible = len(parts) == 2 and all(len(part) > 1 for part in parts)
+    if reversible:
         keys.add(util.norm_for_match(" ".join(reversed(parts))).casefold())
+    if fold_hyphens:
+        joined = []
+        for part in parts:
+            segments = part.split("-")
+            complete = len(segments) > 1 and all(len(s) > 1 and s.isalpha() for s in segments)
+            joined.append("".join(segments) if complete else part)
+        if joined != parts:
+            keys.add(util.norm_for_match(" ".join(joined)).casefold())
+            if reversible:
+                keys.add(util.norm_for_match(" ".join(reversed(joined))).casefold())
     return keys
 
 

@@ -14,6 +14,7 @@ from unittest import mock
 import time
 import unittest
 from pathlib import Path
+from typing import Literal
 
 from mca_harness import config as config_mod
 from mca_harness.events import EventType
@@ -293,6 +294,93 @@ class RunnerCancellationTests(AcceptanceBase):
         events = self.ledger.list_events(self.run.run_id)
         self.assertTrue(any(event.get("event_type") == "run_cancelled"
                             for event in events))
+
+
+    def test_cancelled_after_dispatch_keeps_result_and_resumes_the_same_round(self):
+        self._check_cancel_after_dispatch("native")
+
+    def test_graph_cancel_after_dispatch_resumes_without_repeating_tool_call(self):
+        try:
+            import langgraph.checkpoint.sqlite
+        except ImportError:
+            self.skipTest("requires the LangGraph environment")
+        self._check_cancel_after_dispatch("langgraph")
+
+    def _check_cancel_after_dispatch(self, engine: Literal["native", "langgraph"]) -> None:
+        from mca_harness import domain
+        from mca_harness.tools.base import ExecutionResult
+
+        entity, opportunity = self.add_entity()
+        now = "2026-11-25T00:00:00Z"
+        text = "测试对象在测试大学从事材料表征和试样制备。"
+        original = self.add_document(text=text)
+        self.ledger.add_claims([domain.Claim(
+            claim_id="C-PRIOR", run_id=self.run.run_id, opportunity_id=opportunity.opportunity_id,
+            entity_id=entity.entity_id, document_id=original.document_id,
+            judgment_key="DIR-IDENTITY",
+            dimension=domain.Dimension.DIRECTION, fact=text, quote=text, locator="p1",
+            status=domain.ClaimStatus.ACCEPTED, created_at=now,
+        )])
+        token = CancellationToken()
+        dispatched = []
+
+        class Registry:
+            offline_only = True
+
+            def execute(self, task, _opportunity, _entity, *, now):
+                dispatched.append(task.task_id)
+                first = len(dispatched) == 1
+                observation = domain.ToolObservation(
+                    observation_id=f"OBS-{task.task_id}",
+                    run_id=task.run_id, opportunity_id=task.opportunity_id, task_id=task.task_id,
+                    tool=task.tool, status=domain.ObsStatus.OK if first else domain.ObsStatus.EMPTY,
+                    document_ids=(original.document_id,) if first else (),
+                    created_at=now,
+                )
+                if first:
+                    token.cancel("first response already returned")
+                    return ExecutionResult(
+                        observation, (original,),
+                        {original.document_id: text},
+                    )
+                return ExecutionResult(observation)
+
+        for card_id in ("Q01", "Q02"):
+            self.ledger.add_task(domain.QueryTask(
+                task_id=f"QT-{card_id}", run_id=self.run.run_id,
+                opportunity_id=opportunity.opportunity_id, card_id=card_id,
+                target_gap="测试", tool="search_records", sources=("S01",),
+                params={"query": "测试对象"}, idempotency_key=f"cancel-{card_id}",
+                created_at=now, updated_at=now,
+            ))
+        registry = Registry()
+        runner = ResearchRunner(
+            config=self.config, store=self.ledger, registry=registry,
+            cancel_token=token, clock=lambda: now, max_rounds=1, max_workers=1,
+            academic_engine=engine,
+        )
+
+        result = runner.run_opportunity(opportunity.opportunity_id)
+        self.assertEqual(result.stop_reason, domain.RC.S_CANCELLED)
+        self.assertEqual(result.rounds, 0)
+        self.assertEqual(len(dispatched), 1)
+        first_id = dispatched[0]
+        first = self.ledger.list_observations(self.run.run_id, opportunity.opportunity_id)[0]
+        self.assertEqual(first.task_id, first_id)
+        self.assertIsNone(first.read_at)
+        finished_task = self.ledger.get_task(first_id, self.run.run_id)
+        self.assertIs(finished_task.status, domain.TaskStatus.DONE)
+
+        resumed = ResearchRunner(
+            config=self.config, store=self.ledger, registry=registry,
+            clock=lambda: now, max_rounds=1, max_workers=1, academic_engine=engine,
+        ).run_opportunity(opportunity.opportunity_id, resume=True)
+        self.assertNotEqual(resumed.stop_reason, domain.RC.S_CANCELLED)
+        self.assertEqual(resumed.rounds, 1)
+        self.assertEqual(dispatched.count(first_id), 1)
+        self.assertGreater(len(dispatched), 1)
+        observations = self.ledger.list_observations(self.run.run_id, opportunity.opportunity_id)
+        self.assertTrue(next(item for item in observations if item.task_id == first_id).read_at)
 
 
 class CapabilityFlagTests(AcceptanceBase):

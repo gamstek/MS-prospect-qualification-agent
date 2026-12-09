@@ -15,7 +15,7 @@ layout = "default"
 default_sidebar_state = "open"
 default_theme = "light"
 cot = "tool_call"
-custom_css = "/public/research-progress.css?v=report-theme-2"
+custom_css = "/public/research-progress.css?v=report-radar-1"
 custom_js = "/public/research-chat.js"
 
 [meta]

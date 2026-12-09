@@ -1,9 +1,15 @@
 """Narrow facts that can be retained from exact university originals."""
 
 import re
+from collections.abc import Mapping
+from datetime import date, timedelta, timezone
+from urllib.parse import urlsplit
 
 from .. import util
-from ..domain import AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, Support
+from ..config import Config
+from ..domain import (
+    AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, DocumentVersion, Entity, Support,
+)
 
 
 _RESEARCH_FUNDING = re.compile(
@@ -36,6 +42,179 @@ _EXPERIMENT_METHOD = re.compile(
     r"(?:原子力|扫描电子|透射电子)显微镜|拉伸试验|压缩试验|疲劳试验|力学性能测试|金相分析|"
     r"\b(?:SEM|TEM|STEM|XRD|Raman|FTIR|DSC|TGA|AFM|ICP-MS)\b)", re.I,
 )
+PROFILE_SNAPSHOT = "ACADEMIC_PROFILE_SNAPSHOT"
+_FACULTY_DIRECTORY = re.compile(r"(?:师资队伍|在职教工|教师主页|专任教师|教职人员|在职人员|faculty directory|academic staff)", re.I)
+_CURRENT_APPOINTMENT = re.compile(
+    r"^(?:\d{4}(?:[./年]\d{1,2}月?)?\s*[-–—~～]?\s*(?:至今|present)\s*[,，:： -]*|"
+    r"(?:现任|现为|目前任职于)\s*)", re.I,
+)
+_FACULTY_ROLE = re.compile(r"(?:副?教授|副?研究员|讲师|博士生导师|professor|research fellow|lecturer)", re.I)
+_PROFILE_TITLE_SEPARATOR = re.compile(r"[·|｜:：—]|-{2,}|\s+[-–]\s+|_{1,}")
+_RESEARCH_WEBSITE = re.compile(
+    r"(?im)^[ \t]*(?:课题组|研究组|团队|实验室)(?:网站|主页|网页)[ \t]*[:：][ \t]*"
+    r"((?:https?://)?[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s<>'\"，。；、]*)?)"
+)
+
+
+def university_original_matches(document, text, entity, config) -> bool:
+    """Check that a public original is published by the scholar's institution."""
+    from ..tools.connectors.academic_portal import campus_root, institution_labels, publisher_matches
+
+    if (document.run_id != entity.run_id or document.source_id not in {"S29", "S33"}
+            or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            or not entity.primary_unit or not campus_root(document.url, config.policy)):
+        return False
+    if publisher_matches(entity.primary_unit, document.title, text, document.publisher):
+        return True
+    # Some faculty sites put the university and the scholar in one page-title field.
+    heading = re.split(r"[-—–_|｜·]", util.nfkc(document.title or ""), maxsplit=1)[0]
+    names = (entity.canonical_name, *entity.aliases)
+    has_profile_label = re.search(r"中文主页|英文主页|个人主页|教师主页|faculty profile",
+                                  document.title or "", re.I)
+    if (has_profile_label and academic_profile_has_subject(document, text, entity)
+            and any(util.norm_for_match(heading).casefold() == util.norm_for_match(unit + name).casefold()
+                    for unit in institution_labels(entity.primary_unit) for name in names if name)):
+        return True
+    # Some faculty directories have generic navigation and omit the school name in the header.
+    lines = text.splitlines()
+    if (not academic_profile_has_subject(document, text, entity)
+            or not any(_FACULTY_DIRECTORY.search(line) for line in lines[:90])):
+        return False
+    units = tuple(util.norm_for_match(unit).casefold() for unit in institution_labels(entity.primary_unit))
+    for line in lines:
+        line = util.nfkc(line.strip())
+        appointment = _CURRENT_APPOINTMENT.match(line)
+        if not appointment:
+            continue
+        role = line[appointment.end():]
+        current = util.norm_for_match(role).casefold()
+        if _FACULTY_ROLE.search(role) and any(current.startswith(unit) for unit in units):
+            return True
+    return False
+
+
+def _academic_fetch_day(document) -> date | None:
+    fetched = util.parse_datetime(getattr(document, "fetched_at", None))
+    if fetched is None or fetched.tzinfo is None:
+        return None
+    return fetched.astimezone(timezone(timedelta(hours=8))).date()
+
+
+def academic_snapshot_available(document, cutoff: str | date | None) -> bool:
+    deadline = util.parse_date(cutoff)
+    day = util.parse_date(getattr(document, "publish_date", None)) or _academic_fetch_day(document)
+    return not (deadline and day and day > deadline)
+
+
+def academic_snapshot_day(document, cutoff: str | date | None) -> date | None:
+    return _academic_fetch_day(document) if academic_snapshot_available(document, cutoff) else None
+
+
+def profile_direction_observed_day(claim, document, cutoff: str | date | None) -> date | None:
+    """A verified profile can date a direction mention by the observed snapshot."""
+    if (getattr(claim, "judgment_key", "") == "DIR-MENTION"
+            and getattr(claim, "validated_anchor", None) == 1
+            and getattr(claim, "support", None) == Support.SUPPORT
+            and PROFILE_SNAPSHOT in (getattr(claim, "reasons", ()) or ())
+            and getattr(document, "source_id", "") in {"S29", "S33"}
+            and getattr(document, "doc_type", None) in {DocType.NEWS, DocType.OTHER}
+            and getattr(document, "access_level", None) in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}):
+        return academic_snapshot_day(document, cutoff)
+    return None
+
+
+def academic_profile_has_subject(
+    document: DocumentVersion, original: str, entity: Entity, *, verified_group_site: bool = False,
+) -> bool:
+    """Check that a profile's heading identifies the scholar whose details are being read."""
+    if document.doc_type not in {DocType.NEWS, DocType.OTHER}:
+        return False
+    names = {util.norm_for_match(name).casefold() for name in (entity.canonical_name, *entity.aliases) if name}
+    title = util.nfkc(document.title or "")
+    heading = _PROFILE_TITLE_SEPARATOR.split(title, maxsplit=1)[0]
+    role = _FACULTY_ROLE.search(heading)
+    if role:
+        heading = heading[:role.start()]
+    for line in original.splitlines()[:45]:
+        field, colon, label = util.nfkc(line).partition(":")
+        if colon and field.strip() in {"姓名", "教师姓名"}:
+            return util.norm_for_match(label).casefold() in names
+        if util.norm_for_match(field).casefold() in names:
+            return True
+    name = util.norm_for_match(heading).casefold()
+    if name not in names:
+        return False
+    # Navigation-heavy institution sites may place the faculty header well below the first menu.
+    for line in original.splitlines()[45:180]:
+        field, colon, label = util.nfkc(line).partition(":")
+        if colon and field.strip() in {"姓名", "教师姓名"}:
+            return util.norm_for_match(label).casefold() in names
+        if util.norm_for_match(field).casefold() in names:
+            return True
+    return (name in util.norm_for_match(original[:4000]).casefold()
+            or (verified_group_site and role is not None))
+
+
+def faculty_research_links(original: str) -> tuple[tuple[str, str], ...]:
+    """Extract explicitly labelled research site links, including a bare hostname."""
+    return tuple((match[1].rstrip(".,;)）]"), match[0]) for match in _RESEARCH_WEBSITE.finditer(original))
+
+
+def faculty_research_link(document, original, entity, config, *, cutoff, value: str, quote: str) -> str:
+    """Allow a campus link quoted verbatim from the scholar's own official profile."""
+    from ..tools.connectors.academic_portal import campus_root
+    from ..runtime.academic_seeds import grant_campus_entry_url
+
+    if (entity is None or not isinstance(value, str) or not isinstance(quote, str) or not value or len(value) > 300
+            or len(quote) > 600 or quote not in original
+            or not academic_snapshot_available(document, cutoff)
+            or not university_original_matches(document, original, entity, config)
+            or not academic_profile_has_subject(document, original, entity)):
+        return ""
+    explicit_url = any(match.rstrip(".,;)）]") == value
+                       for match in re.findall(r"https?://[^\s<>'\"，。；、]+", quote))
+    if not explicit_url and value not in {site for site, _ in faculty_research_links(quote)}:
+        return ""
+    url = grant_campus_entry_url(value if explicit_url else f"https://{value}", config.policy)
+    if (url and util.url_key(url) != util.url_key(document.url)
+            and campus_root(url, config.policy) == campus_root(document.url, config.policy)):
+        return url
+    return ""
+
+
+def faculty_site_profile_origin(
+    document: DocumentVersion, entity: Entity, config: Config, *, cutoff: str | date | None,
+    documents: Mapping[str, DocumentVersion], texts: Mapping[str, str],
+) -> DocumentVersion | None:
+    """Find the verified faculty original that explicitly names this profile's group site."""
+    from ..tools.connectors.academic_portal import campus_root
+
+    if (document.run_id != entity.run_id or document.source_id not in {"S29", "S33"}
+            or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            or not campus_root(document.url, config.policy)):
+        return None
+    target = urlsplit(document.url)
+    for origin in documents.values():
+        if (not isinstance(origin, DocumentVersion) or origin.document_id == document.document_id
+                or origin.source_id not in {"S29", "S33"}):
+            continue
+        original = texts.get(origin.document_id, "")
+        for value, quote in faculty_research_links(original):
+            link = faculty_research_link(
+                origin, original, entity, config, cutoff=cutoff, value=value, quote=quote,
+            )
+            if not link:
+                continue
+            root = urlsplit(link)
+            path = root.path.rstrip("/")
+            if target.hostname != root.hostname:
+                continue
+            if root.query:
+                if target.path.rstrip("/") == path and target.query == root.query:
+                    return origin
+            elif target.path.rstrip("/") == path or target.path.startswith(path + "/"):
+                return origin
+    return None
 
 
 def _team_on_university_original(document, text, entity, opportunity, config):

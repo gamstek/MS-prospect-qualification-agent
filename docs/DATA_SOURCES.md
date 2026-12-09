@@ -13,8 +13,8 @@
   `query_hints` 与 `per_source_limit`；其余来源登记实际过滤字段与单源上限。
 - 离线回放（`offline` 连接器与 `fixtures/`）只用于离线测试与重放，不改变任何来源的适配状态，
   也不把回放内容当作线上证据。
-- 时间窗沿用 `config/thresholds.v1.json`：默认近 36 个月，项目和背景最多回看 60 个月，高置信仍需在
-  36 个月内交叉核验；采购窗口优先近 12 个月并按公告实际截止日追版本。检索命中数不进入客户评分。
+- `config/thresholds.v1.json` 将默认时间窗设为近 36 个月，项目和背景最多回看 60 个月。
+  采购窗口优先查近 12 个月，再按公告实际截止日追版本。评分使用已核证据所支持的锚点。
 
 ## 1. 来源总表
 
@@ -51,7 +51,7 @@
 | S36 | 集团公司官网执行单元和项目新闻 | [nonfemet.com 站内搜索](https://www.nonfemet.com/info/search) | company_site_directory | article_text | 近 3 年，按报道公开日 | 按登记主题与执行单元检索公司官网；执行单元归属、建设与资质时效以正文为准 | 已适配（默认启用） | Q08 基地、执行单元与建设动态 |
 | S37 | 广东省公共资源交易平台公开工程建设公告 | [ygp.gdzwfw.gov.cn](https://ygp.gdzwfw.gov.cn/ggzy-portal/) | guangdong_public_trading | article_text | 默认近期；确切公开日可追同项目 | 按工程题名、交易项目号、执行单位或采购人查询；正文核交易分类、时间与标包 | 已适配（默认启用） | Q14/Q15 标包、结果与合同 |
 | S38 | 北京市科委公开立项公告检索 | [kw.beijing.gov.cn](https://kw.beijing.gov.cn/so/seek-app-api/search) | grant_directory | metadata | 按立项年度 | 以已读原件上的课题题名和资助类别查询公开立项清单，按同一表行复核负责人、单位、经费与期限 | 已适配（默认启用） | Q05 地方立项与经费 |
-| S39 | Europe PMC 开放论文方法与结果原件 | [ebi.ac.uk/europepmc](https://www.ebi.ac.uk/europepmc/webservices/rest) | open_paper_methods | full_text | 按原始发表日 | 按已发现的 DOI 或 PMCID 查询开放 XML；无开放正文时保留缺口 | 已适配（默认启用） | Q02 方法与结果原件 |
+| S39 | 开放论文方法、结果与补充材料 | [Europe PMC](https://www.ebi.ac.uk/europepmc/webservices/rest)、[Figshare](https://docs.figshare.com/) | open_paper_methods | full_text / article_text | 依据原件公开日期 | 按已发现的 DOI 或 PMCID 查开放正文。档案无全文时，按原论文 DOI 查公开补充 PDF。 | 已适配（默认启用） | Q02 方法与结果原件 |
 | S40 | 实验室和质检运行公开原件 | [api.bocha.cn](https://api.bocha.cn/) | lab_operations | article_text | 近 3 年 | 通过已登记网页发现接口定位官方送样、仪器状态和实验室运行原件；同校制度与模板只作背景 | 已适配（默认启用） | Q04 送样、仪器状态与周转 |
 | S41 | 同一项目验收、运行与披露原件追溯 | [api.bocha.cn](https://api.bocha.cn/) | project_trace | article_text | 按项目阶段与公开日 | 只从已读预算行或基地项目原件启动精确追证；分开制造、环评验收、募资结项、计量与运行 | 已适配（默认启用） | Q26 同项目反证与阶段 |
 | S42 | 中国建材集团公开招采公告 | [c.cnbm.com.cn](https://c.cnbm.com.cn/cnbm-portal-view/) | cnbm_procurement | article_text | 优先近 12 个月 | 由已核公司或子公司法人查找招采原件；公开列表与正文核对编号、法人与时间 | 已适配（默认启用） | Q15/Q26 招采结果与反证 |
@@ -76,7 +76,7 @@
 | S36 | company_site_directory | 公司官网按执行单元与主题检索 | 每源 ≤10；归属以正文为准 |
 | S37 | guangdong_public_trading | 广东交易平台按题名/项目号/采购人查询 | 每源 ≤10；正文核时间与标包 |
 | S38 | grant_directory | 北京科委公开立项清单检索 | 每源 ≤20；须回同一表行复核 |
-| S39 | open_paper_methods | 按 DOI/PMCID 取开放方法与结果 | 每源 ≤1；无开放正文留缺口 |
+| S39 | open_paper_methods | 按 DOI/PMCID 查开放方法、结果与公开补充材料 | 每次至多一个候选，检索和回读按请求计费 |
 | S40 | lab_operations | 官方送样、仪器状态与实验室运行原件 | 每源 ≤10；同校制度只作背景 |
 | S41 | project_trace | 从已读预算行/基地项目追同项目阶段 | 每源 ≤10；须回原文与主体 |
 | S42 | cnbm_procurement | 中国建材招采按法人/项目检索 | 每源 ≤10；独立采购单独成包 |

@@ -6,13 +6,13 @@ Order of decisions:
    purchase window (awarded/terminated/accepted/operational closes only *this*
    opportunity), qualification fail;
 2. missing formal total, window not verified or unresolved major risk -> verify list;
-3. ``s >= 70`` with high/medium confidence, qualification pass, a checked open
-   window and no unresolved major risk -> priority;
+3. ``s >= 70`` with qualification pass, a checked open window and no
+   unresolved major risk -> priority;
 4. ``40 <= s < 70`` -> verify;
 5. ``s < 40`` with sufficient evidence -> excluded, otherwise verify.
 
 Each track and tier is sorted by
-score, confidence, evidence date, pain and compliance risk. A confirmed
+score, evidence date, pain and compliance risk. A confirmed
 upcoming deadline orders tied priority entries for display before opportunity ID;
 opportunities without a formal total are placed at the end of their tier with
 ``rank=None``.
@@ -23,10 +23,10 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
+from ..academic_papers import COOPERATIVE_PAPER_TASK_REASON
 from ..domain import (
     PROCUREMENT_DEADLINE_WINDOWS,
     ClaimStatus,
-    Confidence,
     Opportunity,
     OpportunityScore,
     Support,
@@ -58,16 +58,6 @@ def _attr(obj: Any, name: str, default: Any = None) -> Any:
 
 def _value(value: Any) -> Any:
     return getattr(value, "value", value)
-
-
-def _confidence(score: OpportunityScore) -> Confidence | None:
-    value = _attr(score, "confidence", None)
-    if value is None or isinstance(value, Confidence):
-        return value
-    try:
-        return Confidence(str(value))
-    except ValueError:
-        return None
 
 
 def _window(opportunity: Opportunity) -> str:
@@ -124,17 +114,15 @@ def _hard_gate_evidence(opportunity: Opportunity, claims: Sequence[Any], config:
             continue
         if _value(_attr(claim, "support", Support.SUPPORT)) != Support.SUPPORT.value:
             continue
+        if COOPERATIVE_PAPER_TASK_REASON in (_attr(claim, "reasons", ()) or ()):
+            continue
         if str(_attr(claim, "fact_class", "") or "") in qualifying:
             return True
     return False
 
 
 def _evidence_sufficient(score: OpportunityScore) -> bool:
-    if not bool(_attr(score, "complete", False)):
-        return False
-    if _confidence(score) not in (Confidence.HIGH, Confidence.MEDIUM):
-        return False
-    return _qualification_status(score) == "pass"
+    return bool(_attr(score, "complete", False)) and _qualification_status(score) == "pass"
 
 
 # --------------------------------------------------------------------------- #
@@ -172,16 +160,11 @@ def tier_for(
         return Tier.VERIFY
 
     total = float(_attr(score, "s"))
-    confidence = _confidence(score)
     qualifying = _qualification_status(score) == "pass"
 
     # 3) priority ---------------------------------------------------------- #
     if total >= float(config.thresholds.priority_min):
-        if (
-            confidence in (Confidence.HIGH, Confidence.MEDIUM)
-            and qualifying
-            and _hard_gate_evidence(opportunity, claims, config)
-        ):
+        if qualifying and _hard_gate_evidence(opportunity, claims, config):
             return Tier.PRIORITY
         return Tier.VERIFY
 
@@ -238,8 +221,6 @@ def ordering_keys(score: OpportunityScore, config: Any, *, opportunity: Opportun
     """Deterministic sort key described in CONTRACTS §5.4."""
     total = _attr(score, "s", None)
     total_value = float(total) if total is not None else 0.0
-    confidence = _confidence(score)
-    confidence_rank = confidence.rank if confidence else 0
     opportunity_id = str(_attr(score, "opportunity_id", "") or "")
     deadline = _attr(opportunity, "window_deadline")
     upcoming_deadline = (util.parse_date(deadline)
@@ -248,7 +229,6 @@ def ordering_keys(score: OpportunityScore, config: Any, *, opportunity: Opportun
                          and util.deadline_state(deadline, cutoff) == "upcoming" else None)
     return (
         -total_value,
-        -confidence_rank,
         -_latest_ordinal(score),
         -_pain_anchor(score),
         _compliance_risk(score),
@@ -306,7 +286,7 @@ def rank_scores(scores: Any, opportunities: Any, config: Any, *,
         previous_key = None
         rank = None
         for index, score in enumerate(formal, start=1):
-            rank_key = ordering_keys(score, config)[:5]
+            rank_key = ordering_keys(score, config)[:4]
             if previous_key != rank_key:
                 rank = index
                 previous_key = rank_key
@@ -321,7 +301,7 @@ def rank_scores(scores: Any, opportunities: Any, config: Any, *,
 def representative_scores(scores: Any, opportunities: Any) -> dict[str, str]:
     """One representative opportunity per entity (V2 §4: 代表单元).
 
-    Prefer a formal (complete) score, then total, confidence, latest evidence,
+    Prefer a formal (complete) score, then total, latest evidence,
     pain and finally the smaller opportunity id for determinism.
     """
     score_list = _as_score_list(scores)
@@ -336,11 +316,9 @@ def representative_scores(scores: Any, opportunities: Any) -> dict[str, str]:
     for entity_id, candidates in grouped.items():
         def _key(score: Any) -> tuple:
             formal = 1 if _attr(score, "s", None) is not None else 0
-            confidence = _confidence(score)
             return (
                 -formal,
                 -float(_attr(score, "s", 0) or 0),
-                -(confidence.rank if confidence else 0),
                 -_latest_ordinal(score),
                 -_pain_anchor(score),
                 str(_attr(score, "opportunity_id", "") or ""),

@@ -152,6 +152,7 @@ class ExperimentTimelineTests(unittest.TestCase):
         store = Mock()
         store.list_tasks.return_value = [self.search]
         store.find_document.return_value = self.paper
+        store.list_documents.return_value = [self.paper]
         store.list_observations.return_value = [self.paper_read]
         store.get_document_text.return_value = self.original
         store.get_task.return_value = self.search

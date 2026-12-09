@@ -1,17 +1,14 @@
-"""Source independence for evidence confidence.
+"""Identify duplicate and derived sources behind evidence.
 
 Two claims may quote different URLs and still rest on the same original event:
 the same announcement mirrored by another outlet, a preprint + journal version +
 index record of one paper, or a group-level disclosure repeated in several
-filings.  ``thresholds.confidence`` only allows "high" when at least two
-*source-formation-independent* public sources cross-support the same business
-judgement, so every confidence computation goes through this module.
+filings.
 
 Deliberately conservative: whenever two documents look like the same original
 event (same source family / content fingerprint / version chain / title +
 publisher, or two index-like records of one title), they count as **one**
-source.  Under-counting independence can lower a confidence but can never
-manufacture a "high" confidence from a single original event.
+source.
 """
 
 from __future__ import annotations
@@ -198,9 +195,8 @@ def _claim_documents(claims: Iterable[Any], documents: Mapping[str, DocumentVers
 def independent_source_count(claims: Iterable[Any], documents: Mapping[str, DocumentVersion]) -> int:
     """Number of independent original events behind ``claims``.
 
-    ``manual_transcription`` documents never count towards the two independent
-    sources required by "high" confidence (they may still be the one reliable
-    source used by "medium").
+    A manual transcription represents its original event and never adds an
+    independent original on its own.
     """
     docs = _claim_documents(claims, documents)
     if not docs:

@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from datetime import date
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from types import SimpleNamespace
 
 from mca_harness import app, domain, util
+from mca_harness.evidence.verifier import VerifyContext, verify_claim
 from mca_harness.reporting.comprehensive import _rejected_rows
 from mca_harness.tools import build_registry
 from mca_harness.tools.base import ConnectorContext, ReadRequest, SearchRequest, dedupe_items
@@ -102,6 +104,75 @@ class OfficialGrantRouteTests(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 self.assertFalse(reservations)
                 self.assertFalse(result.retry_allowed)
+
+
+class AcademicProcurementDiscoveryTests(unittest.TestCase):
+    def test_q14_keeps_equipment_and_finds_an_institution_notice_without_a_scholar(self):
+        config = app.load_rules()
+        buyer = "中国科学院上海硅酸盐研究所"
+        scholar = "示例研究员"
+        equipment = "高精度激光加热基座晶体生长炉"
+        url = "https://www.ccgp.gov.cn/cggg/zygg/gkzb/202612/t20261202_123456.htm"
+        transport = _FakeTransport(_response({"data": {"webPages": {"value": [
+            {"name": f"{buyer}{equipment}公开招标公告", "url": url},
+            {"name": f"另一研究所{equipment}采购公告", "url": "https://www.ccgp.gov.cn/other.htm"},
+            {"name": f"{buyer}{equipment}采购公告", "url": "https://mirror.example.com/copy.htm"},
+            {"name": f"{buyer}研究团队", "url": "https://www.ccgp.gov.cn/team.htm"},
+        ]}}}))
+        entity = domain.Entity("E-PROC", "R-PROC", domain.Track.ACADEMIC, scholar, primary_unit=buyer)
+        opportunity = domain.Opportunity("O-PROC", "R-PROC", "E-PROC", domain.Track.ACADEMIC, buyer, "晶体研究")
+        for proposed_sources, source_id, stage in (
+            (("S09",), "S09", "采购意向"),
+            (("S10",), "S10", "招标公告"),
+            (("S34", "S35", "S37"), "S29", "招标公告"),
+        ):
+            with self.subTest(sources=proposed_sources), patch.dict(os.environ, {"BOCHA_API_KEY": "fixture-key"}):
+                registry = build_registry(config, config.policy, None, transport=transport)
+                task = domain.QueryTask(
+                    f"T-{source_id}", "R-PROC", "O-PROC", "Q14", "单位采购", "search_records",
+                    sources=proposed_sources, params={"query": f"“{scholar}” “{buyer}” {equipment} 采购意向 公告"},
+                    idempotency_key=source_id,
+                )
+                result = registry.execute(task, opportunity, entity)
+                observation = result.observation
+                self.assertEqual(observation.status, domain.ObsStatus.OK)
+                self.assertEqual(observation.request_count, 1)
+                self.assertEqual([item.url for item in observation.items], [url])
+                self.assertFalse(result.documents)
+                item = observation.items[0]
+                self.assertEqual(item.source_id, source_id)
+                self.assertEqual(item.doc_type, domain.DocType.PROCUREMENT_NOTICE)
+                self.assertEqual(item.access_level, domain.AccessLevel.METADATA)
+                self.assertEqual(item.identifiers["candidate_scope"], "institution_lead")
+                query = json.loads(transport.calls[-1].body)["query"]
+                self.assertEqual(query, f'"{buyer}" {equipment} {stage}')
+                route = observation.actual_params["discovery_routes"][source_id]
+                self.assertEqual(route["mode"], "academic_procurement_discovery")
+                self.assertEqual(route["query"], query)
+
+    def test_institution_notice_without_reference_cannot_score_the_scholars_willingness(self):
+        config = app.load_rules()
+        buyer = "示例材料研究所"
+        entity = domain.Entity("E-PROC", "R-PROC", domain.Track.ACADEMIC, "示例研究员", primary_unit=buyer)
+        opportunity = domain.Opportunity("O-PROC", "R-PROC", "E-PROC", domain.Track.ACADEMIC, buyer, "晶体研究")
+        document = domain.DocumentVersion(
+            "D-PROC", "R-PROC", "S10", "https://www.ccgp.gov.cn/cggg/zygg/gkzb/202612/example.htm",
+            title=f"{buyer}晶体生长炉采购公告", doc_type=domain.DocType.PROCUREMENT_NOTICE,
+            publish_date="2026-12-02", access_level=domain.AccessLevel.ARTICLE_TEXT,
+            identifiers={"candidate_scope": "institution_lead"},
+        )
+        quote = (f"采购人：{buyer}\n本单位启动晶体生长炉采购。\n"
+                 "项目采购预算为人民币212万元，提交截止时间为2026年12月23日。")
+        context = VerifyContext("R-PROC", date(2026, 12, 3), config, None, opportunity, entity,
+                                {document.document_id: document}, {document.document_id: quote})
+        proposal = domain.ClaimProposal(
+            "WIL-FORMAL", domain.Dimension.WILLINGNESS, "本单位启动晶体生长炉采购。", quote, "正文",
+            document.document_id, "S10", applicable_unit=buyer, fact_class="willingness.formal_active",
+        )
+        decision = verify_claim(proposal, context, now="2026-12-03T10:00:00Z")
+        self.assertTrue(decision.needs_review)
+        self.assertEqual(decision.reason_code, domain.RC.R_REVIEW_REQUIRED)
+        self.assertIsNone(decision.claim.validated_anchor)
 
 
 class ProcurementPublisherTests(unittest.TestCase):
@@ -540,10 +611,11 @@ class InstitutionDirectoryTests(unittest.TestCase):
                 "QT-DIRECTORY", "R-DIRECTORY", "O-DIRECTORY", card_id, "定位原件",
                 "search_records", ("S29",), {"query": "张力"}, idempotency_key=card_id)
             plan = registry._plan_search(task, opportunity, entity)
-            self.assertEqual(plan.request.sources, ("S33", "S29") if card_id == "Q01" else ("S33", "S29", "S05"))
+            expected_sources = ("S33", "S29") if card_id == "Q01" else ("S33", "S29", "S05", "S43")
+            self.assertEqual(plan.request.sources, expected_sources)
         opportunity.execution_unit = entity.primary_unit = "其他大学"
         plan = registry._plan_search(task, opportunity, entity)
-        self.assertEqual(plan.request.sources, ("S29", "S05"))
+        self.assertEqual(plan.request.sources, ("S29", "S05", "S43"))
 
     def test_registered_university_index_can_find_equipment_without_search_provider(self):
         records = [

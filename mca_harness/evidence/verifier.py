@@ -11,8 +11,8 @@ Every proposed fact passes four checks before it can enter the score:
    for qualification facts (``purchase.group_revenue`` / identity), except that
    group-level *background* facts may be registered unscored; the judgement
    key's scope and the claim scope must be compatible.
-3. **时间** -- ``publish_date`` must exist and be <= the run cutoff day; the
-   window is 60 months for project/background facts and 36 months otherwise.
+3. **时间** -- The cutoff bounds publication dates and observation dates for
+   verified university profiles. The latter may support the lowest direction anchor.
 4. **来源与反证** -- the source family / independence key is recorded;
    ``support="rebuttal"`` is only valid for 0-anchor facts; contradicting
    support/rebuttal evidence for the same judgement key is reported by
@@ -33,6 +33,7 @@ from decimal import Decimal
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
+from ..academic_papers import COOPERATIVE_PAPER_TASK_REASON
 from ..config import Config
 from ..domain import (
     AccessLevel,
@@ -41,24 +42,28 @@ from ..domain import (
     ClaimProposal,
     ClaimStatus,
     CitationExcerpt,
-    Confidence,
     Conflict,
     Dimension,
     DocType,
+    DocumentVersion,
     Entity,
     Opportunity,
     RC,
     Support,
+    ToolObservation,
     Track,
     entity_unit_matches,
     opportunity_unit_matches,
 )
 from ..errors import VerificationError
 from ..store import Store
+from ..tools.academic_funding import (
+    INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records,
+)
+from ..tools.academic_identity import author_metadata_lines
 from ..tools.annual_project_rows import construction_budget_rows
 from ..tools.procurement_attachments import attachment_role
 from ..tools.connectors.regional_projects import NAMED_ALLOCATION, REGIONAL_TOTAL, project_mentioned
-from ..decision.confidence import claim_confidence
 from . import independence
 from .financial_tables import (
     ISSUER_RD_EXPENSE_WEAK_REASON, annual_revenue_cells, cited_annual_issuer_rd_expense, cited_annual_revenue,
@@ -69,6 +74,9 @@ from .procurement import academic_procurement_role
 QUALIFICATION_FACT_CLASSES = frozenset({"direction.identity", "purchase.group_revenue"})
 #: purchase-lifecycle facts only update the opportunity window (never a score)
 WINDOW_EVENT_FACT_CLASS = "willingness.procurement_event"
+UNDATED_EVIDENCE = "N_UNDATED_EVIDENCE"
+BODY_DATE_REASON = "N_BODY_DATE:"
+PERSONAL_DIRECTION_REASON = "N_PERSONAL_DIRECTION:"
 #: fact classes allowed to carry ``claim_scope == "group"`` with support
 GROUP_SCOPE_FACT_CLASSES = frozenset({"purchase.group_revenue", "direction.identity"})
 
@@ -94,6 +102,29 @@ _COMPUTATIONAL_EVIDENCE = re.compile(
     r"finite[ -]element (?:solvers?|analys[ei]s|simulations?|model(?:s|ing|ling)?))\b",
     re.I,
 )
+_PAPER_THEORY_EVIDENCE = re.compile(
+    _COMPUTATIONAL_EVIDENCE.pattern
+    + r"|理论(?:计算|模拟|预测)|仿真|\b(?:first[- ]principles (?:calculations?|computations?)|"
+    r"theoretical (?:calculations?|simulations?|predictions?)|"
+    r"ab initio (?:calculations?|simulations?)|"
+    r"climbing image nudged elastic band|CI-\s*NEB|computational hydrogen electrode|"
+    r"generalized gradient approximation|exchange.correlation functional)\b",
+    re.I,
+)
+_PAPER_THEORY_ONLY = re.compile(
+    r"(?:不构成|不涉及|未开展|未进行)(?:本研究的|该项)?(?:实际|实物|物理)?(?:实验|试验|测量|表征)|"
+    r"(?:仅有|仅为|只进行|纯)(?:理论|计算|模拟)|\b(?:purely|exclusively) theoretical\b",
+    re.I,
+)
+_PAPER_FUNDING_FIELD = re.compile(
+    r"^(?:论文索引(?:资助方|资助编号)|资助编号|基金编号|indexed (?:funder|grant number))\s*[:：]",
+    re.I,
+)
+_PAPER_METADATA_FIELD = re.compile(
+    r"^(?:标题|题名|出版日|出版者|期刊|署名|署名机构|作者|作者单位|单位|DOI|title|authors?|"
+    r"affiliations?|publisher|journal)\s*[:：]|^(?:摘要|abstract)\s*[:：]?\s*$",
+    re.I,
+)
 _PHYSICAL_EXPERIMENT = re.compile(
     r"实测|(?:进行了|完成了|采用).{0,8}实物(?:实验|测量|表征)|实际(?:制样|制备|测试|表征|测量)|"
     r"(?:实验|试验)(?:测得|观测)|(?:开展了|进行了|完成了)[^。；]{0,30}"
@@ -110,6 +141,112 @@ _PHYSICAL_EXPERIMENT = re.compile(
     r"(?:was|were)\s+(?:tested|measured)\b",
     re.I,
 )
+_PAPER_PREPARATION_ACTION = r"(?:prepared|fabricated|synthesi[sz]ed|cast|deposited|grown|assembled)"
+_PAPER_MEASUREMENT_ACTION = r"(?:tested|measured|characteri[sz]ed|imaged|scanned)"
+_PAPER_COMPLETED_PASSIVE = r"(?:was|were|(?:has|have) been)\s+(?:\w+ly\s+){0,2}"
+_REPORTED_FABRICATION = re.compile(
+    rf"\b(?:{_PAPER_COMPLETED_PASSIVE}{_PAPER_PREPARATION_ACTION}|"
+    rf"(?:we|the authors)\s+{_PAPER_PREPARATION_ACTION})\b|"
+    rf"\b{_PAPER_COMPLETED_PASSIVE}(?!(?:simulated|model(?:l)?ed|predicted|computed|"
+    r"estimated|approximated)\b)[a-z]+ed\s+(?:by|via)\s+"
+    r"(?:reacting|mixing|heating|cooling|annealing|casting|pressing|grinding|depositing)\b|"
+    r"(?:制备|合成|制样|沉积|生长)(?:了|完成)|(?:完成|成功)(?:了)?(?:制备|合成|制样|沉积|生长)|"
+    r"(?:样品|试样|试件)[^。；]{0,20}(?:经|已)[^。；]{0,20}(?:制备|合成|成型)",
+    re.I,
+)
+_REPORTED_MEASUREMENT = re.compile(
+    rf"\b(?:{_PAPER_COMPLETED_PASSIVE}{_PAPER_MEASUREMENT_ACTION}|"
+    rf"(?:we|the authors)\s+{_PAPER_MEASUREMENT_ACTION})\b|"
+    r"\b(?:was|were) used to (?:image|test|measure|characteri[sz]e|scan)\b|"
+    r"实验测得|实测|(?:完成|开展|进行了)(?:了)?[^。；]{0,24}(?:表征|测试|测量)|"
+    r"(?:表征|测试|测量)(?:了|结果显示)",
+    re.I,
+)
+_OTHER_STUDY_EXPERIMENT = re.compile(
+    r"^\s*(?:according to|as (?:has been )?(?:reported|shown|observed|demonstrated) by)"
+    r"[^.;]{0,95}(?:et al\b|(?:previous|prior|published) (?:stud(?:y|ies)|work|results?))|"
+    rf"\b(?:"
+    rf"in (?:an? |the )?(?:earlier|previous|prior) (?:stud(?:y|ies)|work|reports?)|"
+    rf"(?:previously|earlier) {_PAPER_PREPARATION_ACTION}|"
+    r"(?:literature|published) (?:data|values) (?:were|was)|"
+    r"(?:stud(?:y|ies)|work|research) by [^.;]{1,50}(?:reported|found|measured))\b|"
+    r"(?:已有|既有|既往|前人|他人|以往)研究(?:显示|表明|报道)|据[^。；]{0,20}(?:报道|文献)",
+    re.I,
+)
+_NONPHYSICAL_EXPERIMENT = re.compile(
+    r"\b(?:virtually|numerically|hypothetically|in principle|virtual|hypothetical)\b|"
+    r"\b(?:would|could|may|might|will|should) be (?:prepared|fabricated|synthesi[sz]ed|"
+    r"tested|measured|characteri[sz]ed)\b|理论上|仅用于(?:演示|模拟)|虚拟(?:生成|模型|环境)",
+    re.I,
+)
+_PAPER_ETHICS_APPROVAL = re.compile(
+    r"伦理[^。；]{0,20}(?:审批|审查|批准|批件|审批号|批准号)|"
+    r"\b(?:approv(?:al|ed) (?:by|from) (?:the )?[^.;]{0,100}(?:ethics?|review committee|review board)|"
+    r"animal experiments?[^.;]{0,55}(?:was|were) approved|ethics? approval)\b",
+    re.I,
+)
+_PAPER_ROLE_ASSERTION = re.compile(
+    r"(?:依托|委托|外包|交由|由)[^，。；]{0,32}(?:开展|负责|执行|完成|实施|制样|检测|测试|表征|操作|承担)|"
+    r"(?<![所用基由属限源鉴])(?:在|于)(?:(?!署名)[^，。；]){1,32}"
+    r"(?:开展|执行|完成|实施|制备|表征|进行(?:了)?(?:试验|实验|测试))|"
+    r"(?:执行方|承担方|实施方|实际测试方|测试单位|执行单位|设备归属|设备所有方)(?:为|是|系|属于)|"
+    r"设备由[^，。；]{0,25}所有|"
+    r"(?:院|大学|中心|实验室|课题组|团队|本组|本单位)(?:负责|执行|完成|承担)(?:了)?"
+    r"(?:实验|试验|表征|制样|测量|测试)|"
+    r"(?:自行|独立|亲自|自主)(?:制备|合成|开展|执行|完成|表征|测量|测试|验证)|"
+    r"\b(?:performed|conducted|carried out|executed|completed) (?:by|at)\b|"
+    r"\b(?:owned|operated) by\b",
+    re.I,
+)
+_PAPER_ROLE_EVIDENCE = re.compile(
+    r"(?:由|为)[^。；]{1,46}(?:开展|执行|负责|完成|实施|制样|检测|测试|表征|操作|承担)|"
+    r"(?:在|于)[^。；]{1,46}(?:开展|执行|完成|实施|制备|表征|进行(?:了)?(?:试验|实验|测试))|"
+    r"(?:院|大学|中心|实验室|课题组|团队)(?:负责|执行|完成|承担)(?:了)?(?:实验|试验|表征|制样|测量|测试)|"
+    r"\b(?:performed|conducted|carried out|executed|completed|operated|owned) (?:by|at) "
+    r"(?!(?:all|one|the same|room temperature|ambient|the authors|us)\b)[^.;]{2,80}",
+    re.I,
+)
+_APPROVAL_ROLE_INFERENCE = re.compile(
+    r"(?:据此|由此|提示|推断|意味着|说明|表明)[^。；]{0,55}"
+    r"(?:执行|开展|负责|承担|归属|自做|自测|外协)|"
+    r"(?:由|在|依托)(?:该|上述)(?:院|机构|审批单位|委员会)[^。；]{0,25}"
+    r"(?:执行|开展|负责|承担|完成)",
+)
+_PAPER_COOPERATION = re.compile(
+    r"(?:合作|联合|合著|共同发表|共同署名)(?:研究|论文|实验|任务)|合著论文|合作研究|"
+    r"(?:合著|共同)作者|以[^。；]{0,30}署名参与|"
+    r"\b(?:collaborative (?:study|research)|coauthor(?:ed|ship)?|joint study)\b",
+    re.I,
+)
+_PAPER_REPORTED_STUDY = re.compile(r"^同一研究")
+_PAPER_BATCH_SCALE = re.compile(
+    r"\b(?:[2-9]|[1-9]\d+|two|three|four|five|six|several|multiple|different|independent|"
+    r"separate|replicate)(?: [a-z-]+){0,2} (?:batches|lots)\b|"
+    r"\b(?:independently (?:prepared|fabricated|synthesi[sz]ed|processed)|independent) "
+    r"(?:replicate |[a-z-]+ )?(?:samples|specimens|batches|runs|replicates)\b|"
+    r"\b(?:high[- ]throughput |batch[- ])(?:testing|fabrication|synthesis|screening|"
+    r"analysis|processing|characteri[sz]ation|measurements?)\b|"
+    r"\b(?:high[- ]throughput|parallel) (?:\d+[- ]well|[a-z-]+(?: system| platform| array))\b|"
+    r"(?:[2-9]|[1-9]\d+|[二三四五六七八九十两多]|多个)[个组套]?(?:独立)?(?:批次|批样品|组试样)|"
+    r"(?:独立制备|独立合成|独立试验|独立批次|分批制备|分批表征|"
+    r"(?:高通量|批量|并行)(?:制备|合成|筛选|测试|测量|表征|处理))",
+    re.I,
+)
+_PAPER_BATCH_ACTIVITY = re.compile(
+    r"\b(?:prepared|fabricated|synthesi[sz]ed|produced|processed|tested|screened|"
+    r"measured|characteri[sz]ed|assayed|analy[sz]ed|performed|conducted|used|"
+    r"selected from|collected from)\b|"
+    r"采用|制备了|完成|制得|测得|实测|实际|已(?:制备|测试|表征|运行)|进行(?:了)?(?:测试|表征)",
+    re.I,
+)
+_PLANNED_PAPER_BATCHES = re.compile(
+    r"\b(?:planned|proposed|intended) to\b|"
+    r"\b(?:will|would|could|should|might) (?:be )?"
+    r"(?:prepare[ds]?|test(?:ed)?|fabricate[ds]?|process(?:ed)?|measure[ds]?|screen(?:ed)?)\b|"
+    r"(?:拟|计划|预计|将要)(?:开展|进行|实施|制备|表征|测试)",
+    re.I,
+)
+_PAPER_CLAUSE = re.compile(r"[。；;!?！？\n]|(?<!et al)(?<=\w)\.(?=\s)", re.I)
 _PHYSICAL_EXPERIMENT_ASSERTION = re.compile(
     r"(?:含|包含|完成|开展|进行|给出|已)实测|实测(?:了|测得|得出|结果(?:显示|表明)|验证)|"
     r"(?:实际|实物)(?:制样|制备|实验|试验|测试|表征|测量)|"
@@ -118,12 +255,22 @@ _PHYSICAL_EXPERIMENT_ASSERTION = re.compile(
     r"(?:实验|试验)(?:测得|观测到)|\b(?:measured experimentally|experimentally measured)\b",
     re.I,
 )
+_EXPERIMENT_DENIAL = re.compile(
+    r"(?:未|没有)(?:进行|开展|实施|完成|做)(?:任何)?(?:实物|物理|实际)?(?:实验|试验|制样|测试|测量)|"
+    r"仅(?:用|采用|通过)[^。；,]{0,18}(?:计算|模拟|仿真)|"
+    r"\b(?:no (?:physical |laboratory )?(?:tests?|experiments?) (?:was|were) (?:performed|conducted|carried out)|"
+    r"no\s+(?:(?!(?:when|while|after|before|once|as|because|although|if|that|where|which|was|were)\b)[\w-]+\s+){1,8}"
+    r"(?:was|were)\s+(?:fabricated|prepared|cast|synthesi[sz]ed)|"
+    r"(?:was|were)\s+(?:not|never)\s+(?:fabricated|prepared|cast|synthesi[sz]ed|tested|measured|performed)|"
+    r"(?:fabricated|prepared|tested)\s+(?:by|using|via|in)\s+(?:finite[- ]element |numerical )?simulations?)\b",
+    re.I,
+)
 _EXPERIMENT_NOT_OBSERVED = re.compile(
     r"(?:(?<!模)拟|计划|尚未|未能|未曾|将要|将于|需要|待)[^。；,]{0,18}"
     r"(?:实测|(?:实施|进行|开展|完成)[^。；,]{0,14}(?:试验|实验|表征|测量))|"
-    r"虚拟(?:试样|样品|试件)|仅(?:用|采用|通过)[^。；,]{0,18}(?:计算|模拟|仿真)|"
+    r"虚拟(?:试样|样品|试件)|"
     r"\b(?:virtual specimens?|virtual samples?|simulated (?:uniaxial |triaxial )?(?:compression )?tests?|"
-    r"no (?:physical |laboratory )?(?:tests?|experiments?)|planned (?:tests?|experiments?))\b",
+    r"no (?:physical |laboratory )?(?:tests?|experiments?)|planned (?:tests?|experiments?))\b|" + _EXPERIMENT_DENIAL.pattern,
     re.I,
 )
 _UNREPORTED_OBSERVATION = re.compile(
@@ -145,6 +292,18 @@ _OBSERVED_PAIN = re.compile(
     r"(?:排队|耗时|周转|积压|复测)(?:日志|记录|率统计)|"
     r"\b(?:observed|measured|recorded)\s+(?:wait(?:ing)? time|turnaround|backlog|delay|throughput)\b",
     re.I,
+)
+_OPERATIONAL_WORKLOAD = re.compile(
+    r"耗时|费时|人时|工时|人工负担|周转|样品积压|重复(?:人工|操作|制样)|每批(?:等待|处理|送样|耗费)|"
+    r"\b(?:labor[- ]intensive|labour[- ]intensive|time[- ]consuming|operator hours?|"
+    r"backlog|retests?|waiting time|turnaround time|repeated manual|"
+    r"\d+ (?:samples|specimens|batches) per (?:hour|shift|day))\b",
+    re.IGNORECASE,
+)
+_FACILITY_INVENTORY = re.compile(
+    r"设备(?:清单|目录|一览)|(?:实验|测试|表征)(?:室|平台).{0,10}(?:建有|配有|配备|配置)|"
+    r"\b(?:equipment inventory|instrument list|(?:lab|facility) (?:is )?equipped with)\b",
+    re.IGNORECASE,
 )
 _PDF_PAGE_LOCATORS = (
     re.compile(r"(?:PDF\s*)?(?:第\s*)?(\d{1,6})(?:\s*[-至到]\s*(\d{1,6}))?\s*页", re.I),
@@ -220,6 +379,9 @@ _COMPLETED_PLANNING_CHECK = re.compile(
     r"建设工程(?:项目)?规划核实(?:证明书|合格证|结果(?:公告|公示)?)|"
     r"竣工规划(?:核实|验收)(?:证明书|合格证|结果(?:公告|公示)?)"
 )
+_PROFILE_RESEARCH_FIELD = re.compile(
+    r"(?:研究方向|研究领域)\s*(?:[:：;；]|为|包括)|\bresearch interests?\s*:", re.I,
+)
 _NAMED_RESEARCH = re.compile(
     r"(?:研究方向|研究领域|论文题目|课题名称|项目名称|获奖项目)\s*[:：]|"
     r"(?:从事|主要研究).{0,28}(?:研究|实验|测试)|"
@@ -285,6 +447,15 @@ _PROJECT_ACTIVITY = re.compile(
 # --------------------------------------------------------------------------- #
 # context
 # --------------------------------------------------------------------------- #
+@dataclass(frozen=True)
+class ExperimentReview:
+    """Semantic review of one exact proposal. A missing citation means the proposal was unsupported."""
+
+    proposal: ClaimProposal
+    citation: CitationExcerpt | None
+    reason: str
+
+
 @dataclass
 class VerifyContext:
     """Everything the verifier may read; no network, no implicit clock."""
@@ -297,6 +468,9 @@ class VerifyContext:
     entity: Entity
     documents: Mapping[str, Any] = field(default_factory=dict)
     texts: Mapping[str, str] = field(default_factory=dict)
+    experiment_reviews: tuple[ExperimentReview, ...] = ()
+    scoring_reviews: tuple[ClaimProposal, ...] = ()
+    current_observations: tuple[ToolObservation, ...] = ()
 
 
 # --------------------------------------------------------------------------- #
@@ -333,6 +507,37 @@ def _access(doc: Any) -> str:
     return str(_value(_attr(doc, "access_level", "")) or "")
 
 
+def index_only_document(doc: Any) -> bool:
+    return _access(doc) in {AccessLevel.METADATA.value, AccessLevel.INDEX.value}
+
+
+def scoring_source_issue(claim: Any, doc: Any, cutoff: str | _dt.date | None) -> str:
+    """Check the original's reading level and date basis for scoring and publication."""
+    from ..academic_papers import topic_only_abstract
+    from .academic_originals import profile_direction_observed_day
+
+    if topic_only_abstract(doc):
+        return "只提供主题文献线索，缺少评估对象归属"
+    if index_only_document(doc):
+        return f"读取层级为 {_access(doc)}，不能支持带原文的分数"
+    anchor = _attr(claim, "validated_anchor", 0)
+    level = int(anchor) if str(anchor) in {"1", "2", "3", "4", "5"} else 0
+    if (_dimension(_attr(claim, "dimension", None)) is Dimension.DIRECTION
+            and _support(_attr(claim, "support", None)) == Support.SUPPORT.value and level):
+        additional = _attr(claim, "additional_citations", ()) or ()
+        passages = (_attr(claim, "quote", ""), *(_attr(item, "quote", "") for item in additional))
+        if issue := _paper_direction_issue(
+            doc, passages, level=level, fact=_attr(claim, "fact", ""),
+        ):
+            return issue
+    if (not util.parse_date(_attr(doc, "publish_date", None))
+            and UNDATED_EVIDENCE not in (_attr(claim, "reasons", ()) or ())
+            and not original_date_note(claim)
+            and not profile_direction_observed_day(claim, doc, cutoff)):
+        return "缺少公开日，无法核验时间窗"
+    return ""
+
+
 def _cutoff(ctx: VerifyContext) -> _dt.date:
     parsed = util.parse_date(ctx.cutoff)
     if parsed is None:
@@ -357,6 +562,23 @@ def window_months_for(fact_class: str, config: Config, *, support: Any = None) -
     if str(fact_class or "") in _PROJECT_WINDOW_FACT_CLASSES:
         return int(config.thresholds.project_window_months)
     return int(config.thresholds.default_window_months)
+
+
+_BODY_DATE = r"(\d{4}[-./年]\d{1,2}[-./月]\d{1,2}日?)"
+_RELEASE_LINE = re.compile(r"(?:发布(?:日期|时间)|公开日期|发文日期)\s*[:：]\s*" + _BODY_DATE)
+_EVENT_LINE = re.compile(r"(?:报告|讲座|讲坛|会议|活动)(?:日期|时间)\s*[:：]\s*" + _BODY_DATE)
+_EVENT_HEADING = re.compile(r"报告|讲座|讲坛|学术预告|研讨会|论坛")
+
+
+def _labelled_original_day(pattern: re.Pattern[str], text: str) -> _dt.date | None:
+    days = {day for value in pattern.findall(text[:2800]) if (day := util.parse_date(value))}
+    return next(iter(days)) if len(days) == 1 else None
+
+
+def original_date_note(claim: Any) -> str:
+    """Return the labelled original date saved by the verifier, when present."""
+    return next((reason.removeprefix(BODY_DATE_REASON) for reason in _attr(claim, "reasons", ()) or ()
+                 if reason.startswith(BODY_DATE_REASON)), "")
 
 
 def _anchor_cap(config: Config, doc: Any) -> int:
@@ -421,28 +643,161 @@ def citation_issue(doc: Any, text: str, citations: Sequence[CitationExcerpt], mi
     return "", ""
 
 
+def requires_experiment_evidence(doc: Any, dimension: Dimension, level: int, fact: str) -> bool:
+    is_paper = _value(_attr(doc, "doc_type", "")) == DocType.PAPER.value
+    asserted = _UNREPORTED_OBSERVATION.sub("", fact)
+    return dimension is Dimension.DIRECTION and (
+        (level >= 3 and is_paper) or bool(_PHYSICAL_EXPERIMENT_ASSERTION.search(asserted))
+    )
+
+
+def _has_observed_experiment(quote: str) -> bool:
+    for clause in _PAPER_CLAUSE.split(quote):
+        if (_EXPERIMENT_NOT_OBSERVED.search(clause) or _OTHER_STUDY_EXPERIMENT.search(clause)
+                or _NONPHYSICAL_EXPERIMENT.search(clause)):
+            continue
+        observed = _UNREPORTED_OBSERVATION.sub("", clause)
+        if _PHYSICAL_EXPERIMENT.search(observed) or (
+                (_REPORTED_FABRICATION.search(observed) or _REPORTED_MEASUREMENT.search(observed))
+                and not _COMPUTATIONAL_EVIDENCE.search(observed)):
+            return True
+    return False
+
+
+def _paper_metadata_excerpts(doc: Any, lines: Sequence[str]) -> bool:
+    """Recognize literal excerpts of fields even when the excerpt omits the label."""
+    if not lines:
+        return True
+    source_fields = [_attr(doc, key, "") for key in ("title", "publisher", "publish_date")]
+    source_fields.append((_attr(doc, "identifiers", {}) or {}).get("doi"))
+    author_rows = (_attr(doc, "raw", {}) or {}).get("authorships")
+    authors = []
+    if isinstance(author_rows, (list, tuple)):
+        for row in author_rows:
+            if not isinstance(row, Mapping) or not isinstance(row.get("name"), str):
+                continue
+            institutions = row.get("institutions")
+            if not isinstance(institutions, (list, tuple)):
+                institutions = ()
+            unit_names = [unit for unit in institutions if isinstance(unit, str)]
+            authors.append({"name": row["name"], "institutions": unit_names})
+    source_fields.extend(author_metadata_lines(authors))
+    normalized = [util.norm_for_match(value) for value in source_fields if isinstance(value, str)]
+    return all(not line or any(line in value for value in normalized)
+               for line in map(util.norm_for_match, lines))
+
+
+def _paper_direction_issue(doc: Any, passages: Sequence[str], *, level: int, fact: str) -> str:
+    """Check cited paper content independently of the proposal's score label."""
+    if level < 1 or _value(_attr(doc, "doc_type", "")) != DocType.PAPER.value:
+        return ""
+    snippets = tuple(util.nfkc(quote) for quote in passages if quote)
+    identifiers = _attr(doc, "identifiers", {}) or {}
+    fields = identifiers.get(INDEX_FUNDING_RECORDS)
+    records = ()
+    if isinstance(fields, (list, tuple)):
+        records = index_funding_records((row.get("funder"), row.get("identifier"))
+                                        for row in fields if isinstance(row, Mapping))
+    funding_rows = tuple(util.norm_for_match(index_funding_line(row)) for row in records)
+
+    def funding_excerpt(line: str) -> bool:
+        normalized = util.norm_for_match(line)
+        return bool(_PAPER_FUNDING_FIELD.match(line)
+                    or (normalized and any(normalized in row for row in funding_rows)))
+
+    cited_funding = False
+    substantive: list[str] = []
+    cited_text: list[str] = []
+    for snippet in snippets:
+        content: list[str] = []
+        for value in snippet.splitlines():
+            line = value.strip()
+            if funding_excerpt(line):
+                cited_funding = True
+            elif line and not _PAPER_METADATA_FIELD.match(line):
+                content.append(line)
+        if content:
+            substantive.append(" ".join(content))
+            cited_text.extend(content)
+    if cited_funding and _paper_metadata_excerpts(doc, cited_text):
+        return "论文索引资助方与编号用于追查正式资助原件，方向需另引研究内容或任务。"
+    if level < 2 or any(_has_observed_experiment(quote) for quote in passages):
+        return ""
+    if ((_PAPER_THEORY_ONLY.search(fact) and _PAPER_THEORY_EVIDENCE.search(fact))
+            or (substantive and all(_PAPER_THEORY_EVIDENCE.search(quote)
+                                   or _EXPERIMENT_DENIAL.search(quote) for quote in substantive))):
+        return "所引论文内容仅支持理论或计算。方向 2 档以上需引用可定位的材料方法或实际任务。"
+    return ""
+
+
+def _cited_experiment_action(passages: Sequence[str], action: re.Pattern[str]) -> bool:
+    return any(action.search(clause) and _has_observed_experiment(clause)
+               for passage in passages for clause in _PAPER_CLAUSE.split(passage))
+
+
+def _reported_paper_batches(passages: Sequence[str]) -> bool:
+    """Recognize completed batch work without treating statistical subsamples as batches."""
+    return any(
+        _PAPER_BATCH_SCALE.search(clause) and _PAPER_BATCH_ACTIVITY.search(clause)
+        and not (_EXPERIMENT_NOT_OBSERVED.search(clause) or _OTHER_STUDY_EXPERIMENT.search(clause)
+                 or _NONPHYSICAL_EXPERIMENT.search(clause) or _COMPUTATIONAL_EVIDENCE.search(clause)
+                 or _PLANNED_PAPER_BATCHES.search(clause))
+        for passage in passages for clause in _PAPER_CLAUSE.split(passage)
+    )
+
+
+def _cooperative_paper_task_issue(
+    proposal: ClaimProposal, doc: DocumentVersion, ctx: VerifyContext, passages: Sequence[str],
+) -> str:
+    from ..academic_papers import cited_paper_affiliation_matches
+
+    observations = ctx.store.list_observations(ctx.run_id, ctx.opportunity.opportunity_id) if ctx.store else ()
+    if (not cited_paper_affiliation_matches(doc, proposal.citations, ctx.entity, ctx.opportunity,
+                                           (*observations, *ctx.current_observations), ctx.config)):
+        return "合作研究须引用同一篇论文中列明本人和对应单位的署名行。"
+    if not (_cited_experiment_action(passages, _REPORTED_FABRICATION)
+            and _cited_experiment_action(passages, _REPORTED_MEASUREMENT)):
+        return "合作实物任务须引用本研究明确完成的制备和表征，具体分工待 Q03 另核。"
+    return ""
+
+
+def _experiment_grounding_issue(quote: str, review: ExperimentReview | None, *, scoring: bool) -> str:
+    if review is not None:
+        if review.citation is None:
+            return f"语义复核未支持此档实物任务。{review.reason}"
+        quote = review.citation.quote
+    clauses = [clause for clause in _PAPER_CLAUSE.split(quote) if clause.strip()]
+    nonphysical_only = clauses and all(_NONPHYSICAL_EXPERIMENT.search(clause) for clause in clauses)
+    if (_EXPERIMENT_DENIAL.search(quote) or nonphysical_only
+            or any(_OTHER_STUDY_EXPERIMENT.search(clause) for clause in clauses)):
+        if not _has_observed_experiment(quote):
+            return "实物任务引文明确说明未开展相关实验或相关动作只发生于模拟中"
+    elif scoring and review is None and not _has_observed_experiment(quote):
+        return "实物任务或实测结论需引用实际制样、试验、测量或表征的记录；署名只证明作者归属"
+    return ""
+
+
 def _anchor_grounding_issue(doc: Any, dimension: Dimension, level: int,
                             quote: str, fact: str, *, evidenced_resources: bool = False,
                             project_progress: bool = False) -> str:
     """Keep known non-supporting excerpts at the level their content establishes."""
     measured_pain = dimension is Dimension.PAIN and level >= 2
-    physical_task = dimension is Dimension.DIRECTION and level >= 3
     quote = " ".join(quote.split())
     observed = _UNREPORTED_OBSERVATION.sub("", quote)
     is_paper = _value(_attr(doc, "doc_type", "")) == DocType.PAPER.value
     asserted = _UNREPORTED_OBSERVATION.sub("", fact)
-    if dimension is Dimension.DIRECTION and (
-        (physical_task and is_paper) or _PHYSICAL_EXPERIMENT_ASSERTION.search(asserted)
-    ):
-        has_experiment = any(
-            _PHYSICAL_EXPERIMENT.search(clause) and not _EXPERIMENT_NOT_OBSERVED.search(clause)
-            for clause in re.split(r"[。；;!?！？]|(?<=\w)\.(?=\s)", observed)
-        )
-        if not has_experiment:
-            return "实物任务或实测结论需引用实际制样、试验、测量或表征的记录；署名只证明作者归属"
+    if (dimension is Dimension.PAIN and level == 1 and _FACILITY_INVENTORY.search(quote)
+            and not any(pattern.search(observed) for pattern in (
+                _OBSERVED_PAIN, _OPERATIONAL_WORKLOAD, _SCHEDULING_RULE, _LAB_USAGE_OBSERVED,
+                _PAPER_MANUAL_LOAD,
+            ))):
+        return "设备清单只说明配置。痛点弱档需要工序规则或操作负担的原句。"
     if (measured_pain and is_paper and _COMPUTATIONAL_EVIDENCE.search(quote)
             and not _OBSERVED_PAIN.search(observed)):
         return "引文仅定位到计算或模拟，缺少实物实验或实测记录"
+    if (measured_pain and is_paper
+            and not (_OBSERVED_PAIN.search(observed) or _OPERATIONAL_WORKLOAD.search(observed))):
+        return "本档需要实际工序的负担或周转依据；精度、误差和分辨率等属于实验性能。"
     if measured_pain and _SCHEDULING_RULE.search(quote) and not _OBSERVED_PAIN.search(observed):
         return "引文只给出预约或送样规则，缺少实际等待或积压记录"
     if dimension is Dimension.INTEGRATION and _REALIZED_INTEGRATION.search(asserted):
@@ -478,7 +833,7 @@ def _anchor_grounding_issue(doc: Any, dimension: Dimension, level: int,
 
 
 def _official_historical_context(doc: Any, ctx: VerifyContext, quote: str, key: str) -> bool:
-    if (key not in {"DIR-IDENTITY", "DIR-MENTION", "WIL-TASK"}
+    if (key not in {"DIR-IDENTITY", "DIR-MENTION", "WIL-TASK", "PUR-PROJECT-FUND"}
             or _access(doc) not in {"article_text", "full_text"}):
         return False
     source = _attr(doc, "source_id", "")
@@ -486,6 +841,19 @@ def _official_historical_context(doc: Any, ctx: VerifyContext, quote: str, key: 
     host = util.domain_of(url)
     excerpt = util.norm_for_match(f"{_attr(doc, 'title', '')} {quote}")
     entity_name = _attr(ctx.entity, "canonical_name", "")
+    if key == "PUR-PROJECT-FUND":
+        from ..tools.connectors.academic_portal import campus_root
+
+        unit = _attr(ctx.entity, "primary_unit", "")
+        project = _attr(ctx.opportunity, "project_ref", "")
+        return bool(_attr(ctx.opportunity, "track", None) == Track.ACADEMIC and source in {"S29", "S33"}
+                    and campus_root(url, ctx.config.policy) and entity_name and unit
+                    and util.norm_for_match(entity_name) in util.norm_for_match(quote)
+                    and util.norm_for_match(unit) in util.norm_for_match(quote)
+                    and (not project or util.citations_match_project_ref((quote,), project))
+                    and re.search(r"基金|科研资助", quote)
+                    and re.search(r"正式批准|成功入选|批准立项|获批立项|正式获资助", quote)
+                    and not re.search(r"拟获|拟入选|未获|申报中|候选名单", quote))
     if source == "S33" and _value(_attr(ctx.opportunity, "track", "")) == Track.ACADEMIC.value:
         unit = _attr(ctx.entity, "primary_unit", "")
         return bool(entity_name and unit and util.official_cn_domain_rank(url) in {1, 2}
@@ -696,7 +1064,10 @@ def _lab_subject_is_explicit(ctx: VerifyContext, doc: Any, quote: str) -> bool:
     if project_ref and util.norm_for_match(project_ref) in util.norm_for_match(passage):
         return True
     if _attr(ctx.entity, "track", None) == Track.ACADEMIC:
-        names = (_attr(ctx.entity, "canonical_name", ""), *(_attr(ctx.entity, "aliases", ()) or ()))
+        names = (_attr(ctx.entity, "canonical_name", ""), *(_attr(ctx.entity, "aliases", ()) or ()),
+                 _attr(ctx.entity, "group_name", ""))
+        institution = util.norm_for_match(_attr(ctx.entity, "primary_unit", "") or "")
+        names = tuple(name for name in names if name and util.norm_for_match(name) != institution)
     else:
         names = (_attr(ctx.opportunity, "execution_unit", ""), *(_attr(ctx.opportunity, "unit_aliases", ()) or ()))
     for name in filter(None, names):
@@ -708,6 +1079,46 @@ def _lab_subject_is_explicit(ctx: VerifyContext, doc: Any, quote: str) -> bool:
     return False
 
 
+def _corroborated_direction_origin(ctx: VerifyContext, doc: DocumentVersion,
+                                   text: str, other_unit: str) -> str:
+    """Bind a personal direction across appointments without assigning experimental work."""
+    from ..tools.connectors.academic_portal import campus_root, institution_mentioned
+    from ..runtime.academic_seeds import grant_campus_entry_url
+    from .academic_originals import academic_profile_has_subject
+
+    entity = ctx.entity
+    list_claims = getattr(ctx.store, "list_claims", None)
+    campus = campus_root(doc.url, ctx.config.policy)
+    if (not callable(list_claims) or not campus or not entity.primary_unit
+            or doc.source_id not in {"S29", "S33"}
+            or doc.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            or not academic_profile_has_subject(doc, text, entity)
+            or not institution_mentioned(other_unit, text[:1200])):
+        return ""
+    cutoff = _cutoff(ctx)
+    for claim in list_claims(ctx.opportunity.opportunity_id, ctx.run_id):
+        if (claim.status != ClaimStatus.ACCEPTED or claim.support != Support.SUPPORT
+                or claim.judgment_key != "DIR-IDENTITY" or claim.entity_id != entity.entity_id
+                or not entity_unit_matches(entity, claim.applicable_unit)):
+            continue
+        origin = ctx.documents.get(claim.document_id)
+        if not isinstance(origin, DocumentVersion):
+            continue
+        published = util.parse_date(origin.publish_date)
+        source = grant_campus_entry_url(origin.url, ctx.config.policy)
+        independent = campus_root(source, ctx.config.policy) if source else ""
+        if (not independent or independent == campus or published is None
+                or not util.in_window(published, cutoff, ctx.config.thresholds.default_window_months)):
+            continue
+        if any(entity.canonical_name in part.quote
+               and institution_mentioned(entity.primary_unit, part.quote)
+               and institution_mentioned(other_unit, part.quote)
+               and re.search(r"现任|兼任|任职|教授|研究员|主任", part.quote)
+               for part in claim.citations):
+            return origin.document_id
+    return ""
+
+
 _PAPER_OPERATION = re.compile(
     r"实际(?:使用|运行|接入|部署)|(?:已|正式)(?:投入|安装|使用|运行|接入|部署|启用)|"
     r"(?:使用|采用|运行|部署|接入|启用|集成)(?:了|[^。；]{0,20}(?:系统|平台|仪器|设备|接口|软件))|"
@@ -716,8 +1127,8 @@ _PAPER_OPERATION = re.compile(
 )
 _PAPER_PLANNED_OPERATION = re.compile(
     r"(?:拟|计划|尚未|没有|可望|待)(?:采用|使用|投入|运行|接入|启用|部署|集成)|"
-    r"\b(?:could|would|will) be (?:used|deployed|integrated|operated|implemented)|"
-    r"\b(?:not|never) (?:used|deployed|integrated|operated|implemented)\b", re.I,
+    r"\b(?:could|would|will) be (?:used|deployed|integrated|operated|implemented|controlled|regulated)|"
+    r"\b(?:not|never) (?:used|deployed|integrated|operated|implemented|controlled|regulated)\b", re.I,
 )
 _SPECIFIC_LAB = re.compile(r"课题组|实验室|实验中心|检测中心|测试中心|共享平台|"
                           r"\b(?:laborator(?:y|ies)|lab|testing cent(?:er|re)|facility|platform)\b", re.I)
@@ -726,7 +1137,10 @@ _SPECIFIC_LAB = re.compile(r"课题组|实验室|实验中心|检测中心|测�
 def _academic_paper_operation_bound(ctx: VerifyContext, passages: Sequence[str]) -> bool:
     """Require a cited operation in the named team, specific platform, or same project."""
     entity, opportunity = ctx.entity, ctx.opportunity
-    names = (_attr(entity, "canonical_name", ""), *(_attr(entity, "aliases", ()) or ()))
+    group = _attr(entity, "group_name", "") or ""
+    if util.norm_for_match(group) == util.norm_for_match(_attr(entity, "primary_unit", "") or ""):
+        group = ""
+    names = (_attr(entity, "canonical_name", ""), *(_attr(entity, "aliases", ()) or ()), group)
     platforms = (_attr(opportunity, "execution_unit", ""), _attr(opportunity, "site", ""),
                  _attr(opportunity, "usage_department", ""), *(_attr(opportunity, "unit_aliases", ()) or ()))
     names += tuple(platform for platform in platforms if platform and _SPECIFIC_LAB.search(platform))
@@ -746,11 +1160,92 @@ def _academic_paper_operation_bound(ctx: VerifyContext, passages: Sequence[str])
     return False
 
 
+_PAPER_AUTOMATION_STEP = re.compile(
+    r"程序控(?:制|温)|程序升温|自动(?:进样|配液|测量|制备|筛选|采集|控制)|流量由[^。；]{0,25}泵控制|"
+    r"\b(?:temperature[- ]programm?ed|programm?ed (?:control|ramp)|"
+    r"automate[ds]? (?:analysis|acquisition|sampling|measurements?|testing|"
+    r"preparation|screening|dispensing)|autosampler|"
+    r"(?:controlled|regulated) by (?:an? )?(?:\w+ )?(?:pump|controller))\b",
+    re.IGNORECASE,
+)
+_PAPER_RECORDED_DATA = re.compile(
+    r"采集|实测数据|记录了|\b(?:recorded|captured|acquired|measured)\b", re.IGNORECASE,
+)
+_PAPER_CONTROL_ACTION = re.compile(
+    r"由.{0,18}泵控制|\b(?:controlled|regulated|circulated|conducted|performed)\b", re.IGNORECASE,
+)
+_PAPER_DIGITAL_PROCESS = re.compile(
+    r"算法|脚本|数字处理|软件处理|重建|\b(?:algorithm|script|pipeline|digitized|reconstruct\w*)\b",
+    re.IGNORECASE,
+)
+_PAPER_MANUAL_LOAD = re.compile(
+    r"(?:逐(?:件|个|一|批).{0,12}(?:手工|人工)|(?:手工|人工).{0,16}(?:逐(?:件|个|一|批)|反复|费时|耗时))|"
+    r"\b(?:labor[- ]intensive|labour[- ]intensive|repeated manual|"
+    r"(?:each|every) (?:sample|specimen|test).{0,45}(?:manually|by hand))\b",
+    re.IGNORECASE,
+)
+_PAPER_WEAK_WORKFLOW = re.compile(r"论文|文中|本文|该研究|本研究|合作研究|该工作")
+
+
+def _paper_workflow_signal(
+    ctx: VerifyContext, doc: DocumentVersion, proposal: ClaimProposal, passages: Sequence[str],
+) -> str:
+    """Allow weak study-level workflow evidence, without assigning site or equipment ownership."""
+    key = proposal.judgment_key
+    if (key not in {"AUT-MENTION", "PAIN-RULE-ONLY"} or ctx.entity is None
+            or proposal.support is not Support.SUPPORT
+            or not _PAPER_WEAK_WORKFLOW.search(proposal.fact)
+            or _PAPER_ROLE_ASSERTION.search(proposal.fact)):
+        return ""
+    # Semantic agreement alone cannot turn a software or instrument name into a workflow.
+    actual = [
+        clause for passage in passages for clause in _PAPER_CLAUSE.split(passage)
+        if clause.strip() and not (
+            _PAPER_PLANNED_OPERATION.search(clause) or _OTHER_STUDY_EXPERIMENT.search(clause)
+            or _COMPUTATIONAL_EVIDENCE.search(clause) or _EXPERIMENT_NOT_OBSERVED.search(clause)
+            or _NONPHYSICAL_EXPERIMENT.search(clause)
+        )
+    ]
+    marker = _PAPER_AUTOMATION_STEP if key == "AUT-MENTION" else _PAPER_MANUAL_LOAD
+    recorded_step = any(
+        marker.search(clause) and (_PAPER_OPERATION.search(clause)
+                                  or _has_observed_experiment(clause)
+                                  or (key == "AUT-MENTION" and (
+                                      _PAPER_RECORDED_DATA.search(clause) or _PAPER_CONTROL_ACTION.search(clause)))
+                                  or (key == "PAIN-RULE-ONLY" and _PAPER_BATCH_ACTIVITY.search(clause)))
+        for clause in actual
+    )
+    reviewed_step = False
+    if proposal in ctx.scoring_reviews:
+        if key == "AUT-MENTION":
+            reviewed_step = (any(_PAPER_RECORDED_DATA.search(clause) for clause in actual)
+                             and any(_PAPER_DIGITAL_PROCESS.search(clause) for clause in actual))
+        else:
+            reviewed_step = any(_OPERATIONAL_WORKLOAD.search(clause) for clause in actual)
+    if not (recorded_step or reviewed_step):
+        return ""
+    if not _paper_study_linked(ctx, doc, proposal):
+        return ""
+    return "PAPER_STUDY_AUTOMATION_SIGNAL" if key == "AUT-MENTION" else "PAPER_STUDY_WORKLOAD_SIGNAL"
+
+
+def _paper_study_linked(ctx: VerifyContext, doc: DocumentVersion, proposal: ClaimProposal) -> bool:
+    from ..academic_papers import paper_study_attributed
+
+    if ctx.entity is None:
+        return False
+    observations = ctx.store.list_observations(ctx.run_id, ctx.opportunity.opportunity_id) if ctx.store else ()
+    return paper_study_attributed(doc, proposal.citations, ctx.entity, ctx.opportunity,
+                                  (*observations, *ctx.current_observations), ctx.config)
+
+
 def _academic_procurement_scope(doc: Any, text: str, ctx: VerifyContext) -> bool:
     if _attr(ctx.opportunity, "track", None) != Track.ACADEMIC:
         return False
     identifiers = _attr(doc, "identifiers", {}) or {}
-    if identifiers.get("institution_procurement"):
+    if (identifiers.get("institution_procurement")
+            or (identifiers.get("candidate_scope") == "institution_lead"
+                and _attr(doc, "doc_type", None) == DocType.PROCUREMENT_NOTICE)):
         return True
     # First-pass web search can label an official correction as news.
     from ..tools.connectors.procurement import institution_procurement_anchor
@@ -984,7 +1479,7 @@ def _build_claim(
     entity = ctx.entity
     opp_id = str(_attr(opportunity, "opportunity_id", "") or "")
     doc_id = str(_attr(proposal, "document_id", "") or "")
-    claim = Claim(
+    return Claim(
         claim_id=claim_id_for(ctx.store, str(ctx.run_id), opp_id),
         run_id=str(ctx.run_id),
         opportunity_id=opp_id,
@@ -1004,7 +1499,6 @@ def _build_claim(
         claim_scope=str(_attr(proposal, "claim_scope", "unit") or "unit"),
         applicable_unit=str(_attr(proposal, "applicable_unit", "") or ""),
         fact_class=str(_attr(proposal, "fact_class", "") or ""),
-        confidence=Confidence.LOW,
         status=status,
         reason_code=reason_code,
         reasons=tuple(reasons),
@@ -1017,14 +1511,6 @@ def _build_claim(
         created_at=now or "",
         verified_at=now or "",
     )
-    if status is ClaimStatus.ACCEPTED:
-        claim.confidence = independence_confidence(claim, ctx)
-    return claim
-
-
-def independence_confidence(claim: Claim, ctx: VerifyContext) -> Confidence:
-    """Claim-level confidence (kept separate so tests can call it directly)."""
-    return claim_confidence(claim, ctx.documents or {}, ctx.config)
 
 
 def _decision(
@@ -1139,6 +1625,14 @@ def verify_claim(
     doc = _find_document(proposal, ctx)
     if doc is None:
         return _reject(proposal, ctx, dim, RC.R_DOC_MISSING, (), now)
+    if (_attr(doc, "identifiers", {}) or {}).get("candidate_scope") == "affiliation_diagnosis":
+        return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                       ("任职冲突原件仅用于核对身份与任职期间。",), now, doc)
+    from ..academic_papers import indexed_author_affiliation_matches, is_indexed_paper, topic_only_abstract
+
+    if topic_only_abstract(doc):
+        return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                       ("主题文献仅提供需求预研线索，需另有该对象的原件。",), now, doc)
     text = _document_text(doc, ctx)
     if not text:
         return _reject(proposal, ctx, dim, RC.R_DOC_TEXT_MISSING, (), now, doc)
@@ -1151,6 +1645,12 @@ def verify_claim(
     passages = tuple(util.norm_text(util.redact_pii(c.quote)) for c in proposal.citations)
     quote_norm = "。\n".join(passages)
     fact = util.norm_text(str(_attr(proposal, "fact", "") or ""))
+    if dim is Dimension.DIRECTION and support == Support.SUPPORT.value and is_scored_fact:
+        cited_passages = tuple(citation.quote for citation in proposal.citations)
+        if issue := _paper_direction_issue(
+            doc, cited_passages, level=int(fc.level_hint), fact=fact,
+        ):
+            return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED, (issue,), now, doc)
     research_funding = False
     project_progress = False
     project_capital = False
@@ -1214,10 +1714,60 @@ def verify_claim(
     if issue:
         return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED, (issue,), now, doc)
     cap = _anchor_cap(config, doc)
-    if int(fc.level_hint) > cap:
+    context_only = support == Support.BACKGROUND.value and _access(doc) in {"abstract", "article_text", "full_text"}
+    if int(fc.level_hint) > cap and not context_only:
+        if (judgment_key == "DIR-BATCH-HINT" and support == Support.SUPPORT.value
+                and _attr(ctx.opportunity, "track", None) == Track.ACADEMIC
+                and isinstance(doc, DocumentVersion) and doc.doc_type is DocType.PAPER
+                and doc.access_level is AccessLevel.ABSTRACT and _reported_paper_batches(passages)
+                and _paper_study_linked(ctx, doc, proposal)):
+            # An exact abstract can confirm the reported method, within the abstract cap.
+            return verify_claim(replace(
+                proposal, judgment_key="DIR-PARTIAL", fact_class="direction.partial", proposed_anchor=None,
+                fact="该论文摘要报告了实际批次或成批表征。",
+            ), ctx, now=now)
         return _reject(proposal, ctx, dim, RC.R_ACCESS_LEVEL_INSUFFICIENT, (), now, doc)
 
     # -- step 2: subject / unit / scope ------------------------------------ #
+    academic_paper = (isinstance(doc, DocumentVersion) and doc.doc_type is DocType.PAPER
+                      and ctx.opportunity.track is Track.ACADEMIC)
+    asserted_paper_role = _PAPER_ROLE_ASSERTION.search(fact)
+    paper_workflow = _paper_workflow_signal(ctx, doc, proposal, passages) if academic_paper else ""
+    if (academic_paper and dim is Dimension.PAIN and judgment_key == "PAIN-RULE-ONLY"
+            and support == Support.SUPPORT.value and not paper_workflow):
+        return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                       ("论文需明确记载人工或重复性工作负担。仪器清单和试验条件只用于选题。",),
+                       now, doc)
+    cooperative_task = (academic_paper and judgment_key == "DIR-MATERIAL-TASK"
+                        and support == Support.SUPPORT.value
+                        and (_PAPER_COOPERATION.search(fact)
+                             or (_PAPER_REPORTED_STUDY.search(fact) and not asserted_paper_role)))
+    approval_passages = academic_paper and any(_PAPER_ETHICS_APPROVAL.search(quote) for quote in passages)
+    if (approval_passages or cooperative_task) and asserted_paper_role:
+        has_role_evidence = any(_PAPER_ROLE_EVIDENCE.search(clause)
+                                and not _PAPER_ETHICS_APPROVAL.search(clause)
+                                and not _EXPERIMENT_NOT_OBSERVED.search(clause)
+                                for passage in passages for clause in _PAPER_CLAUSE.split(passage))
+        if not has_role_evidence or (approval_passages and _APPROVAL_ROLE_INFERENCE.search(fact)):
+            return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                           ("审批和署名仅支持对应关系，实际执行方、场地或设备归属需另引直接记录。",),
+                           now, doc)
+    if cooperative_task:
+        if issue := _cooperative_paper_task_issue(proposal, doc, ctx, passages):
+            return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED, (issue,), now, doc)
+    approval_background = (approval_passages and judgment_key == "DIR-PARTIAL"
+                           and support == Support.SUPPORT.value and _PAPER_ETHICS_APPROVAL.search(fact)
+                           and not any(_has_observed_experiment(quote) for quote in passages))
+    if approval_background:
+        proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
+        support = Support.BACKGROUND.value
+    if (judgment_key == "DIR-IDENTITY" and _attr(ctx.opportunity, "track", None) == Track.ACADEMIC
+            and isinstance(doc, DocumentVersion) and is_indexed_paper(doc)):
+        observations = ctx.store.list_observations(ctx.run_id, ctx.opportunity.opportunity_id) if ctx.store else ()
+        if not indexed_author_affiliation_matches(doc, proposal.citations, ctx.entity, ctx.opportunity,
+                                                  (*observations, *ctx.current_observations), config):
+            return _reject(proposal, ctx, dim, RC.R_UNIT_MISMATCH,
+                           ("姓名相同的书目仅作线索，需在同一作者署名行核对所属单位。",), now, doc)
     if (_attr(ctx.opportunity, "track", None) == Track.ACADEMIC and _attr(doc, "doc_type", None) == DocType.PAPER
             and dim == Dimension.PURCHASING_POWER and is_scored_fact and support == Support.SUPPORT.value):
         return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
@@ -1225,7 +1775,8 @@ def verify_claim(
     joint_paper_workflow = False
     if (_attr(ctx.opportunity, "track", None) == Track.ACADEMIC and _attr(doc, "doc_type", None) == DocType.PAPER
             and dim in (Dimension.AUTOMATION, Dimension.INTEGRATION) and is_scored_fact
-            and support != Support.BACKGROUND.value and not _academic_paper_operation_bound(ctx, passages)):
+            and support != Support.BACKGROUND.value and not paper_workflow
+            and not _academic_paper_operation_bound(ctx, passages)):
         if (judgment_key == "AUT-MENTION" and support == Support.SUPPORT.value
                 and own_unit_claim and _access(doc) in {"full_text", "article_text"}
                 and config.thresholds.get("qualification.bounded_joint_paper_digital_workflow", False)):
@@ -1293,7 +1844,12 @@ def verify_claim(
     unit_ok = opportunity_unit_matches(ctx.opportunity, unit) or (
         entity is not None and entity_unit_matches(entity, unit)
     ) or unit in (_attr(ctx.opportunity, "unit_aliases", ()) or ())
-    if not unit_ok:
+    personal_direction_origin = ""
+    if (not unit_ok and judgment_key == "DIR-MENTION" and support == Support.SUPPORT.value
+            and ctx.opportunity.track == Track.ACADEMIC and isinstance(doc, DocumentVersion)
+            and isinstance(entity, Entity) and entity.identity_status != "ambiguous"):
+        personal_direction_origin = _corroborated_direction_origin(ctx, doc, text, unit)
+    if not unit_ok and not personal_direction_origin:
         return _reject(proposal, ctx, dim, RC.R_UNIT_MISMATCH, (), now, doc)
     if scope == "group" and support != Support.BACKGROUND.value:
         if fact_class not in GROUP_SCOPE_FACT_CLASSES:
@@ -1350,25 +1906,118 @@ def verify_claim(
                        ("机构层面的运行说明可作背景，需定位所述对象或课题。",), now, doc)
 
     # -- step 3: dates / window -------------------------------------------- #
+    experiment_candidate = support == Support.SUPPORT.value and requires_experiment_evidence(
+        doc, dim, int(fc.level_hint), fact)
+    experiment_review = None
+    if experiment_candidate:
+        # Match the original proposal before an undated profile can be recorded as background.
+        experiment_review = next((review for review in ctx.experiment_reviews if review.proposal == proposal
+                                  and (review.citation is None or review.citation in proposal.citations)), None)
     publish = util.parse_date(_attr(doc, "publish_date", None))
+    body_release = _labelled_original_day(_RELEASE_LINE, text) if publish is None else None
+    publish = publish or body_release
     cutoff = _cutoff(ctx)
+    allow_undated = publish is None and bool(
+        config.thresholds.get("time_windows.allow_undated_evidence", False)
+    )
+    profile_snapshot = False
+    profile_direction = False
+    profile_origin = None
+    months = window_months_for(fact_class, config, support=support)
+    event_day = None
+    if (dim is Dimension.DIRECTION and _attr(ctx.opportunity, "track", None) == Track.ACADEMIC
+            and _attr(doc, "doc_type", None) in {DocType.NEWS, DocType.OTHER}
+            and _EVENT_HEADING.search(_attr(doc, "title", "") or "")):
+        event_day = _labelled_original_day(_EVENT_LINE, text)
+    historical_event = (event_day is not None and event_day < util.window_start(cutoff, months))
+    outside_window = historical_event or bool(publish and not util.in_window(publish, cutoff, months))
+    if (publish is None and isinstance(doc, DocumentVersion) and isinstance(entity, Entity)
+            and isinstance(ctx.opportunity, Opportunity) and ctx.opportunity.track is Track.ACADEMIC
+            and entity.identity_status != "ambiguous"
+            and doc.doc_type in {DocType.NEWS, DocType.OTHER, DocType.FACILITY_NOTICE}
+            and support in {Support.SUPPORT.value, Support.BACKGROUND.value}):
+        from .academic_originals import (
+            academic_profile_has_subject, academic_snapshot_available, academic_snapshot_day,
+            faculty_site_profile_origin, university_original_matches,
+        )
+
+        excerpt = util.norm_for_match(quote_norm).casefold()
+        named_profile = academic_profile_has_subject(doc, text, entity)
+        profile_original = bool(personal_direction_origin) or (
+            university_original_matches(doc, text, entity, config)
+            and (named_profile
+                 or any(util.norm_for_match(name).casefold() in excerpt
+                        for name in (entity.canonical_name, *entity.aliases) if name and util.norm_for_match(name)))
+        )
+        if (allow_undated and not profile_original
+                and academic_profile_has_subject(doc, text, entity, verified_group_site=True)):
+            profile_origin = faculty_site_profile_origin(
+                doc, entity, config, cutoff=cutoff, documents=ctx.documents, texts=ctx.texts,
+            )
+            if profile_origin is not None:
+                named_profile = profile_original = True
+        profile_snapshot = profile_original and academic_snapshot_available(doc, cutoff)
+        if allow_undated and profile_original and not profile_snapshot:
+            return _reject(proposal, ctx, dim, RC.R_DATE_AFTER_CUTOFF,
+                           ("原件快照查阅日晚于评估截止日。",), now, doc)
+        if (allow_undated and not profile_snapshot and doc.source_id in {"S29", "S33"}
+                and doc.access_level in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT} and not shared_inventory):
+            from ..tools.connectors.academic_portal import campus_root, institution_mentioned
+
+            if not (entity.primary_unit and campus_root(doc.url, config.policy)
+                    and _lab_subject_is_explicit(ctx, doc, quote_norm)
+                    and institution_mentioned(entity.primary_unit, quote_norm)):
+                return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                               ("引文需明确对应本人或项目，以及所属机构。",), now, doc)
+        profile_direction = (profile_snapshot and named_profile and judgment_key == "DIR-MENTION"
+                             and support == Support.SUPPORT.value and int(fc.level_hint) == 1
+                             and (allow_undated or academic_snapshot_day(doc, cutoff) is not None)
+                             and (personal_direction_origin or proposal in ctx.scoring_reviews
+                                  or any(_PROFILE_RESEARCH_FIELD.search(part) for part in passages)))
+        if profile_snapshot and judgment_key != "DIR-IDENTITY" and not profile_direction:
+            support = Support.BACKGROUND.value
+            proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
     if publish is None:
-        if not (shared_inventory and _inventory_read_day(doc) == cutoff
-                and _access(doc) in {"full_text", "article_text"}):
+        inventory_day = _inventory_read_day(doc) if shared_inventory else None
+        if allow_undated and inventory_day and inventory_day > cutoff:
+            return _reject(proposal, ctx, dim, RC.R_DATE_AFTER_CUTOFF,
+                           ("目录查阅日晚于评估截止日。",), now, doc)
+        inventory_snapshot = inventory_day == cutoff and _access(doc) in {"full_text", "article_text"}
+        if not (profile_snapshot or inventory_snapshot or allow_undated):
             return _reject(proposal, ctx, dim, RC.R_DATE_MISSING, (), now, doc)
     elif publish > cutoff:
         return _reject(proposal, ctx, dim, RC.R_DATE_AFTER_CUTOFF, (), now, doc)
-    months = window_months_for(fact_class, config, support=support)
-    outside_window = bool(publish and not util.in_window(publish, cutoff, months))
-    historical_background = (outside_window and support == Support.BACKGROUND.value
+    historical_background = (outside_window and (support == Support.BACKGROUND.value
+                             or (judgment_key == "PUR-PROJECT-FUND" and support == Support.SUPPORT.value))
                              and _official_historical_context(doc, ctx, quote_norm, judgment_key))
+    if historical_event and support != Support.REBUTTAL.value and _lab_subject_is_explicit(ctx, doc, quote_norm):
+        historical_background = True
+    if historical_background and support == Support.SUPPORT.value:
+        support = Support.BACKGROUND.value
+        proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
     if outside_window and not historical_background:
         return _reject(proposal, ctx, dim, RC.R_DATE_OUT_OF_WINDOW, (), now, doc)
+
+    if experiment_candidate:
+        issue = _experiment_grounding_issue(quote_norm, experiment_review, scoring=support == Support.SUPPORT.value)
+        if issue:
+            return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED, (issue,), now, doc)
+
+    paper_batch_background = (academic_paper and judgment_key == "DIR-BATCH-HINT"
+                              and support == Support.SUPPORT.value
+                              and not _reported_paper_batches(passages))
+    if paper_batch_background:
+        proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
+        support = Support.BACKGROUND.value
 
     if lab_operation and is_scored_fact and support != Support.BACKGROUND.value and dim is Dimension.PAIN:
         observed = _UNREPORTED_OBSERVATION.sub("", quote_norm)
         has_observation = _OBSERVED_PAIN.search(observed) or _LAB_USAGE_OBSERVED.search(observed)
-        if not has_observation or (int(fc.level_hint) >= 4 and not _LAB_MEASURE.search(observed)):
+        weak_workload = (ctx.opportunity.track is Track.ACADEMIC and judgment_key == "PAIN-RULE-ONLY"
+                         and _PAPER_MANUAL_LOAD.search(observed) and _PAPER_BATCH_ACTIVITY.search(observed)
+                         and not _SCHEDULING_RULE.search(quote_norm) and not _PAPER_PLANNED_OPERATION.search(quote_norm))
+        if (not (has_observation or weak_workload)
+                or (int(fc.level_hint) >= 4 and not _LAB_MEASURE.search(observed))):
             return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED,
                            ("实验室痛点需要实际运行观察，量化判断需实际观测值。",), now, doc)
 
@@ -1519,21 +2168,32 @@ def verify_claim(
         and re.search(r"(?:我院|全院|学院|我校|全校|学校)[^。；\n]{0,40}(?:\d+\s*项(?:课题|项目)?|共获|合计|累计|总经费)", quote_norm)
         and re.search(r"共计|共获|合计|累计|总经费", quote_norm)
     )
-    if construction_background or academic_intent_background or aggregate_funding_background:
+    undated_time_bound = allow_undated and fact_class in {
+        "direction.in_period_batch_task", "purchase.special_purpose_amount_owner_window",
+        "purchase.rebuttal_no_fund",
+        "willingness.formal_active", "willingness.rebuttal_cancelled", WINDOW_EVENT_FACT_CLASS,
+    }
+    if construction_background or academic_intent_background or aggregate_funding_background or undated_time_bound:
         proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
         support = Support.BACKGROUND.value
     if environmental_context_only:
+        proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
+        support = Support.BACKGROUND.value
+    index_background = is_scored_fact and index_only_document(doc) and support != Support.BACKGROUND.value
+    if index_background:
         proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
         support = Support.BACKGROUND.value
     if support == Support.BACKGROUND.value:
         validated_anchor: int | None = None
     elif support == Support.REBUTTAL.value:
         validated_anchor = 0
-    elif is_scored_fact:
+    elif is_scored_fact and (not profile_snapshot or profile_direction):
         validated_anchor = int(fc.level_hint)
     else:
         validated_anchor = None
     reasons: list[str] = []
+    if experiment_review is not None and support == Support.SUPPORT.value:
+        reasons.append("EXPERIMENT_SEMANTIC_SUPPORTED")
     if proposed_anchor is not None and int(proposed_anchor) != validated_anchor:
         reasons.append(_N_ANCHOR_CLAMPED)
     if fact_class == WINDOW_EVENT_FACT_CLASS:
@@ -1542,6 +2202,22 @@ def verify_claim(
         reasons.append("GROUP_BACKGROUND_UNSCORED")
     if historical_background:
         reasons.append("HISTORICAL_BACKGROUND")
+    if event_day is not None:
+        reasons.append(f"{BODY_DATE_REASON}活动日 {event_day.isoformat()}")
+    elif body_release is not None:
+        reasons.append(f"{BODY_DATE_REASON}文内公开日 {body_release.isoformat()}")
+    if allow_undated:
+        reasons.append(UNDATED_EVIDENCE)
+    if personal_direction_origin:
+        reasons.append(f"{PERSONAL_DIRECTION_REASON}{personal_direction_origin}")
+    if profile_snapshot:
+        from .academic_originals import PROFILE_SNAPSHOT
+
+        reasons.append(PROFILE_SNAPSHOT)
+        if profile_origin is not None:
+            reasons.append(f"FACULTY_SITE_ORIGIN:{profile_origin.document_id}")
+    if index_background:
+        reasons.append("INDEX_CONTEXT_ONLY")
     if construction_background:
         reasons.append("INDUSTRY_CONSTRUCTION_CONTEXT_ONLY")
     if academic_intent_background:
@@ -1558,6 +2234,21 @@ def verify_claim(
         reasons.append("BOUNDED_PARTIAL_EVIDENCE")
     if joint_paper_workflow:
         reasons.append("JOINT_PAPER_DIGITAL_WORKFLOW_WEAK")
+    if paper_workflow:
+        reasons.append(paper_workflow)
+        if proposal not in ctx.scoring_reviews or (
+                judgment_key == "AUT-MENTION" and not _PAPER_AUTOMATION_STEP.search(fact)
+                and not _PAPER_DIGITAL_PROCESS.search(fact)):
+            fact = ("该论文报告了实际采用的程序控制或自动处理步骤。"
+                    if judgment_key == "AUT-MENTION"
+                    else "该论文明确报告了该实物实验环节的操作负担。")
+            proposal = replace(proposal, fact=fact)
+    if cooperative_task and support == Support.SUPPORT.value:
+        reasons.append(COOPERATIVE_PAPER_TASK_REASON)
+    if approval_background:
+        reasons.append("PAPER_APPROVAL_CONTEXT_ONLY")
+    if paper_batch_background:
+        reasons.append("PAPER_BATCH_CONTEXT_ONLY")
     claim = _build_claim(
         proposal,
         ctx,
@@ -1669,7 +2360,6 @@ __all__ = [
     "VerifyContext",
     "WINDOW_EVENT_FACT_CLASS",
     "anchor_fact_classes",
-    "claim_confidence",
     "claim_id_for",
     "detect_conflicts",
     "qualification",

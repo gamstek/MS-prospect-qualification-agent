@@ -13,12 +13,16 @@ from __future__ import annotations
 import os
 import re
 import time
-from typing import Any, Mapping
+from dataclasses import dataclass
+from threading import Lock
+from typing import Any, Callable, Mapping
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
+from ..academic_funding import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
 from ..academic_identity import author_metadata_lines, author_name_keys
+from ..academic_institution import verified_institution_domains
 from .base import (
     BaseConnector,
     ConnectorContext,
@@ -35,11 +39,34 @@ from .base import (
     source_status,
     urllib_transport,
     HttpRequest,
+    HttpResponse,
 )
 
 BASE_URL = "https://api.openalex.org/works"
 DEFAULT_PER_PAGE_LIMIT = 100
 _WORK_ID = r"(W\d{6,})"
+_AUTHOR_ID = r"https://openalex\.org/(A\d+)"
+_INSTITUTION_ID = re.compile(r"https://openalex\.org/(I\d+)")
+_UNRESOLVED_INSTITUTION = "OPENALEX_INSTITUTION_UNRESOLVED"
+_INSTITUTION_FIELDS = "id,display_name,display_name_alternatives,international,homepage_url,ror"
+
+
+@dataclass(frozen=True)
+class _InstitutionMatch:
+    identifier: str
+    names: tuple[str, ...]
+    ror: str = ""
+    proof_domain: str = ""
+    proof_document_id: str = ""
+
+
+@dataclass(frozen=True)
+class _InstitutionResolution:
+    match: _InstitutionMatch | None = None
+    author_ids: tuple[str, ...] = ()
+    reason: str = _UNRESOLVED_INSTITUTION
+    status: ObsStatus = ObsStatus.UNKNOWN_EMPTY
+    issue: str = "OpenAlex 未能唯一解析机构名或别名"
 
 
 class OpenAlexConnector(BaseConnector):
@@ -58,6 +85,12 @@ class OpenAlexConnector(BaseConnector):
         self.mailto = mailto if mailto is not None else os.environ.get("MCA_OPENALEX_EMAIL", "")
         self.api_key = api_key if api_key is not None else (
             os.environ.get("MCA_OPENALEX_API_KEY") or os.environ.get("OPENALEX_API_KEY", ""))
+        self._institution_lock = Lock()
+        self._exact_institutions: dict[tuple[str, str], tuple[_InstitutionMatch | None, str]] = {}
+        self._domain_institutions: dict[tuple[str, str, str], _InstitutionMatch] = {}
+        self._failed_institution_proofs: set[
+            tuple[str, str, str, tuple[str, ...], tuple[str, ...]]
+        ] = set()
 
     # -- capability ------------------------------------------------------- #
     def capability(self) -> dict:
@@ -88,48 +121,84 @@ class OpenAlexConnector(BaseConnector):
         primary = self._primary_source(sources)
         started = time.perf_counter()
         author = str(request.filters.get("author_name") or "").strip()
-        institution = str(request.filters.get("institution") or request.entity.get("primary_unit") or "").strip()
+        institution = str(
+            request.filters.get("institution") or request.entity.get("primary_unit") or ""
+        ).strip()
+        topic = str(request.filters.get("academic_need_topic") or "").strip()
         institution_id = ""
         institution_names = ()
-        request_count = 1
+        author_ids: tuple[str, ...] = ()
+        include_topic = True
+        request_count = 0
         payload = request.to_dict()
+
+        def fetch(url: str) -> HttpResponse | None:
+            nonlocal request_count
+            # The registry charges the initial source request. Only additional calls reserve here.
+            if request_count and ctx.reserve_request is not None and not ctx.reserve_request():
+                return None
+            request_count += 1
+            return self._get(url)
+
+        routing = payload.setdefault("discovery_routes", {}).setdefault(primary, {})
         try:
             if author and institution:
-                resolved = self._get(self._institution_url(institution))
-                if classify_http_status(resolved.status) is not ObsStatus.OK:
-                    return self._failure(request, sources, classify_http_status(resolved.status),
-                                         self._status_detail(resolved.status), started)
-                institutions = resolved.json()
-                institution_id = self._institution_id(institutions, institution)
-                if not institution_id:
-                    return self._search_unconfirmed(request, sources,
-                        "OpenAlex 未能唯一解析机构名或别名", "OPENALEX_INSTITUTION_UNRESOLVED")
-                if ctx.reserve_request is not None and not ctx.reserve_request():
-                    return self._search_unconfirmed(request, sources,
-                        "已查机构 ID，论文检索请求预算已耗尽", "P_BUDGET_EXHAUSTED")
-                request_count = 2
-                institution_names = next((self._institution_names(record) for record in self._works_of(institutions)
-                                          if record.get("id") == f"https://openalex.org/{institution_id}"), ())
-            url = self._search_url(request, ctx, primary, author=author,
-                                   institution=institution, institution_id=institution_id,
-                                   institution_names=institution_names)
-            response = self._get(url)
-            if (institution_id and request.card_id == "Q02" and not request.entity.get("material_direction")
-                    and not request.filters.get("academic_material_topic") and "search" in parse_qs(urlsplit(url).query) and response.status == 200
+                resolution = self._resolve_institution(
+                    request, ctx, author, institution, fetch, routing)
+                if (match := resolution.match) is None:
+                    return self._institution_result(payload, sources, resolution.status,
+                        resolution.issue, resolution.reason, request_count)
+                author_ids = resolution.author_ids
+                institution_id = match.identifier
+                institution_names = tuple(util.distinct_ordered((institution, *match.names)))
+            url = self._search_url(
+                request, ctx, primary, author=author, institution=institution,
+                institution_id=institution_id, institution_names=institution_names,
+                author_ids=author_ids,
+            )
+            response = fetch(url)
+            if response is None:
+                return self._institution_result(payload, sources, ObsStatus.UNKNOWN_EMPTY,
+                    "已查机构 ID，论文检索请求预算已耗尽", "P_BUDGET_EXHAUSTED", request_count)
+            if (institution_id and request.card_id == "Q02"
+                    and not request.entity.get("material_direction")
+                    and not request.filters.get("academic_material_topic")
+                    and "search" in parse_qs(urlsplit(url).query) and response.status == 200
+                    and not any(self._matched_authorship(work, author, institution_id, author_ids)
+                                for work in self._works_of(response.json()))):
+                alternate = self._search_url(request, ctx, primary, author=author,
+                    institution=institution, institution_id=institution_id,
+                    institution_names=institution_names, include_topic=False, author_ids=author_ids)
+                if (retried := fetch(alternate)) is not None:
+                    include_topic = False
+                    routing.update(provider="openalex_author_institution",
+                                   reason="主题检索未核实署名，复查同一作者与机构")
+                    response = retried
+            if (institution_id and not author_ids and request.card_id == "Q02"
+                    and response.status == 200
                     and not any(self._matched_authorship(work, author, institution_id)
                                 for work in self._works_of(response.json()))
-                    and (ctx.reserve_request is None or ctx.reserve_request())):
-                request_count += 1
-                url = self._search_url(request, ctx, primary, author=author, institution=institution,
-                                       institution_id=institution_id, institution_names=institution_names,
-                                       include_topic=False)
-                payload["discovery_routes"] = {primary: {"provider": "openalex_author_institution",
-                                                          "reason": "主题检索未核实署名，复查同一作者与机构"}}
-                response = self._get(url)
+                    and (profiles := fetch(self._author_url(author))) is not None):
+                routing.update(provider="openalex_author_id",
+                               reason="原始署名检索未核实，按作者索引与机构复查")
+                if profiles.status != 200:
+                    response = profiles
+                else:
+                    ids = self._author_ids(profiles.json(), author, institution_id)
+                    if ids:
+                        alternate = self._search_url(request, ctx, primary, author=author,
+                            institution=institution, institution_id=institution_id,
+                            institution_names=institution_names, include_topic=include_topic,
+                            author_ids=ids)
+                        if (retried := fetch(alternate)) is not None:
+                            author_ids = ids
+                            response = retried
         except Exception as exc:
             return self._failure(request, sources, "degraded", f"OpenAlex 请求失败: {exc}",
                                  started, request_count=request_count)
         latency = int((time.perf_counter() - started) * 1000)
+        if not routing:
+            payload.pop("discovery_routes", None)
         mapped = classify_http_status(response.status)
         if mapped is not ObsStatus.OK:
             error = self._status_detail(response.status)
@@ -144,9 +213,9 @@ class OpenAlexConnector(BaseConnector):
         documents: list[ToolDocument] = []
         items = []
         for rank, work in enumerate(works, start=1):
-            if institution_id and not self._matched_authorship(work, author, institution_id):
+            if institution_id and not self._matched_authorship(work, author, institution_id, author_ids):
                 continue
-            item, _abstract = self._parse_work(work, primary, rank)
+            item, abstract = self._parse_work(work, primary, rank)
             if item is not None:
                 if institution_id:
                     item.identifiers["author_affiliation_status"] = "matched"
@@ -154,6 +223,17 @@ class OpenAlexConnector(BaseConnector):
                     item.identifiers["matched_institution"] = institution
                     item.identifiers["matched_institution_names"] = list(util.distinct_ordered(institution_names))
                 items.append(item)
+                if topic and abstract and item.url and item.doc_type == DocType.PAPER and len(documents) < 3:
+                    citation_text = f"标题：{item.title}\n摘要：{util.redact_pii(abstract)[:3600]}"
+                    document = build_document(
+                        run_id=str(ctx.run_id or ""), source_id=primary, url=item.url,
+                        text=citation_text, title=item.title, publisher=item.publisher,
+                        source_family=item.source_family, doc_type=DocType.PAPER,
+                        publish_date=item.publish_date, fetched_at=str(ctx.now or ""),
+                        access_level=AccessLevel.ABSTRACT, locator_kind="paragraph",
+                        identifiers={**item.identifiers, "academic_need_topic": topic},
+                        notes="主题检索所得文献摘要，用于需求预研。")
+                    documents.append(ToolDocument(document=document, text=citation_text))
         if not items:
             per_source = {
                 sid: source_status(sid, ObsStatus.EMPTY, count=0) for sid in sources
@@ -226,6 +306,13 @@ class OpenAlexConnector(BaseConnector):
         info = _work_info(work)
         access = declared_access_level(ctx, source_id, default=AccessLevel.ABSTRACT)
         notes = "" if abstract else "OpenAlex 仅返回索引元数据，无摘要正文"
+        awards = work.get("awards") or ()
+        funding = index_funding_records(
+            (award.get("funder_display_name"), award.get("funder_award_id"))
+            for award in awards if isinstance(award, Mapping)
+        ) if isinstance(awards, (tuple, list)) else []
+        if funding:
+            info["identifiers"][INDEX_FUNDING_RECORDS] = funding
         # the stored text must contain the title and date so a quote taken from
         # them can be located by the verifier
         body = "\n".join(
@@ -235,6 +322,7 @@ class OpenAlexConnector(BaseConnector):
                 f"出版日：{info['publish_date']}" if info.get("publish_date") else "",
                 f"出版者：{info['publisher']}" if info.get("publisher") else "",
                 *author_metadata_lines(info["raw"]["authorships"]),
+                *(index_funding_line(record) for record in funding),
                 f"摘要：{abstract}" if abstract else "",
             ) if part
         )
@@ -251,7 +339,7 @@ class OpenAlexConnector(BaseConnector):
             event_date=info["publish_date"],
             fetched_at=str(getattr(ctx, "now", "") or ""),
             access_level=access if abstract else AccessLevel.METADATA,
-            locator_kind="paragraph" if abstract else "none",
+            locator_kind="paragraph" if abstract or funding else "none",
             language=info["language"],
             identifiers=info["identifiers"],
             raw=info["raw"],
@@ -286,7 +374,7 @@ class OpenAlexConnector(BaseConnector):
     def _search_url(self, request: SearchRequest, ctx: ConnectorContext, primary_source: str,
                     *, author: str, institution: str, institution_id: str,
                     institution_names: tuple[str, ...] = (),
-                    include_topic: bool = True) -> str:
+                    include_topic: bool = True, author_ids: tuple[str, ...] = ()) -> str:
         limit = self._per_page(request, ctx, primary_source)
         params: dict[str, str] = {"per_page": str(limit)}
         query = (request.query or "") if include_topic else ""
@@ -320,7 +408,9 @@ class OpenAlexConnector(BaseConnector):
             value = request.filters.get(key) if isinstance(request.filters, Mapping) else None
             if value:
                 filters.append(f"{api_key}:{value}")
-        if author:
+        if author_ids:
+            filters.append(f"author.id:{'|'.join(author_ids)}")
+        elif author:
             filters.append(f"raw_author_name.search:{author}")
         if institution_id:
             filters.append(f"institutions.id:{institution_id}")
@@ -344,19 +434,173 @@ class OpenAlexConnector(BaseConnector):
         return f"{self.base_url}?{urlencode(params)}"
 
     def _institution_url(self, institution: str) -> str:
-        params = {"search": institution, "per_page": "15",
-                  "select": "id,display_name,display_name_alternatives,international"}
+        params = {"search": institution, "per_page": "15", "select": _INSTITUTION_FIELDS}
         return f"{self.base_url.rsplit('/', 1)[0]}/institutions?{urlencode(params)}"
 
+    def _author_url(self, author: str, *, include_affiliations: bool = False) -> str:
+        fields = "id,display_name,display_name_alternatives,last_known_institutions"
+        if include_affiliations:
+            fields += ",affiliations"
+        params = {"search": author, "per_page": "10",
+                  "select": fields}
+        return f"{self.base_url.rsplit('/', 1)[0]}/authors?{urlencode(params)}"
+
+    def _resolve_institution(
+        self, request: SearchRequest, ctx: ConnectorContext, author: str, institution: str,
+        fetch: Callable[[str], HttpResponse | None], routing: dict[str, Any],
+    ) -> _InstitutionResolution:
+        unit = util.norm_for_match(institution).casefold()
+        opportunity_id = str(request.opportunity.get("opportunity_id") or "")
+        scope = (ctx.run_id, opportunity_id, unit)
+        key = (ctx.run_id, unit)
+        with self._institution_lock:
+            if match := self._domain_institutions.get(scope):
+                self._log_resolved_institution(routing, match)
+                return _InstitutionResolution(match)
+            cached = self._exact_institutions.get(key) if ctx.run_id else None
+            if cached is None:
+                response = fetch(self._institution_url(institution))
+                if (failure := self._institution_http_failure(response, routing, "name_lookup")):
+                    return failure
+                rows = self._works_of(response.json())
+                exact: dict[str, Mapping] = {}
+                for record in rows:
+                    if ((identifier := _INSTITUTION_ID.fullmatch(str(record.get("id") or "")))
+                            and unit in {util.norm_for_match(name).casefold()
+                                         for name in self._institution_names(record)}):
+                        exact[identifier[1]] = record
+                if len(exact) == 1:
+                    identifier, record = next(iter(exact.items()))
+                    match = _InstitutionMatch(identifier, self._institution_names(record),
+                                              str(record.get("ror") or ""))
+                    cached = (match, "exact_name")
+                else:
+                    reason = "ambiguous_name" if exact else "name_not_found"
+                    cached = (None, reason)
+                if ctx.run_id:
+                    self._exact_institutions[key] = cached
+            match, basis = cached
+            if match is not None:
+                self._log_resolved_institution(routing, match)
+                return _InstitutionResolution(match)
+
+            routing["institution_resolution"] = {"state": "unresolved", "reason": basis}
+            # Only the author card uses the fallback; other cards can reuse its confirmed match.
+            input_unit = util.norm_for_match(request.entity.get("primary_unit") or "").casefold()
+            if request.card_id != "Q02" or unit != input_unit:
+                return _InstitutionResolution()
+            batch = ctx.store.get_run(ctx.run_id) if ctx.store is not None and ctx.run_id else None
+            proofs = verified_institution_domains(
+                ctx.store, ctx.run_id, opportunity_id, institution, ctx.policy,
+                cutoff=getattr(batch, "cutoff_date", None) or ctx.now,
+            )
+            if not proofs:
+                return _InstitutionResolution()
+            return self._resolve_institution_by_domain(scope, proofs, author, fetch, routing)
+
+    def _resolve_institution_by_domain(
+        self, scope: tuple[str, str, str], proofs: Mapping[str, str], author: str,
+        fetch: Callable[[str], HttpResponse | None], routing: dict[str, Any],
+    ) -> _InstitutionResolution:
+        lookup = (*scope, tuple(sorted(author_name_keys(author))), tuple(sorted(proofs)))
+        detail = routing["institution_resolution"]
+        detail["attempted_domains"] = sorted(proofs)
+        if lookup in self._failed_institution_proofs:
+            detail["reason"] = "already_checked_domains"
+            return _InstitutionResolution()
+        response = fetch(self._author_url(author, include_affiliations=True))
+        if (failure := self._institution_http_failure(response, routing, "author_profiles")):
+            return failure
+        institutions = self._institutions_from_authors(response.json(), author)
+        matches = {}
+        if institutions:
+            params = {"filter": f"openalex:{'|'.join(institutions)}", "per_page": "25",
+                      "select": _INSTITUTION_FIELDS}
+            url = f"{self.base_url.rsplit('/', 1)[0]}/institutions?{urlencode(params)}"
+            records = fetch(url)
+            if (failure := self._institution_http_failure(records, routing, "official_domains")):
+                return failure
+            for record in self._works_of(records.json()):
+                identifier = _INSTITUTION_ID.fullmatch(str(record.get("id") or ""))
+                host = util.domain_of(str(record.get("homepage_url") or "")).removeprefix("www.")
+                if identifier and identifier[1] in institutions and host in proofs:
+                    matches[identifier[1]] = _InstitutionMatch(
+                        identifier[1], self._institution_names(record),
+                        str(record.get("ror") or ""), host, proofs[host],
+                    )
+        if len(matches) != 1:
+            detail["reason"] = (
+                "ambiguous_official_domain" if matches else "official_domain_not_found"
+            )
+            self._failed_institution_proofs.add(lookup)
+            return _InstitutionResolution()
+        match = next(iter(matches.values()))
+        self._domain_institutions[scope] = match
+        self._log_resolved_institution(routing, match)
+        return _InstitutionResolution(match, institutions[match.identifier][:3])
+
+    @staticmethod
+    def _log_resolved_institution(routing: dict[str, Any], match: _InstitutionMatch) -> None:
+        detail = {"state": "resolved", "openalex_id": match.identifier}
+        if match.ror:
+            detail["ror"] = match.ror
+        if match.proof_domain:
+            detail.update(proof_domain=match.proof_domain, document_id=match.proof_document_id)
+        routing["institution_resolution"] = detail
+
+    def _institution_http_failure(
+        self, response: HttpResponse | None, routing: dict[str, Any], stage: str,
+    ) -> _InstitutionResolution | None:
+        if response is not None and classify_http_status(response.status) is ObsStatus.OK:
+            return None
+        routing.setdefault("institution_resolution", {}).update(state="failed", stage=stage)
+        if response is None:
+            return _InstitutionResolution(reason="P_BUDGET_EXHAUSTED", issue="机构查证请求预算已耗尽")
+        mapped = classify_http_status(response.status)
+        status = ObsStatus.BLOCKED if mapped is ObsStatus.BLOCKED else ObsStatus.DEGRADED
+        return _InstitutionResolution(
+            reason="OPENALEX_INSTITUTION_LOOKUP_FAILED", status=status,
+            issue=f"OpenAlex 机构查证 · {self._status_detail(response.status)}",
+        )
+
     @classmethod
-    def _institution_id(cls, payload: Any, institution: str) -> str:
-        target = util.norm_for_match(institution)
-        exact_ids = set()
+    def _institutions_from_authors(cls, payload: Any, author: str) -> dict[str, tuple[str, ...]]:
+        expected = author_name_keys(author)
+        profiles = []
+        for profile in cls._works_of(payload)[:10]:
+            identifier = re.fullmatch(_AUTHOR_ID, str(profile.get("id") or ""))
+            names = (profile.get("display_name"), *(profile.get("display_name_alternatives") or ()))
+            if identifier and any(expected & author_name_keys(str(name or "")) for name in names):
+                profiles.append((identifier[1], profile))
+        # Keep recent affiliations ahead of the longer historical list for the one batch request.
+        matches: dict[str, list[str]] = {}
+        for historical in (False, True):
+            for author_id, profile in profiles:
+                units = ([row.get("institution") for row in (profile.get("affiliations") or ())
+                          if isinstance(row, Mapping)] if historical
+                         else profile.get("last_known_institutions") or ())
+                for unit in units:
+                    if (isinstance(unit, Mapping)
+                            and (match := _INSTITUTION_ID.fullmatch(str(unit.get("id") or "")))
+                            and (len(matches) < 25 or match[1] in matches)):
+                        matches.setdefault(match[1], []).append(author_id)
+        return {key: tuple(util.distinct_ordered(ids)) for key, ids in matches.items()}
+
+    @classmethod
+    def _author_ids(cls, payload: Any, author: str, institution_id: str) -> tuple[str, ...]:
+        expected = author_name_keys(author)
+        institution_url = f"https://openalex.org/{institution_id}"
+        preferred, other = [], []
         for record in cls._works_of(payload):
-            identifier = re.fullmatch(r"https://openalex\.org/(I\d+)", str(record.get("id") or ""))
-            if identifier and any(target == util.norm_for_match(name) for name in cls._institution_names(record)):
-                exact_ids.add(identifier.group(1))
-        return next(iter(exact_ids)) if len(exact_ids) == 1 else ""
+            identifier = re.fullmatch(_AUTHOR_ID, str(record.get("id") or ""))
+            names = (record.get("display_name"), *(record.get("display_name_alternatives") or ()))
+            if not identifier or not any(expected & author_name_keys(str(name or "")) for name in names):
+                continue
+            units = record.get("last_known_institutions") or ()
+            candidates = preferred if any(isinstance(unit, Mapping) and unit.get("id") == institution_url
+                                          for unit in units) else other
+            candidates.append(identifier.group(1))
+        return tuple(util.distinct_ordered([*preferred, *other])[:3])
 
     @staticmethod
     def _institution_names(record: Mapping[str, Any]) -> tuple[str, ...]:
@@ -366,13 +610,18 @@ class OpenAlexConnector(BaseConnector):
         return tuple(name for name in names if isinstance(name, str) and name)
 
     @staticmethod
-    def _matched_authorship(work: Mapping[str, Any], author: str, institution_id: str) -> bool:
+    def _matched_authorship(work: Mapping[str, Any], author: str, institution_id: str,
+                            author_ids: tuple[str, ...] = ()) -> bool:
         expected = author_name_keys(author)
         institution_url = f"https://openalex.org/{institution_id}"
+        author_urls = {f"https://openalex.org/{author_id}" for author_id in author_ids}
         for authorship in work.get("authorships") or ():
             if not isinstance(authorship, Mapping):
                 continue
-            names = (authorship.get("raw_author_name"), (authorship.get("author") or {}).get("display_name"))
+            profile = authorship.get("author") or {}
+            if author_urls and profile.get("id") not in author_urls:
+                continue
+            names = (authorship.get("raw_author_name"), profile.get("display_name"))
             if not any(expected.intersection(author_name_keys(str(name or ""))) for name in names):
                 continue
             if any(isinstance(unit, Mapping) and unit.get("id") == institution_url
@@ -380,10 +629,15 @@ class OpenAlexConnector(BaseConnector):
                 return True
         return False
 
-    def _search_unconfirmed(self, request, sources, error, reason):
-        return ToolResult(tool=self.name, status=ObsStatus.UNKNOWN_EMPTY,
-            per_source={sid: source_status(sid, ObsStatus.UNKNOWN_EMPTY, error=error) for sid in sources},
-            request=request.to_dict(), error=error, stop_reason=reason, retry_allowed=False)
+    def _institution_result(
+        self, payload: dict, sources: tuple[str, ...], status: ObsStatus,
+        error: str, reason: str, request_count: int,
+    ) -> ToolResult:
+        return ToolResult(tool=self.name, status=status,
+            per_source={sid: source_status(sid, status, error=error,
+                                          limited=status is ObsStatus.BLOCKED) for sid in sources},
+            request=payload, error=error, stop_reason=reason, request_count=request_count,
+            retry_allowed=status is ObsStatus.DEGRADED)
 
     def _per_page(self, request: SearchRequest, ctx: ConnectorContext, source_id: str) -> int:
         try:

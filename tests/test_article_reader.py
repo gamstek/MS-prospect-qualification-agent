@@ -12,7 +12,7 @@ from mca_harness.runtime.context import build_reading_context
 from mca_harness.runtime.context_budget import ContextBudget, pack_reading_context
 from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.react import ReActPlanner
-from mca_harness.runtime.reading_passages import execution_reread_passages
+from mca_harness.runtime.reading_passages import document_passages, execution_reread_passages
 
 from tests.test_acceptance import AcceptanceBase, NOW
 
@@ -110,6 +110,16 @@ class ArticleReaderTests(AcceptanceBase):
         self.assertEqual(execution_reread_passages(unread, lambda _: original,
                          [{"document_id": "D1", "field": "funding"}]), ())
 
+    def test_funding_gap_rereads_retained_acknowledgments(self):
+        funding = "This work was financially supported by Grant No. 51823120."
+        text = f"{METHOD}\n{funding}"
+        start = text.index(funding)
+        unread = [{"document_id": "D1", "section": section, "passage_id": passage_id,
+                   "start": start, "end": len(text)} for section, passage_id in (
+                       ("References", "reference"), ("Acknowledgments", "acknowledgment"))]
+        self.assertEqual(execution_reread_passages(unread, lambda _: text,
+                         [{"document_id": "D1", "field": "funding"}]), ("acknowledgment",))
+
     def test_multi_field_read_replaces_repeated_methods_without_extra_passages(self):
         contribution = "Lee is responsible for conducting experiments; Zhou processed the data."
         funding = "This work was financially supported by Grant No. 51823120."
@@ -136,7 +146,55 @@ class ArticleReaderTests(AcceptanceBase):
         for span in new:
             self.assertEqual(span["text"], text[span["start"]:span["end"]])
 
-    def test_reader_rereads_requested_passage_once(self):
+    def test_paper_gap_groups_target_material_and_late_author_row(self):
+        affiliation = "署名机构：Sui Lin | Donghai Institute of Technology"
+        prep = "Alumina laminates were fabricated by stacking ceramic tape."
+        measurement = "Alumina laminates were characterized using optical microscopy."
+        zinc_prep = "Zinc films were fabricated by physical vapor deposition."
+        zinc_measurement = "Zinc films were characterized using optical microscopy."
+        initial = "题名：Coupled experiment on two material systems\n" + "署名机构：Other Author | Institute\n" * 24
+        text = (initial + affiliation + "\n"
+                + "【正文节：Preparation of zinc films】\n" + zinc_prep + "\n" * 50
+                + "【正文节：Characterization of zinc films】\n" + zinc_measurement + "\n" * 50
+                + "【正文节：Preparation of alumina laminates】\n" + prep + "\n" * 50
+                + "【正文节：Characterization of alumina laminates】\n" + measurement + "\n" * 50)
+        ctx = self._context(text)
+        ctx = replace(ctx, entity=replace(ctx.entity, aliases=("Sui Lin",)),
+                      question="How were alumina laminates prepared and characterized for measurement?")
+        budget = ContextBudget(max_chars=6000, max_document_chars=600)
+        payload = pack_reading_context(ctx, budget, question=ctx.question)
+        chosen = payload["documents"][0]["passages"]
+        for quote in (affiliation, prep, measurement):
+            self.assertTrue(any(quote in span["text"] for span in chosen))
+        self.assertFalse(all(any(quote in span["text"] for span in chosen)
+                             for quote in (zinc_prep, zinc_measurement)))
+        self.assertLessEqual(sum(len(span["text"]) for span in chosen), budget.max_document_chars)
+        for span in chosen:
+            self.assertEqual(span["text"], text[span["start"]:span["end"]])
+
+    def test_review_packs_preferred_passages_with_attribution_under_same_limit(self):
+        affiliation = "署名机构：Sui Lin | Donghai Institute of Technology"
+        measurement = "Laminate deformation was tracked at three loading steps."
+        extra = "The instrument maintained a constant room temperature."
+        ctx = self._context("题名：Coupled experiment on two material systems\n"
+                            + "署名机构：Other Author | Institute\n" * 24 + affiliation + "\n"
+                            + "【正文节：Protocol】\n" + measurement + "\n"
+                            + "【正文节：Equipment details】\n" + extra + "\n"
+                            + "【正文节：Funding references】\n" + "See financial support.\n" * 50)
+        ctx = replace(ctx, entity=replace(ctx.entity, aliases=("Sui Lin",)))
+        budget = ContextBudget(max_chars=5000, max_document_chars=600)
+        document_id = next(iter(ctx.documents))
+        original = ctx.text_for(document_id)
+        available = document_passages(document_id, original, {}, budget.max_document_chars)
+        wanted = [span.passage_id for span in available if span.section in {"Protocol", "Equipment details"}]
+        payload = pack_reading_context(ctx, budget, question="核对记录",
+                                       preferred_passages=("forged", *wanted))
+        chosen = payload["documents"][0]["passages"]
+        self.assertTrue(set(wanted).issubset(span["passage_id"] for span in chosen))
+        self.assertTrue(any(affiliation in span["text"] for span in chosen))
+        self.assertLessEqual(sum(len(span["text"]) for span in chosen), budget.max_document_chars)
+
+    def test_reader_rereads_distinct_requested_passages_to_the_configured_limit(self):
         ctx = self._context(LONG_PAPER)
         document_id = next(iter(ctx.documents))
         planner = self._planner()
@@ -148,6 +206,8 @@ class ArticleReaderTests(AcceptanceBase):
             if len(calls) == 1:
                 return {"claims": [self._claim(document_id, METHOD)],
                         "read_passages": [self._unread(payload, document_id, SUPPLEMENT), "forged-id"]}
+            if len(calls) == 3:
+                return {"claims": [], "read_passages": [payload["unread_passages"][0]["passage_id"]]}
             linked = {**self._claim(document_id, SUPPLEMENT), "fact": "熔体快淬试样的厚度列于补充表 S9。",
                       "additional_citations": [{"quote": METHOD, "locator": "方法段"}]}
             return {"claims": [linked], "read_passages": [payload["unread_passages"][0]["passage_id"]],
@@ -155,12 +215,12 @@ class ArticleReaderTests(AcceptanceBase):
 
         planner._chat_claims = chat
         result = planner.inspect_article(ctx)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
         self.assertTrue(any(SUPPLEMENT in passage["text"]
                             for passage in calls[1]["documents"][0]["passages"]))
         self.assertTrue(any(passage["text"] == LONG_PAPER[passage["start"]:passage["end"]]
                             and METHOD in passage["text"] for passage in calls[1]["prior_passages"]))
-        self.assertEqual(result.additional_reads, 1)
+        self.assertEqual(result.additional_reads, 2)
         self.assertEqual([claim.quote for claim in result.claims], [METHOD, SUPPLEMENT])
         self.assertEqual([lead["value"] for lead in result.leads], ["Table S9"])
         self.assertIn(self._unread(calls[0], document_id, SUPPLEMENT), result.inspected_passages)
@@ -274,6 +334,16 @@ class ArticleReaderTests(AcceptanceBase):
                 result = planner.inspect_article(ctx, allow_additional_read=False)
                 self.assertEqual([(lead["document_id"], lead["value"]) for lead in result.leads],
                                  [(second_id, "Table S2")])
+
+    def test_publisher_supporting_information_label_reaches_followup(self):
+        source = "Experimental procedures and additional figures are in the Supporting Information."
+        ctx = self._context(source)
+        document_id = next(iter(ctx.documents))
+        planner = self._planner()
+        planner._chat_claims = lambda _system, _user: {
+            "claims": [], "leads": [self._lead(document_id, "Supporting Information", source)]}
+        result = planner.inspect_article(ctx, allow_additional_read=False)
+        self.assertEqual([lead["value"] for lead in result.leads], ["Supporting Information"])
 
     def test_equipment_lab_and_test_method_leads_keep_original_location(self):
         equipment = "The specimens were loaded using an electronic universal testing machine (model UT-300)."

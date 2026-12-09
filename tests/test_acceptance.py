@@ -16,6 +16,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from mca_harness import app, domain, store, util
@@ -39,6 +40,14 @@ ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / "fixtures" / "public_events"
 CUTOFF = _dt.date(2026, 11, 25)
 NOW = "2026-11-25T00:00:00Z"
+
+
+def legacy_q_config(config: config_mod.Config) -> config_mod.Config:
+    """Use the optional pre-sweep route for regressions targeting one specific action."""
+    raw = {**config.thresholds.raw, "budgets": {
+        **config.thresholds.budgets, "complete_q_coverage": False,
+    }}
+    return replace(config, thresholds=replace(config.thresholds, raw=raw))
 
 
 # --------------------------------------------------------------------------- #
@@ -208,8 +217,8 @@ class SameOriginalEventTests(AcceptanceBase):
         self.assertEqual(independence.independent_source_count(claims, docs), 1)
         self.assertEqual(len({c.evidence_independence_key for c in claims}), 1)
         score, _, _ = self.evaluate(entity, opportunity)
-        self.assertEqual(score.dimensions["direction"].anchor, 1)
-        self.assertNotEqual(score.confidence, domain.Confidence.HIGH)
+        self.assertTrue(all(claim.support is domain.Support.BACKGROUND for claim in claims))
+        self.assertIsNone(score.dimensions["direction"].anchor)
 
     def test_paper_and_university_news_do_not_add_independence(self):
         entity, opportunity = self.add_entity(
@@ -274,11 +283,15 @@ class ComputationalOnlyTests(AcceptanceBase):
             locator="p1", document_id=document.document_id,
             proposed_anchor=5, applicable_unit=opportunity.execution_unit,
             fact_class="willingness.formal_active")
-        decisions = self.verify(entity, opportunity, [proposal_high],
+        background = replace(proposal_high, support=domain.Support.BACKGROUND, proposed_anchor=None,
+                             fact="摘要提到中试线建设。")
+        decisions = self.verify(entity, opportunity, [proposal_high, background],
                                 {document.document_id: document},
                                 {document.document_id: text})
         self.assertFalse(decisions[0].accepted)
         self.assertEqual(decisions[0].reason_code, domain.RC.R_ACCESS_LEVEL_INSUFFICIENT)
+        self.assertTrue(decisions[1].accepted)
+        self.assertIsNone(decisions[1].claim.validated_anchor)
 
 
 # --------------------------------------------------------------------------- #
@@ -357,11 +370,6 @@ class ClosedLotTests(AcceptanceBase):
         self.assertTrue(any(c.judgment_key == "WIL-PROC-AWARDED"
                             and c.status is domain.ClaimStatus.ACCEPTED
                             for c in awarded_claims))
-        # a manual transcription can reach medium confidence at most
-        for claim in awarded_claims:
-            if claim.status is domain.ClaimStatus.ACCEPTED:
-                self.assertIn(claim.confidence,
-                              (domain.Confidence.MEDIUM, domain.Confidence.LOW))
         score, _, _ = self.evaluate(entity, awarded)
         self.assertEqual(tier_for(score, awarded, awarded_claims, self.config),
                          domain.Tier.EXCLUDED)
@@ -532,7 +540,7 @@ class BoundaryTests(AcceptanceBase):
     def _score(self, **kwargs) -> domain.OpportunityScore:
         base = dict(score_id="SC-T", run_id=self.run.run_id, opportunity_id="O-T",
                     track=domain.Track.INDUSTRY, complete=True,
-                    confidence=domain.Confidence.HIGH, window_status="open_solicitation",
+                    window_status="open_solicitation",
                     computed_at=NOW)
         base.update(kwargs)
         return domain.OpportunityScore(**base)

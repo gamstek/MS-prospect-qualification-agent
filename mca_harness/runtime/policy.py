@@ -17,7 +17,10 @@ from ..domain import (
     RC, ActionName, ActionProposal, Opportunity, QueryTask, validate_action,
 )
 from ..errors import PolicyDenied
+from ..errors import StoreError
 from ..store import Store
+from .planning_output import invalid_action_parameters
+from .q_coverage import coverage_cards
 
 #: actions allowed per outer stage
 STAGE_ACTIONS: dict[str, set[str]] = {
@@ -28,6 +31,12 @@ STAGE_ACTIONS: dict[str, set[str]] = {
     "gap_check": {"search", "finish", "request_review"},
     "freezing": {"finish"},
 }
+
+
+def full_q_coverage(config: Config, opportunity: Opportunity) -> bool:
+    return (bool(config.thresholds.get("budgets.complete_q_coverage", False))
+            and not opportunity.parent_opportunity_id
+            and opportunity.opportunity_type == "research_task")
 
 
 @dataclass
@@ -78,9 +87,17 @@ class PolicyEnforcer:
     def budget(self, run_id: str, opportunity_id: str) -> BudgetSnapshot:
         used = self.store.budget_used(run_id, opportunity_id)
         run_used = self.store.budget_used(run_id)
+        card_limit = self.cards_limit
+        if self.config.thresholds.get("budgets.complete_q_coverage", False):
+            try:
+                opportunity = self.store.get_opportunity(opportunity_id, run_id)
+            except StoreError:
+                opportunity = None
+            if opportunity is not None and full_q_coverage(self.config, opportunity):
+                card_limit = max(card_limit, len(coverage_cards(self.config, opportunity.track)))
         return BudgetSnapshot(
             cards_used=int(used.get("cards", 0)),
-            cards_limit=self.cards_limit,
+            cards_limit=card_limit,
             rounds_used=int(used.get("rounds", 0)),
             rounds_limit=self.targeted_rounds,
             requests_used=int(used.get("requests", 0)),
@@ -99,7 +116,10 @@ class PolicyEnforcer:
     # -- checks ----------------------------------------------------------- #
     def check_action(self, proposal: ActionProposal, *, stage: str,
                      opportunity: Opportunity, run_id: str,
-                     card_attempts: Mapping[str, int] | None = None) -> list[str]:
+                     card_attempts: Mapping[str, int] | None = None,
+                     reserved_followup: bool = False) -> list[str]:
+        if invalid_params := invalid_action_parameters(proposal.params):
+            return [f"{RC.P_ACTION_INVALID}:{param}" for param in invalid_params]
         errors: list[str] = []
         allowed_actions = STAGE_ACTIONS.get(stage, {"finish"})
         if proposal.action.value not in allowed_actions:
@@ -118,7 +138,7 @@ class PolicyEnforcer:
                 errors.append(RC.P_BUDGET_EXHAUSTED + ":cards")
             if budget.requests_remaining <= 0:
                 errors.append(RC.P_BUDGET_EXHAUSTED + ":requests")
-            if attempts >= self.card_attempts_max:
+            if attempts >= self.card_attempts_max and not reserved_followup:
                 errors.append(
                     f"{RC.P_BUDGET_EXHAUSTED}:card_attempts({proposal.card_id}={attempts})")
         params = proposal.params or {}

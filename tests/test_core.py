@@ -221,8 +221,7 @@ class StoreTests(unittest.TestCase):
             claim_id="C-1", run_id="R-T", opportunity_id="O-ACA-00001-01",
             entity_id="E-ACA-00001", judgment_key="PAIN-RULE-ONLY",
             dimension=domain.Dimension.PAIN, fact="f", quote="q", locator="p1",
-            document_id=doc.document_id, status=domain.ClaimStatus.ACCEPTED,
-            confidence=domain.Confidence.MEDIUM)
+            document_id=doc.document_id, status=domain.ClaimStatus.ACCEPTED)
         self.assertTrue(self.store.add_claim(claim))
         claim2 = domain.Claim.from_dict({**claim.to_dict(), "claim_id": "C-2"})
         self.assertFalse(self.store.add_claim(claim2))
@@ -244,6 +243,25 @@ class StoreTests(unittest.TestCase):
         digest = self.store.evidence_digest("R-T")
         self.assertTrue(digest)
         self.assertEqual(digest, self.store.evidence_digest("R-T"))
+
+    def test_legacy_evidence_digest_survives_removing_the_runtime_field(self):
+        doc = self._document()
+        self.store.upsert_document(doc, "正文")
+        claim = domain.Claim(
+            claim_id="C-1", run_id="R-T", opportunity_id="O-ACA-00001-01",
+            entity_id="E-ACA-00001", judgment_key="PAIN-RULE-ONLY",
+            dimension=domain.Dimension.PAIN, fact="事实", quote="正文", locator="第1页",
+            document_id=doc.document_id, status=domain.ClaimStatus.ACCEPTED,
+        )
+        self.assertTrue(self.store.add_claim(claim))
+        fields = ("claim_id", "document_id", "judgment_key", "fact_class", "status", "quote")
+        digest_entry = {field: claim.to_dict()[field] for field in fields}
+        self.assertEqual(self.store.evidence_digest("R-T"), util.digest_obj([digest_entry]))
+
+        self.store.conn.execute("UPDATE claims SET confidence=?, payload=? WHERE claim_id=?",
+                                ("low", json.dumps({**claim.to_dict(), "confidence": "low"}), claim.claim_id))
+        self.assertEqual(self.store.evidence_digest("R-T"), util.digest_obj([{**digest_entry, "confidence": "low"}]))
+        self.assertEqual(self.store.get_claim(claim.claim_id), claim)
 
 
 def _copy_config(source: Path, target: Path) -> None:

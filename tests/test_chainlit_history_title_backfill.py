@@ -92,3 +92,20 @@ class HistoryTitleBackfillTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(read_research_subject(partial.parent, "partial").name, "测试对象")
         layer = _LinkRecorder([("local", "conversation", "partial")])
         self.assertEqual(await backfill_research_subjects(layer, self.root, "local"), 1)
+
+    async def test_indexes_linked_scored_run_with_committed_wal(self):
+        ledger = self.make_ledger("live", "r1", status=RunStatus.RUNNING)
+        layer = _LinkRecorder([("local", "conversation", "r1")])
+        with Store(ledger) as writer:
+            writer.conn.execute("PRAGMA wal_autocheckpoint=0")
+            writer.save_score(OpportunityScore("score-1", "r1", "opportunity-0", Track.ACADEMIC))
+            self.assertIsNone(read_research_subject(ledger.parent, "r1"))
+            run = writer.get_run("r1")
+            run.status = RunStatus.PARTIAL
+            writer.update_run(run)
+            wal = ledger.with_name("ledger.sqlite-wal")
+            committed = wal.read_bytes()
+            self.assertTrue(committed)
+            self.assertEqual(read_research_subject(ledger.parent, "r1").name, "测试对象")
+            self.assertEqual(await backfill_research_subjects(layer, self.root, "local"), 1)
+            self.assertEqual(wal.read_bytes(), committed)

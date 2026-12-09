@@ -52,13 +52,19 @@ def academic_procurement_role(entity, text: str) -> bool:
                for field in fields for name in names)
 
 
-def academic_procurement_followup_stages(title: str, text: str, entity) -> tuple[str, ...]:
+def academic_procurement_followup_stages(
+    title: str, text: str, entity, *, within_priority_window: bool = True,
+) -> tuple[str, ...]:
+    """Follow a historical campus lot only when the original names the target's role."""
     if _INSTITUTION_ENDED.search(title):
+        return ()
+    assigned = academic_procurement_role(entity, text)
+    if not within_priority_window and not assigned:
         return ()
     awarded = (_INSTITUTION_AWARD.search(title)
                or ("结果公告" in title and _INSTITUTION_AWARD_BODY.search(text)))
     if awarded:
-        return ("fulfillment",) if academic_procurement_role(entity, text) else ()
+        return ("fulfillment",) if assigned else ()
     return ("outcome", "fulfillment")
 
 
@@ -67,7 +73,8 @@ def official_academic_lot_event(document, text, entity, parent, config):
     identifiers = document.identifiers or {}
     scope = identifiers.get("academic_work_followup") or {}
     institutional = identifiers.get("institution_procurement") or {}
-    if scope.get("kind") not in {"project_procurement", "procurement_original"} and not institutional:
+    if (scope.get("kind") not in {"project_procurement", "procurement_original", "paper_procurement"}
+            and not institutional):
         return None
     anchor = institution_procurement_anchor(document, text, entity=entity, opportunity=parent, config=config,
                                             verified_campuses=scope.get("campus_roots", ()))

@@ -16,6 +16,7 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from importlib.util import find_spec
 from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
@@ -202,6 +203,88 @@ sys.exit(main(["run", "--run-dir", sys.argv[1], "--progress"]))
             self.assertIn("已跳过（--no-report）", progress.getvalue())
 
 
+@unittest.skipUnless(
+    find_spec("langgraph") and find_spec("langgraph.checkpoint.sqlite"),
+    "LangGraph pilot dependencies are not installed",
+)
+class PlannerResumeTests(unittest.TestCase):
+    def _new_batch(self, out_dir: str) -> Path:
+        info = app.create_run(
+            inputs=[ROOT / "fixtures" / "demo_academic.csv"],
+            track="academic", cutoff="2026-11-25", out_dir=out_dir,
+        )
+        return Path(info["run_dir"])
+
+    def _run(self, run_dir: Path, *flags: str) -> tuple[int, dict]:
+        with redirect_stdout(StringIO()) as output:
+            code = main([
+                "run", "--run-dir", str(run_dir), "--no-report", "--no-progress", "--no-mcp",
+                *flags,
+            ])
+        return code, json.loads(output.getvalue())
+
+    def test_bare_resume_keeps_heuristic_planner_and_rejects_an_explicit_switch(self) -> None:
+        from mca_harness.runtime.planner import LlmConfig
+
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = self._new_batch(directory)
+            code, first = self._run(
+                run_dir, "--academic-engine", "langgraph", "--no-react", "--max-opportunities", "1",
+            )
+            self.assertEqual(code, 0)
+            self.assertEqual(first["model_runtime"]["planner"], "heuristic")
+            self.assertTrue(first["pending_opportunities"])
+
+            with patch.object(LlmConfig, "from_env") as configured_model:
+                code, resumed = self._run(run_dir, "--resume", "--max-opportunities", "2")
+                self.assertEqual(code, 0)
+                self.assertEqual(resumed["model_runtime"]["planner"], "heuristic")
+                self.assertEqual(resumed["model_runtime"]["calls"]["http_calls"], 0)
+                self.assertLess(
+                    len(resumed["pending_opportunities"]), len(first["pending_opportunities"]),
+                )
+                code, mismatch = self._run(run_dir, "--resume", "--react")
+                self.assertEqual(code, 1)
+                self.assertIn("heuristic", mismatch["error"]["message"])
+                configured_model.assert_not_called()
+
+    def test_model_planner_cannot_silently_downgrade_when_resumed_without_credentials(self) -> None:
+        from mca_harness.runtime.planner import LlmConfig
+        from mca_harness.store import open_store
+        from mca_harness.tools.async_http import AsyncHttpClient, AsyncHttpResponse
+
+        async def mock_reply(
+            _url: str, _payload: dict, **_options: object,
+        ) -> AsyncHttpResponse:
+            content = json.dumps({"actions": [{"action": "finish"}]})
+            body = json.dumps({"choices": [{"message": {"content": content}}]}).encode("utf-8")
+            return AsyncHttpResponse(200, {}, body)
+
+        with tempfile.TemporaryDirectory() as directory:
+            run_dir = self._new_batch(directory)
+            llm = LlmConfig(base_url="http://localhost", api_key="", model="fixture")
+            with (patch.dict(os.environ, {"MCA_REACT_PLANNING_OUTPUT": "json"}),
+                  patch.object(LlmConfig, "from_env", return_value=llm),
+                  patch.object(AsyncHttpClient, "post_json", side_effect=mock_reply)):
+                code, first = self._run(
+                    run_dir, "--academic-engine", "langgraph", "--react",
+                    "--max-opportunities", "1",
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(first["model_runtime"]["planner"], "react")
+            self.assertTrue(first["pending_opportunities"])
+            run_id = first["run_id"]
+            with open_store(run_dir / "ledger.sqlite") as ledger:
+                before = ledger.get_run(run_id).to_dict(), ledger.list_events(run_id)
+            with patch.object(LlmConfig, "from_env", return_value=None):
+                code, failure = self._run(run_dir, "--resume")
+            self.assertEqual(code, 1)
+            self.assertIn("MCA_LLM_BASE_URL", failure["error"]["message"])
+            with open_store(run_dir / "ledger.sqlite") as ledger:
+                after = ledger.get_run(run_id).to_dict(), ledger.list_events(run_id)
+                self.assertEqual(after, before)
+
+
 class RunLockTests(unittest.TestCase):
     _offline_flags = ["--no-react", "--no-mcp", "--no-stream"]
     _pause_at_drain_and_report = """
@@ -340,6 +423,40 @@ with offline_report_writer():
 
 
 class AppServiceTests(unittest.TestCase):
+    def test_failed_batch_closes_owned_mcp_worker_and_keeps_injected_worker(self) -> None:
+        from mca_harness.runtime.runner import ResearchRunner
+        from mca_harness.tools.mcp_client import McpStdioClient
+
+        for injected in (False, True):
+            with self.subTest(injected=injected), tempfile.TemporaryDirectory() as directory:
+                info = app.create_run(
+                    inputs=[ROOT / "fixtures" / "demo_live_academic.csv"], track="academic",
+                    cutoff="2026-11-25", out_dir=directory,
+                )
+                child = McpStdioClient([sys.executable, "-c", "import sys; sys.stdin.read()"])
+                self.addCleanup(child.close)
+
+                def fail_after_launch(
+                    runner: ResearchRunner, *_args: object, **_options: object,
+                ) -> None:
+                    connector = runner.registry.connectors["paper_mcp"]
+                    if injected:
+                        self.assertIs(connector._client, child)
+                    else:
+                        connector._client = child
+                    child.start()
+                    self.assertTrue(child.is_running)
+                    raise RuntimeError("synthetic worker failure")
+
+                with (patch.object(ResearchRunner, "run_batch", fail_after_launch),
+                      self.assertRaisesRegex(RuntimeError, "synthetic worker failure")):
+                    app.run_batch(
+                        info["run_dir"], offline=not injected, use_react=False,
+                        mcp_client=child if injected else None,
+                    )
+                self.assertEqual(child.is_running, injected)
+                child.close()
+
     def setUp(self):
         writer = offline_report_writer()
         writer.start()

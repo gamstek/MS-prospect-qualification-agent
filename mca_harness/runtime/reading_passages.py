@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
+
+from ..tools.academic_identity import author_name_keys, discovery_pinyin_name
 
 
 _HEADING = re.compile(
@@ -66,11 +69,47 @@ _EVIDENCE_FIELDS = tuple(tuple(re.compile(pattern, re.I) for pattern in row) for
 ))
 
 _REFERENCE_SECTION = re.compile(r"参考文献|^references$|bibliography", re.I)
+_PAPER_BYLINE = re.compile(r"^(?:署名机构|署名|affiliation)\s*[:：]\s*([^|\n]+)\|[^\n]+$",
+                          re.I | re.M)
+_PAPER_OPERATION_HEADING = {
+    "sample": re.compile(r"\b(?:preparation|fabrication|synthesis|manufactur\w*|deposition)\b|"
+                         r"制样|制备|制成|合成|沉积", re.I),
+    "test_method": re.compile(r"\b(?:characteri[sz]ation|microscopy|measurements?|spectroscopy|"
+                              r"diffraction|mechanical testing)\b|表征|测量|测定|光谱|衍射", re.I),
+    "role": re.compile(r"\b(?:author contributions?|contributor roles?|CRediT)\b|"
+                       r"作者贡献|作者分工|执行单位|承担单位", re.I),
+}
+_PAPER_OPERATION_TEXT = {
+    "sample": re.compile(r"\b(?:were|was|we)\s+(?:prepared|grown|synthesi[sz]ed|fabricated|"
+                         r"deposited|cast)\b|(?:制备了|合成了|制得|制成|沉积得到)|"
+                         r"(?:样品|试样|试件)[^。；\n]{0,25}(?:制备|合成|成型)", re.I),
+    "test_method": re.compile(r"\b(?:were|was|we)\s+(?:characteri[sz]ed|measured|tested)\b|"
+                              r"(?:microscopy|spectroscopy|diffractometry)\s+(?:was|were)\s+used|"
+                              r"(?:进行|采用|使用)[^。；\n]{0,25}(?:表征|测量|实测|检测)", re.I),
+    "role": re.compile(r"\b(?:performed|conducted|carried out)\s+(?:the\s+)?"
+                       r"(?:experiments?|measurements?|tests?)\b|"
+                       r"(?:负责|承担|委托)[^。；\n]{0,25}(?:实验|测试|制备|表征|测量)", re.I),
+}
+_PAPER_SUBJECT_TERM = re.compile(r"[a-z][a-z0-9-]{2,}|[\u3400-\u9fff]{2,}", re.I)
+_PAPER_GENERIC_TERMS = frozenset("""
+    and the for with from using used was were this that these their under after before material
+    sample specimen film powder particle preparation fabrication synthesis method methodolog
+    experiment experimental section protocol study result analysis characterization measurement
+    microscopy spectroscopy test observed obtained micron image parameter morphology how check verify
+""".split())
+_PAPER_GENERIC_CJK = re.compile(r"如何|核对|确认|微观|制备|材料|表征|测试|分析|样品|试样|结果|方法|实验|测量")
 _EXECUTION_REREAD_CUES = {
-    "role": re.compile(r"作者(?:贡献|分工)|author contributions?|carried out|performed|conducted|负责|实施|承担", re.I),
+    "role": _PAPER_OPERATION_TEXT["role"],
     "actual_activity": re.compile(r"实际(?:测试|测量)|上机记录|送样|委托|共享平台|test(?:ing)? facility|"
                                   r"measurements? (?:at|using)|performed|instrument", re.I),
-    "sample": re.compile(r"制样|制备|合成|sample preparation|synthesis|(?:samples?|films?) (?:were|was) grown", re.I),
+    "sample": _PAPER_OPERATION_TEXT["sample"],
+    "test_method": _PAPER_OPERATION_TEXT["test_method"],
+    "funding": re.compile(r"资助|获批项目|批准号|grant\s*(?:id|no\.?|number)|financially supported|"
+                          r"funding|award\s*(?:id|no\.?|number)", re.I),
+}
+_REREAD_SECTION_CUES = {
+    **_PAPER_OPERATION_HEADING,
+    "funding": re.compile(r"funding|acknowledg|致谢|资助", re.I),
 }
 
 
@@ -141,6 +180,15 @@ def index_passages(document_id: str, text: str, page_ranges: list, limit: int) -
                 passages.append(Passage(f"{document_id}:{start}-{stop}", section, start, stop, page))
             start = stop
     return passages
+
+
+def document_passages(document_id: str, text: str, identifiers: dict,
+                      max_document_chars: int) -> list[Passage]:
+    """Use the same stable passage IDs in planning and reading."""
+    reserve = bool(identifiers.get("pdf_budget_pages") or identifiers.get("procurement_excerpt_ranges"))
+    available = max_document_chars - (max_document_chars // 2 if reserve else 0)
+    return index_passages(document_id, text, identifiers.get("pdf_page_ranges") or [],
+                          max(1, min(1500, available // 3)))
 
 
 def rank_passages(passages: list[Passage], text: str, question: str) -> list[Passage]:
@@ -217,6 +265,120 @@ def select_passages(ranked: list[Passage], text: str, question: str, limit: int,
     return baseline
 
 
+def paper_attribution_passage(ranked: Sequence[Passage], text: str,
+                              author_names: Sequence[str]) -> Passage | None:
+    """Locate an explicit same-row byline for the requested author within the original."""
+    if not author_names:
+        return None
+    lookup = (*author_names, discovery_pinyin_name(author_names[0]) or "")
+    names = set().union(*(author_name_keys(name) for name in lookup))
+    for passage in ranked:
+        if any(author_name_keys(row[1]) & names
+               for row in _PAPER_BYLINE.finditer(text[passage.start:passage.end])):
+            return passage
+    return None
+
+
+def _paper_subject_terms(value: str) -> set[str]:
+    terms = set()
+    for token in _PAPER_SUBJECT_TERM.findall(value.casefold()):
+        if re.fullmatch(r"[\u3400-\u9fff]+", token):
+            token = _PAPER_GENERIC_CJK.sub(" ", token)
+            terms.update(part for part in token.split() if len(part) >= 2)
+        else:
+            word = token[:-1] if token.endswith("s") and not token.endswith("ss") else token
+            if word not in _PAPER_GENERIC_TERMS:
+                terms.add(word)
+    return terms
+
+
+def _paper_method_pair(ranked: Sequence[Passage], text: str, question: str,
+                       limit: int) -> tuple[Passage, ...]:
+    sample_query, measure_query = (field[0] for field in _EVIDENCE_FIELDS[:2])
+    if not (sample_query.search(question) and measure_query.search(question)):
+        return ()
+    query_terms = _paper_subject_terms(question)
+    methods = {"sample": [], "test_method": []}
+    for rank, span in enumerate(ranked):
+        if span.end - span.start >= limit or _REFERENCE_SECTION.search(span.section):
+            continue
+        heading = span.section.rsplit(" / ", 1)[-1]
+        body = text[span.start:span.end]
+        for field in methods:
+            if (_PAPER_OPERATION_HEADING[field].search(heading)
+                    and _PAPER_OPERATION_TEXT[field].search(body)):
+                methods[field].append((rank, span, _paper_subject_terms(heading),
+                                       _paper_subject_terms(body[:600])))
+
+    def pair_score(prep, test) -> tuple[int, ...]:
+        prep_rank, prep_span, prep_heading, prep_body = prep
+        test_rank, test_span, test_heading, test_body = test
+        shared_heading = prep_heading & test_heading
+        shared_subject = prep_heading & test_body | test_heading & prep_body
+        return (len((shared_heading | shared_subject) & query_terms),
+                len(shared_heading), len(shared_subject),
+                -abs(prep_span.end - test_span.start), -prep_rank - test_rank)
+
+    pairs = ((prep, test) for prep in methods["sample"][:16] for test in methods["test_method"][:16]
+             if prep[1] != test[1]
+             and prep[1].end - prep[1].start + test[1].end - test[1].start <= limit
+             and (prep[2] & test[2] or prep[2] & test[3] or test[2] & prep[3]))
+    best = max(pairs, key=lambda pair: pair_score(*pair), default=None)
+    return (best[0][1], best[1][1]) if best else ()
+
+
+def select_paper_passages(ranked: list[Passage], text: str, question: str, limit: int, *,
+                          author_names: Sequence[str] = (), preferred: Sequence[str] = (),
+                          required_prefix: int = 1) -> list[Passage]:
+    """Pack related operations and attribution under the existing per-document limit.
+
+    Args:
+        ranked: Original spans ordered by ordinary question relevance.
+        text: Retained source containing the original offsets for those spans.
+        question: Active evidence gap and paper-card fields.
+        limit: Maximum original characters to present.
+        author_names: Target name and its known aliases, for passage selection only.
+        preferred: Previously inspected original passage IDs ordered by review relevance.
+        required_prefix: Legacy minimum rank prefix outside focused paper grouping.
+
+    Returns:
+        Source spans in reading priority order with unchanged IDs and offsets.
+    """
+    selected = []
+    remaining = limit
+
+    def take(span: Passage | None) -> None:
+        nonlocal remaining
+        if span is not None and span not in selected and span.end - span.start <= remaining:
+            selected.append(span)
+            remaining -= span.end - span.start
+
+    byline = paper_attribution_passage(ranked, text, author_names)
+    if any(field[0].search(question) for field in _EVIDENCE_FIELDS[:3]):
+        take(byline)
+    if preferred:
+        take(byline)
+        by_id = {span.passage_id: span for span in ranked}
+        prior = [by_id[ref] for ref in dict.fromkeys(preferred)
+                 if ref in by_id and by_id[ref] != byline]
+        for span in prior[:2]:
+            take(span)
+    room = remaining - (byline.end - byline.start if byline and byline not in selected else 0)
+    pair = _paper_method_pair([span for span in ranked if span not in selected], text, question, room)
+    if pair:
+        take(byline)
+        for span in pair:
+            take(span)
+        if _EVIDENCE_FIELDS[2][0].search(question):
+            take(next((span for span in ranked
+                       if _PAPER_OPERATION_HEADING["role"].search(span.section)
+                       and (span.end - span.start <= remaining)), None))
+    if not selected:
+        return select_passages(ranked, text, question, limit, required_prefix=required_prefix)
+    tail = [span for span in ranked if span not in selected]
+    return [*selected, *select_passages(tail, text, question, remaining, required_prefix=0)]
+
+
 def execution_reread_passages(unread, text_for, gaps) -> tuple[str, ...]:
     """Choose at most two retained passages with specific signals for unresolved paper fields."""
     fields = {}
@@ -230,9 +392,14 @@ def execution_reread_passages(unread, text_for, gaps) -> tuple[str, ...]:
         if document_id not in fields or _REFERENCE_SECTION.search(section):
             continue
         body = text_for(document_id)[entry["start"]:entry["end"]]
+        section_matches = {field for field in fields[document_id]
+                           if (heading := _REREAD_SECTION_CUES.get(field)) and heading.search(section)}
         matches = {field for field, cue in fields[document_id].items() if cue.search(body)}
+        # A named contributions/acknowledgment section is worth inspecting even
+        # when the field's usual wording is absent from its body.
+        matches.update(section_matches & {"role", "funding"})
         if matches:
-            priority = len(matches) + int("role" in matches and "contribution" in section.casefold())
+            priority = len(matches) + len(matches & section_matches)
             candidates.append((priority, entry["passage_id"], {(document_id, field) for field in matches}))
     selected = []
     covered = set()

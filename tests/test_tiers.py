@@ -15,7 +15,6 @@ from mca_harness.decision import tiers
 from mca_harness.domain import (
     Claim,
     ClaimStatus,
-    Confidence,
     Dimension,
     DimensionScore,
     Opportunity,
@@ -52,7 +51,6 @@ def make_opp(
 def make_score(
     s: float | None,
     *,
-    confidence: Confidence = Confidence.MEDIUM,
     complete: bool = True,
     qualification: str = "pass",
     opportunity_id: str = "O-IND-00001-01",
@@ -71,7 +69,6 @@ def make_score(
         l=None if s is not None else 40.0,
         u=None if s is not None else 70.0,
         coverage=1.0 if s is not None else 0.6,
-        confidence=confidence,
         complete=complete,
         reasons=reasons,
         risk=risk,
@@ -80,7 +77,6 @@ def make_score(
         ordering=ordering
         or {
             "total": s,
-            "confidence_rank": confidence.rank,
             "latest_evidence_date": "2025-06-01",
             "pain": 3,
             "compliance_risk": 0,
@@ -125,18 +121,18 @@ class TierBoundaryTest(unittest.TestCase):
                 self.assertIs(tiers.tier_for(make_score(90.0), opp, [], CFG, cutoff="2026-11-25"), expected)
 
     def test_69_9_goes_to_verify(self):
-        score = make_score(69.9, confidence=Confidence.HIGH)
+        score = make_score(69.9)
         self.assertIs(tiers.tier_for(score, make_opp(), [], CFG), Tier.VERIFY)
 
     def test_verify_at_40_boundary(self):
         self.assertIs(tiers.tier_for(make_score(40.0), make_opp(), [], CFG), Tier.VERIFY)
 
     def test_below_40_with_sufficient_evidence_is_excluded(self):
-        score = make_score(39.9, confidence=Confidence.MEDIUM)
+        score = make_score(39.9)
         self.assertIs(tiers.tier_for(score, make_opp(), [], CFG), Tier.EXCLUDED)
 
-    def test_below_40_with_low_confidence_stays_verify(self):
-        score = make_score(39.9, confidence=Confidence.LOW)
+    def test_below_40_with_pending_qualification_stays_verify(self):
+        score = make_score(39.9, qualification="pending")
         self.assertIs(tiers.tier_for(score, make_opp(), [], CFG), Tier.VERIFY)
 
     def test_below_40_with_unknown_window_stays_verify(self):
@@ -160,9 +156,9 @@ class TierBoundaryTest(unittest.TestCase):
         score = make_score(None, complete=False)
         self.assertIs(tiers.tier_for(score, make_opp(), [], CFG), Tier.VERIFY)
 
-    def test_high_score_low_confidence_goes_to_verify(self):
-        score = make_score(85.0, confidence=Confidence.LOW)
-        self.assertIs(tiers.tier_for(score, make_opp(), [], CFG), Tier.VERIFY)
+    def test_historical_low_label_does_not_block_priority(self):
+        score = OpportunityScore.from_dict({**make_score(85.0).to_dict(), "confidence": "low"})
+        self.assertIs(tiers.tier_for(score, make_opp(), [], CFG), Tier.PRIORITY)
 
     def test_high_score_pending_qualification_goes_to_verify(self):
         score = make_score(85.0, qualification="pending")
@@ -212,10 +208,8 @@ class OrderingTest(unittest.TestCase):
     def test_ordering_keys_follow_contract_order(self):
         high = make_score(
             80.0,
-            confidence=Confidence.HIGH,
             ordering={
                 "total": 80.0,
-                "confidence_rank": 3,
                 "latest_evidence_date": "2026-01-01",
                 "pain": 5,
                 "compliance_risk": 0,
@@ -225,10 +219,8 @@ class OrderingTest(unittest.TestCase):
         )
         low = make_score(
             70.0,
-            confidence=Confidence.MEDIUM,
             ordering={
                 "total": 70.0,
-                "confidence_rank": 2,
                 "latest_evidence_date": "2025-01-01",
                 "pain": 3,
                 "compliance_risk": 1,
@@ -237,16 +229,12 @@ class OrderingTest(unittest.TestCase):
             },
         )
         self.assertLess(tiers.ordering_keys(high, CFG), tiers.ordering_keys(low, CFG))
-        # tie on total -> higher confidence first
-        a = make_score(70.0, confidence=Confidence.HIGH)
-        b = make_score(70.0, confidence=Confidence.MEDIUM)
-        self.assertLess(tiers.ordering_keys(a, CFG), tiers.ordering_keys(b, CFG))
-        # tie on total+confidence -> newer evidence first
-        a = make_score(70.0, ordering={"total": 70.0, "confidence_rank": 2,
+        # Tied totals use evidence dates even if the input carries an old rank.
+        a = make_score(70.0, ordering={"total": 70.0, "confidence_rank": 1,
                                        "latest_evidence_date": "2026-01-01", "pain": 1,
                                        "compliance_risk": 0, "opportunity_id": "O-A",
                                        "formal": True})
-        b = make_score(70.0, ordering={"total": 70.0, "confidence_rank": 2,
+        b = make_score(70.0, ordering={"total": 70.0, "confidence_rank": 3,
                                        "latest_evidence_date": "2025-01-01", "pain": 1,
                                        "compliance_risk": 0, "opportunity_id": "O-B",
                                        "formal": True})
@@ -291,7 +279,7 @@ class RankScoresTest(unittest.TestCase):
         score_b = make_score(75.0, opportunity_id=opp_b.opportunity_id)
         score_c = make_score(45.0, opportunity_id=opp_c.opportunity_id)
         score_aca = make_score(90.0, opportunity_id=opp_aca.opportunity_id,
-                               track=Track.ACADEMIC, confidence=Confidence.HIGH)
+                               track=Track.ACADEMIC)
         for score, opp in (
             (score_a, opp_a), (score_b, opp_b), (score_c, opp_c), (score_aca, opp_aca)
         ):

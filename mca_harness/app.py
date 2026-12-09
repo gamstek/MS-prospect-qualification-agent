@@ -14,9 +14,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
 from urllib.parse import urlparse
 
 from . import __version__, util
@@ -277,8 +279,7 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
         low_publicity_quota=int(thresholds.low_publicity_quota),
         seed=run.seed,
     )
-    # ingest each file without sampling; the batch applies one global 100/20/4
-    # decision across both tracks (V2 §1: "首查 20 个" is a batch budget).
+    # Ingest each file without sampling, then apply one batch-wide plan across both tracks.
     ingest_sampling = ingest_mod.SamplingConfig(
         enabled=False, threshold=sampling.threshold, first_check=sampling.first_check,
         low_publicity_quota=sampling.low_publicity_quota, seed=sampling.seed)
@@ -355,7 +356,8 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
         "low_publicity_sampled": plan.low_publicity_sampled,
         "threshold": sampling.threshold, "first_check": sampling.first_check,
         "low_publicity_quota": sampling.low_publicity_quota, "seed": sampling.seed,
-        "scope": "batch（跨轨统一 100/20/4）",
+        "scope": (f"batch（跨轨统一 {sampling.threshold}/{sampling.first_check}/"
+                  f"{sampling.low_publicity_quota}）"),
     }
     receipt["sampling_note"] = plan.note
     store.save_receipt(run_id, receipt)
@@ -426,12 +428,69 @@ def _open_run(run_dir: str | Path) -> tuple[Config, Store, Run]:
     return config, store, run
 
 
+def _resolve_academic_engine(
+    run: Run,
+    previous_runtime: Mapping[str, Any],
+    requested: str | None,
+) -> Literal["native", "langgraph"]:
+    frozen = previous_runtime.get("academic_engine")
+    if frozen is None and run.status is not RunStatus.INITIALIZED:
+        frozen = "native"
+    if requested is not None:
+        requested = requested.strip().lower()
+        if requested not in {"native", "langgraph"}:
+            raise ConfigError("学术编排引擎必须为 native 或 langgraph")
+        if frozen is not None and requested != frozen:
+            raise ConfigError(f"此批次已使用 {frozen}，请沿用该引擎或创建新批次")
+
+    engine = frozen if frozen is not None else requested
+    if engine is None:
+        engine = os.environ.get("MCA_ACADEMIC_ENGINE", "").strip().lower() or "native"
+    if engine == "native":
+        return "native"
+    if engine != "langgraph":
+        raise ConfigError("MCA_ACADEMIC_ENGINE 必须为 native 或 langgraph")
+    if Track.ACADEMIC.value in run.tracks:
+        try:
+            import_module("langgraph.graph")
+            import_module("langgraph.checkpoint.sqlite")
+        except ImportError as exc:
+            raise ConfigError(
+                'LangGraph 试点依赖未安装，请执行 python -m pip install -e ".[langgraph]"'
+            ) from exc
+    return "langgraph"
+
+
+def _resolve_react_planning_output(
+    run: Run, previous_runtime: Mapping[str, Any], requested: str | None, react_requested: bool,
+) -> Literal["json", "structured"]:
+    frozen = previous_runtime.get("react_planning_output")
+    if frozen is None and run.status is not RunStatus.INITIALIZED:
+        frozen = "json"
+    if requested is not None and requested not in ("json", "structured"):
+        raise ConfigError("ReAct 规划输出必须为 json 或 structured")
+    if requested is not None and frozen is not None and requested != frozen:
+        raise ConfigError(f"此批次的 ReAct 规划输出已固定为 {frozen}，请沿用或创建新批次")
+    if not react_requested:
+        if (frozen or requested) == "structured":
+            raise ConfigError("结构化规划需要启用 ReAct，请使用 --react")
+        return "json"
+    mode = frozen or requested or os.environ.get("MCA_REACT_PLANNING_OUTPUT", "").strip() or "json"
+    if mode == "json":
+        return "json"
+    if mode == "structured":
+        return "structured"
+    raise ConfigError("MCA_REACT_PLANNING_OUTPUT 必须为 json 或 structured")
+
+
 def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False,
               max_opportunities: int | None = None, use_llm: bool = False,
               use_react: bool | None = None,
               use_mcp: bool | None = None, mcp_command: list[str] | None = None,
               stream_model: bool | None = None,
               read_ranking: str | None = None,
+              academic_engine: str | None = None,
+              react_planning_output: str | None = None,
               mcp_client: Any | None = None,
               event_bus: Any | None = None,
               cancel_token: Any | None = None) -> dict:
@@ -448,13 +507,39 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
     from .tools.paper_archive import HistoricalPaperArchive
 
     previous_runtime = (run.tool_capability_snapshot or {}).get("runtime") or {}
+    agent_cfg = config.thresholds.get("agent", {}) or {}
+    explicit_react = use_react is not None
+    react_requested = bool(use_react if explicit_react else agent_cfg.get("react_enabled", False))
     if read_ranking is None:
         previous_ranking = previous_runtime.get("read_ranking") if resume else None
         read_ranking = previous_ranking or os.environ.get("MCA_READ_RANKING", "baseline")
     read_ranking = read_ranking.strip().lower()
-    if read_ranking not in {"baseline", "rules"}:
+    try:
+        if read_ranking not in {"baseline", "rules"}:
+            raise ConfigError(
+                "回读排序必须为 baseline 或 rules（--read-ranking / MCA_READ_RANKING）"
+            )
+        engine = _resolve_academic_engine(run, previous_runtime, academic_engine)
+        graph_academic = engine == "langgraph" and Track.ACADEMIC.value in run.tracks
+        frozen_planner = previous_runtime.get("research_planner")
+        if frozen_planner is None and previous_runtime.get("react_planning_output") == "structured":
+            frozen_planner = "react"
+        if frozen_planner is not None:
+            if frozen_planner not in ("heuristic", "llm", "react"):
+                raise ConfigError(f"批次记录的规划器无效：{frozen_planner}")
+            requested_planner = "react" if react_requested else ("llm" if use_llm else "heuristic")
+            if (explicit_react or use_llm) and requested_planner != frozen_planner:
+                raise ConfigError(f"此批次已使用 {frozen_planner} 规划器，请沿用或创建新批次")
+            react_requested = frozen_planner == "react"
+            use_llm = frozen_planner == "llm"
+        planning_output = _resolve_react_planning_output(
+            run, previous_runtime, react_planning_output, react_requested,
+        )
+        if graph_academic and run.status is not RunStatus.INITIALIZED and not resume:
+            raise ConfigError("该 LangGraph 批次已启动，请使用 --resume 续跑或创建新批次。")
+    except ConfigError:
         store.close()
-        raise ConfigError("回读排序必须为 baseline 或 rules（--read-ranking / MCA_READ_RANKING）")
+        raise
 
     policy = config.policy
     command = mcp_command
@@ -476,18 +561,14 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
                               mcp_enabled=mcp_enabled, paper_mcp_sources=paper_sources,
                               paper_archive=HistoricalPaperArchive(archive_roots))
     capabilities = registry.capability_snapshot()
-    run.tool_capability_snapshot = {
-        **dict(run.tool_capability_snapshot or {}),
-        **capabilities["sources"],
-        "runtime": {**capabilities, "read_ranking": read_ranking},
-    }
-    store.update_run(run)
+    runtime = {**capabilities, "read_ranking": read_ranking}
+    # Keep historical native snapshots compatible when they lack this metadata.
+    if run.status is RunStatus.INITIALIZED or "academic_engine" in previous_runtime:
+        runtime["academic_engine"] = engine
+    if planning_output == "structured" or "react_planning_output" in previous_runtime:
+        runtime["react_planning_output"] = planning_output
     llm = None
     planner = HeuristicPlanner(config)
-    agent_cfg = config.thresholds.get("agent", {}) or {}
-    explicit_react = use_react is not None
-    react_requested = bool(use_react if explicit_react
-                           else agent_cfg.get("react_enabled", False))
     if react_requested or use_llm:
         llm = LlmConfig.from_env()
         if llm is not None and stream_model is not None:
@@ -495,7 +576,7 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
         if llm is not None and not _llm_usable(llm):
             llm = None
         if llm is None:
-            if explicit_react or use_llm:
+            if explicit_react or use_llm or planning_output == "structured" or frozen_planner:
                 store.close()
                 flag = "--react" if react_requested else "--llm"
                 raise ConfigError(f"MCA_LLM_BASE_URL/MCA_LLM_MODEL 未配置，无法使用 {flag}")
@@ -513,18 +594,35 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
                 config, llm, fallback=planner,
                 max_actions=int(agent_cfg.get("max_actions_per_round", 3)),
                 repair_attempts=int(agent_cfg.get("repair_attempts", 1)),
-                cancel_token=cancel_token)
+                cancel_token=cancel_token, planning_output=planning_output)
         else:
             planner = LlmPlanner(config, llm, fallback=planner,
                                  cancel_token=cancel_token)
-    runner = ResearchRunner(config=config, store=store, registry=registry,
-                            planner=planner, cancel_token=cancel_token, read_ranking=read_ranking)
+    starting_pilot = run.status is RunStatus.INITIALIZED and (
+        graph_academic or planning_output == "structured"
+    )
+    if starting_pilot or "research_planner" in previous_runtime:
+        runtime["research_planner"] = planner.name
+        runtime["react_planning_output"] = planning_output
+    run.tool_capability_snapshot = {
+        **dict(run.tool_capability_snapshot or {}),
+        **capabilities["sources"],
+        "runtime": runtime,
+    }
     result_payload = None
     try:
+        runner = ResearchRunner(
+            config=config, store=store, registry=registry, planner=planner,
+            cancel_token=cancel_token, read_ranking=read_ranking, academic_engine=engine,
+        )
+        store.update_run(run)
         result = runner.run_batch(run.run_id, resume=resume,
                                   max_opportunities=max_opportunities)
         result_payload = result.to_dict()
         result_payload["read_ranking"] = read_ranking
+        result_payload["academic_engine"] = engine
+        if active_planning_output := getattr(planner, "planning_output", None):
+            result_payload["react_planning_output"] = active_planning_output
         result_payload["model_runtime"] = _model_runtime_summary(
             store, run.run_id, llm, planner,
             limit=int(runner.enforcer.model_calls_per_opportunity))
@@ -535,6 +633,11 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
                 close()
             except Exception:
                 pass
+        # Configured stdio workers belong to this batch. An injected MCP client
+        # belongs to the embedding caller and can be shared across batches.
+        if mcp_client is None:
+            with suppress(Exception):
+                registry.close()
         store.close()
     return result_payload if result_payload is not None else result.to_dict()
 
@@ -698,8 +801,19 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
         with tempfile.TemporaryDirectory(prefix=".mca-reports-", dir=Path(run_dir)) as tmp:
             staging = Path(tmp) / "rendered"
             staging.mkdir()
-            manifest = _render_report_files(config, store, run, staging, reports_dir, strict=strict,
-                                            cancel_token=cancel_token)
+            try:
+                manifest = _render_report_files(config, store, run, staging, reports_dir, strict=strict,
+                                                cancel_token=cancel_token)
+            except McaError as error:
+                if error.detail.pop("brief_ready", False) and not (reports_dir / "manifest.json").is_file():
+                    if cancel_token is not None:
+                        cancel_token.check()
+                    with suppress(OSError):
+                        _publish_report_files(
+                            staging, reports_dir, cancel_token=cancel_token, brief_only=True,
+                        )
+                        error.detail["summary_file"] = str(reports_dir / "summary.md")
+                raise
             if cancel_token is not None:
                 cancel_token.check()
             _publish_report_files(staging, reports_dir, cancel_token=cancel_token)
@@ -729,15 +843,27 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
                         now=manifest["generated_at"])
         return {"run_id": run.run_id, "reports_dir": str(reports_dir), "files": manifest["files"],
                 "snapshot_id": manifest["snapshot_id"], "manifest": manifest}
+    except McaError as error:
+        with suppress(Exception):
+            store.log_event(run.run_id, "reporting", "reports_failed", {
+                "phase": error.detail.get("phase") or ("report_service" if isinstance(error, ConfigError) else "reporting"),
+                "error_code": error.code,
+                "http_status": error.detail.get("http_status"),
+                "topics": error.detail.get("topics", []),
+                "summary_published": bool(error.detail.get("summary_file")),
+            }, now=_now())
+        raise
     finally:
         store.close()
 
 
-def _publish_report_files(staging: Path, reports_dir: Path, *,
-                          cancel_token: CancellationToken | None = None) -> None:
-    files = sorted(path for path in staging.rglob("*") if path.is_file())
-    manifest = staging / "manifest.json"
-    files.remove(manifest)
+def _publish_report_files(
+    staging: Path, reports_dir: Path, *, cancel_token: CancellationToken | None = None,
+    brief_only: bool = False,
+) -> None:
+    marker = staging / ("summary.md" if brief_only else "manifest.json")
+    artifacts = staging.glob("q-radar-*.png") if brief_only else staging.rglob("*")
+    files = sorted(path for path in artifacts if path.is_file() and path != marker)
     replaced: list[tuple[Path, Path | None]] = []
     retired: list[tuple[Path, Path]] = []
     try:
@@ -756,7 +882,9 @@ def _publish_report_files(staging: Path, reports_dir: Path, *,
             source.replace(target)
             replaced.append((target, backup))
 
-        legacy_names = ("academic_report.md", "industry_report.md", "analysis.md")
+        legacy_names = (
+            () if brief_only else ("academic_report.md", "industry_report.md", "analysis.md")
+        )
         reports_path = reports_dir.resolve()
         run_path = reports_dir.parent.resolve()
         archive = run_path / ".mca-report-history" / staging.parent.name
@@ -771,7 +899,10 @@ def _publish_report_files(staging: Path, reports_dir: Path, *,
             source.replace(archived)
             retired.append((source, archived))
 
-        manifest.replace(reports_dir / manifest.name)
+        util.ensure_dir(reports_dir)
+        if not replaced and cancel_token is not None:
+            cancel_token.check()
+        marker.replace(reports_dir / marker.name)
     except OSError:
         for original, archived in reversed(retired):
             archived.replace(original)
@@ -812,7 +943,7 @@ def _frozen_publication_views(config: Config, store: Store, run: Run) -> tuple[S
     digest = snapshot.payload.get(f"view_digest_v{digest_version}")
     if digest and digest != store.frozen_view_digest(run_id, version=digest_version):
         raise ContractError("批次业务记录在冻结后发生变化，报告不可发布；请重新冻结受影响机会")
-    views["scores"] = {score.opportunity_id: score for score in frozen_scores}
+    views["scores"] = {score.opportunity_id: score for score in sorted(frozen_scores, key=lambda row: row.computed_at or "")}
     return snapshot, views
 
 
@@ -822,7 +953,7 @@ def _publication_evidence(config: Config, store: Store, views: Mapping[str, Any]
     from .reporting import publish as publish_mod
 
     issues = report_mod.traceability_check(
-        scores=views["scores"], claims=views["claims"], documents=views["documents"], config=config)
+        scores=views["scores"], claims=views["claims"], documents=views["documents"], config=config, cutoff=cutoff)
     original_issues, traceable = publish_mod.check_original_evidence(
         views["claims"], views["documents"], read_text=store.get_verified_document_text,
         min_quote=int(config.thresholds.get("report.min_quote_chars", 8)), cutoff=cutoff)
@@ -835,27 +966,48 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         raise PolicyDenied("本批 policy.permissions.report_publish=false，禁止发布报告",
                            detail={"reason_code": "P_REPORT_PUBLISH_DENIED"})
     run_id = run.run_id
-    snapshot, views = _frozen_publication_views(config, store, run)
-    from .reporting.reader import render_reader_report
-    from .reporting.narrative import zhipu_report_writer
+    try:
+        snapshot, views = _frozen_publication_views(config, store, run)
+    except ContractError as error:
+        error.detail.setdefault("phase", "report_evidence")
+        raise
+    from .reporting import publish as publish_mod
     from .reporting import workbook as workbook_mod
+    from .reporting.narrative import zhipu_report_writer
+    from .reporting.q_radar import insert_report_intro, stage_q_card_radars
+    from .reporting.reader import render_reader_report
 
     issues, traceable = _publication_evidence(config, store, views, cutoff=run.cutoff_date)
     if issues and strict:
         raise ContractError("报告可追溯性检查未通过：" + "; ".join(issues[:5]),
-                            detail={"issues": issues[:20]})
+                            detail={"phase": "report_evidence", "issues": issues[:20]})
 
     generated_at = _now()
-    paths: dict[str, str] = {}
-    summary = render_reader_report(run=run, config=config, views=views, kind="summary", traceable=traceable)
+    radar_charts, images = stage_q_card_radars(
+        staging, run, config, views, snapshot_id=snapshot.snapshot_id, traceable=traceable,
+    )
+    paths = {key: str(path) for key, path in images.items()}
+    summary = render_reader_report(
+        run=run, config=config, views=views, kind="summary", traceable=traceable,
+        read_affiliation_document=store.get_verified_document_text,
+    )
+    summary = insert_report_intro(summary, radar_charts[:5])
+    source_urls = {document.url for document in views["documents"].values()}
+    source_urls.update(item.url for observation in views["observations"] for item in observation.items)
+    summary_validation = publish_mod.validate_summary_text(summary, source_urls=source_urls, reader_format=True)
     summary_path = staging / "summary.md"
     util.write_text(summary_path, summary)
     paths["summary"] = str(summary_path)
 
-    with zhipu_report_writer(config, cancel_token) as writer:
-        comprehensive = writer.render(run, config, views, traceable=traceable,
-                                      read_document=store.get_verified_document_text)
-        generation = {"provider": "zhipu", "model": writer.model, "calls": writer.calls}
+    try:
+        with zhipu_report_writer(config, cancel_token) as writer:
+            comprehensive = writer.render(run, config, views, traceable=traceable,
+                                          read_document=store.get_verified_document_text)
+            generation = {"provider": "zhipu", "model": writer.model, "calls": writer.calls}
+    except McaError as error:
+        error.detail["brief_ready"] = not issues and summary_validation.get("ok") is True
+        raise
+    comprehensive = insert_report_intro(comprehensive, radar_charts)
     comprehensive_path = staging / "report.md"
     util.write_text(comprehensive_path, comprehensive)
     paths["report"] = str(comprehensive_path)
@@ -870,12 +1022,7 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
 
     # publication gate: reports must be structurally valid and only cite
     # evidence that exists in the frozen ledger
-    from .reporting import publish as publish_mod
-    validation: dict[str, dict] = {}
-    source_urls = {document.url for document in views["documents"].values()}
-    source_urls.update(item.url for observation in views["observations"] for item in observation.items)
-    validation["summary"] = publish_mod.validate_summary_text(
-        summary, source_urls=source_urls, reader_format=True)
+    validation: dict[str, dict] = {"summary": summary_validation}
     validation["comprehensive"] = publish_mod.validate_comprehensive_text(
         comprehensive, source_urls=source_urls, reader_format=True)
     validation_errors = [f"{name}: {error}"
@@ -884,7 +1031,7 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
                          for error in result.get("errors") or ["校验未通过"]]
     if validation_errors and strict:
         raise ContractError("报告发布校验未通过：" + "; ".join(validation_errors[:8]),
-                            detail={"validation": validation})
+                            detail={"phase": "report_publication", "validation": validation})
 
     # machine-readable journal (audit rows, no rewriting of evidence)
     journal_rows = store.list_event_rows(run_id)

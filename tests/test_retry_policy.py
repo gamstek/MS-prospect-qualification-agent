@@ -18,7 +18,7 @@ from mca_harness.runtime.retry_policy import (
 from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.tools.base import ExecutionResult
 
-from tests.test_acceptance import AcceptanceBase
+from tests.test_acceptance import AcceptanceBase, legacy_q_config
 
 NOW = "2026-11-25T00:00:00Z"
 
@@ -30,6 +30,14 @@ class ClassifyFailureTests(unittest.TestCase):
                 kind, hint = classify_failure(status=status)
                 self.assertEqual(kind, RETRY_SAME)
                 self.assertTrue(hint)
+
+    def test_certificate_failures_require_a_different_official_endpoint(self):
+        for stop, error in (("TLS_CERTIFICATE_UNVERIFIED", ""),
+                            ("S_TOOL_FAILED", "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed")):
+            with self.subTest(stop=stop):
+                kind, hint = classify_failure(status="degraded", stop_reason=stop, error=error)
+                self.assertEqual(kind, SWITCH_SOURCE)
+                self.assertIn("HTTPS 证书校验失败", hint)
 
     def test_quota_and_policy_blocks_give_up(self):
         kind, _ = classify_failure(status="blocked", stop_reason="SEARCH_QUOTA_EXHAUSTED")
@@ -84,6 +92,18 @@ class CardStateTests(unittest.TestCase):
         self.assertTrue(states[0]["usable"])
         self.assertEqual(states[0]["retry"], "")
 
+    def test_card_retains_the_certificate_diagnosis_of_its_linked_read(self):
+        search = self._task("T-1", "Q01")
+        read = self._task("T-2", "READ")
+        read.tool = "read_document"
+        read.params["search_task_id"] = search.task_id
+        observations = [self._obs("T-1", "ok", items=1),
+                        self._obs("T-2", "degraded", stop="TLS_CERTIFICATE_UNVERIFIED")]
+        states = build_card_states([search, read], observations, attempts_max=2, original_ids=set())
+        state = next(item for item in states if item["card_id"] == "Q01")
+        self.assertEqual(state["retry"], SWITCH_SOURCE)
+        self.assertIn("HTTPS 证书校验失败", state["hint"])
+
     def test_attempts_by_card_counts_every_issue(self):
         tasks = [self._task("T-1", "Q04"), self._task("T-2", "Q04"), self._task("T-3", "Q05")]
         self.assertEqual(attempts_by_card(tasks), {"Q04": 2, "Q05": 1})
@@ -108,7 +128,7 @@ class PolicyRetryGateTests(AcceptanceBase):
     def test_empty_card_pool_only_blocks_new_cards(self):
         _, opportunity = self.add_entity()
         run_id = self.run.run_id
-        enforcer = PolicyEnforcer(self.config, self.ledger)
+        enforcer = PolicyEnforcer(legacy_q_config(self.config), self.ledger)
         self.ledger.add_budget(run_id, opportunity.opportunity_id, "cards", enforcer.cards_limit)
         self.assertEqual(enforcer.check_action(
             self._proposal(), stage="gap_check", opportunity=opportunity, run_id=run_id),
@@ -139,9 +159,10 @@ class RunnerRetryTests(AcceptanceBase):
     def setUp(self) -> None:
         super().setUp()
         self.entity, self.opportunity = self.add_entity()
-        self.runner = ResearchRunner(config=self.config, store=self.ledger,
+        config = legacy_q_config(self.config)
+        self.runner = ResearchRunner(config=config, store=self.ledger,
                                      registry=SimpleNamespace(execute=self._empty_search),
-                                     planner=HeuristicPlanner(self.config), clock=lambda: NOW)
+                                     planner=HeuristicPlanner(config), clock=lambda: NOW)
 
     def _empty_search(self, task, opportunity, entity, *, now):
         self.ledger.add_budget(task.run_id, task.opportunity_id, "requests")

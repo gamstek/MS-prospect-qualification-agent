@@ -9,13 +9,20 @@ description = "材料领域潜在商业客户发掘 Agent/Harness：单进程 + 
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "Proprietary" }
-dependencies = []
+dependencies = ["Pillow>=10.1"]
 
 [project.optional-dependencies]
 excel = ["openpyxl>=3.1"]
 pdf = ["pypdf>=5"]
+langgraph = ["langgraph>=1.2.25,<1.3", "langgraph-checkpoint-sqlite>=3.1.3,<3.2"]
 dev = ["openpyxl>=3.1", "pypdf>=5"]
-web = ["chainlit==2.12.0", "openpyxl>=3.1", "pypdf>=5"]
+web = [
+    "chainlit==2.12.0",
+    # LiteralAI's Traceloop SDK still imports the legacy OpenTelemetry LogExporter.
+    "opentelemetry-sdk<1.46",
+    "openpyxl>=3.1",
+    "pypdf>=5",
+]
 
 [project.scripts]
 mca = "mca_harness.cli:main"
