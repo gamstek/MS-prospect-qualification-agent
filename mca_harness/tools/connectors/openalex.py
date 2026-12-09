@@ -63,7 +63,7 @@ class _InstitutionMatch:
 @dataclass(frozen=True)
 class _InstitutionResolution:
     match: _InstitutionMatch | None = None
-    author_ids: tuple[str, ...] = ()
+    author_id: str = ""
     reason: str = _UNRESOLVED_INSTITUTION
     status: ObsStatus = ObsStatus.UNKNOWN_EMPTY
     issue: str = "OpenAlex 未能唯一解析机构名或别名"
@@ -127,7 +127,7 @@ class OpenAlexConnector(BaseConnector):
         topic = str(request.filters.get("academic_need_topic") or "").strip()
         institution_id = ""
         institution_names = ()
-        author_ids: tuple[str, ...] = ()
+        author_id = ""
         include_topic = True
         request_count = 0
         payload = request.to_dict()
@@ -148,13 +148,13 @@ class OpenAlexConnector(BaseConnector):
                 if (match := resolution.match) is None:
                     return self._institution_result(payload, sources, resolution.status,
                         resolution.issue, resolution.reason, request_count)
-                author_ids = resolution.author_ids
+                author_id = resolution.author_id
                 institution_id = match.identifier
                 institution_names = tuple(util.distinct_ordered((institution, *match.names)))
             url = self._search_url(
                 request, ctx, primary, author=author, institution=institution,
                 institution_id=institution_id, institution_names=institution_names,
-                author_ids=author_ids,
+                author_id=author_id,
             )
             response = fetch(url)
             if response is None:
@@ -164,17 +164,17 @@ class OpenAlexConnector(BaseConnector):
                     and not request.entity.get("material_direction")
                     and not request.filters.get("academic_material_topic")
                     and "search" in parse_qs(urlsplit(url).query) and response.status == 200
-                    and not any(self._matched_authorship(work, author, institution_id, author_ids)
+                    and not any(self._matched_authorship(work, author, institution_id, author_id)
                                 for work in self._works_of(response.json()))):
                 alternate = self._search_url(request, ctx, primary, author=author,
                     institution=institution, institution_id=institution_id,
-                    institution_names=institution_names, include_topic=False, author_ids=author_ids)
+                    institution_names=institution_names, include_topic=False, author_id=author_id)
                 if (retried := fetch(alternate)) is not None:
                     include_topic = False
                     routing.update(provider="openalex_author_institution",
                                    reason="主题检索未核实署名，复查同一作者与机构")
                     response = retried
-            if (institution_id and not author_ids and request.card_id == "Q02"
+            if (institution_id and not author_id and request.card_id == "Q02"
                     and response.status == 200
                     and not any(self._matched_authorship(work, author, institution_id)
                                 for work in self._works_of(response.json()))
@@ -183,22 +183,18 @@ class OpenAlexConnector(BaseConnector):
                                reason="原始署名检索未核实，按作者索引与机构复查")
                 if profiles.status != 200:
                     response = profiles
-                else:
-                    ids = self._author_ids(profiles.json(), author, institution_id)
-                    if ids:
-                        alternate = self._search_url(request, ctx, primary, author=author,
-                            institution=institution, institution_id=institution_id,
-                            institution_names=institution_names, include_topic=include_topic,
-                            author_ids=ids)
-                        if (retried := fetch(alternate)) is not None:
-                            author_ids = ids
-                            response = retried
+                elif candidate := self._top_author_profile(profiles.json(), author, institution_id):
+                    alternate = self._search_url(request, ctx, primary, author=author,
+                        institution=institution, institution_id=institution_id,
+                        institution_names=institution_names, include_topic=include_topic,
+                        author_id=candidate)
+                    if (retried := fetch(alternate)) is not None:
+                        author_id = candidate
+                        response = retried
         except Exception as exc:
             return self._failure(request, sources, "degraded", f"OpenAlex 请求失败: {exc}",
                                  started, request_count=request_count)
         latency = int((time.perf_counter() - started) * 1000)
-        if not routing:
-            payload.pop("discovery_routes", None)
         mapped = classify_http_status(response.status)
         if mapped is not ObsStatus.OK:
             error = self._status_detail(response.status)
@@ -210,10 +206,19 @@ class OpenAlexConnector(BaseConnector):
             return self._failure(request, sources, "degraded",
                                  f"OpenAlex 响应无法解析: {exc}", started, latency=latency,
                                  request_count=request_count)
+        if author and not author_id:
+            direction = str(request.entity.get("material_direction") or topic)
+            author_id = self._top_author_from_works(works, author, institution_id, direction)
+        if author_id:
+            routing["selected_author_id"] = author_id
+        if not routing:
+            payload.pop("discovery_routes", None)
         documents: list[ToolDocument] = []
         items = []
         for rank, work in enumerate(works, start=1):
-            if institution_id and not self._matched_authorship(work, author, institution_id, author_ids):
+            if (institution_id or author_id) and not self._matched_authorship(
+                work, author, institution_id, author_id,
+            ):
                 continue
             item, abstract = self._parse_work(work, primary, rank)
             if item is not None:
@@ -374,7 +379,7 @@ class OpenAlexConnector(BaseConnector):
     def _search_url(self, request: SearchRequest, ctx: ConnectorContext, primary_source: str,
                     *, author: str, institution: str, institution_id: str,
                     institution_names: tuple[str, ...] = (),
-                    include_topic: bool = True, author_ids: tuple[str, ...] = ()) -> str:
+                    include_topic: bool = True, author_id: str = "") -> str:
         limit = self._per_page(request, ctx, primary_source)
         params: dict[str, str] = {"per_page": str(limit)}
         query = (request.query or "") if include_topic else ""
@@ -408,8 +413,8 @@ class OpenAlexConnector(BaseConnector):
             value = request.filters.get(key) if isinstance(request.filters, Mapping) else None
             if value:
                 filters.append(f"{api_key}:{value}")
-        if author_ids:
-            filters.append(f"author.id:{'|'.join(author_ids)}")
+        if author_id:
+            filters.append(f"author.id:{author_id}")
         elif author:
             filters.append(f"raw_author_name.search:{author}")
         if institution_id:
@@ -511,7 +516,8 @@ class OpenAlexConnector(BaseConnector):
         response = fetch(self._author_url(author, include_affiliations=True))
         if (failure := self._institution_http_failure(response, routing, "author_profiles")):
             return failure
-        institutions = self._institutions_from_authors(response.json(), author)
+        profiles = response.json()
+        institutions = self._institutions_from_authors(profiles, author)
         matches = {}
         if institutions:
             params = {"filter": f"openalex:{'|'.join(institutions)}", "per_page": "25",
@@ -537,7 +543,10 @@ class OpenAlexConnector(BaseConnector):
         match = next(iter(matches.values()))
         self._domain_institutions[scope] = match
         self._log_resolved_institution(routing, match)
-        return _InstitutionResolution(match, institutions[match.identifier][:3])
+        author_id = self._top_author_profile(
+            profiles, author, match.identifier, eligible_ids=institutions[match.identifier],
+        )
+        return _InstitutionResolution(match, author_id)
 
     @staticmethod
     def _log_resolved_institution(routing: dict[str, Any], match: _InstitutionMatch) -> None:
@@ -587,20 +596,33 @@ class OpenAlexConnector(BaseConnector):
         return {key: tuple(util.distinct_ordered(ids)) for key, ids in matches.items()}
 
     @classmethod
-    def _author_ids(cls, payload: Any, author: str, institution_id: str) -> tuple[str, ...]:
+    def _top_author_profile(
+        cls, payload: Any, author: str, institution_id: str, *, eligible_ids: tuple[str, ...] = (),
+    ) -> str:
+        """Prefer the input unit and literal name, using provider rank to break ties."""
         expected = author_name_keys(author)
+        literal = util.norm_for_match(author).casefold()
         institution_url = f"https://openalex.org/{institution_id}"
-        preferred, other = [], []
-        for record in cls._works_of(payload):
+        ranks: dict[str, tuple[bool, bool, bool, int]] = {}
+        for position, record in enumerate(cls._works_of(payload)):
             identifier = re.fullmatch(_AUTHOR_ID, str(record.get("id") or ""))
+            if not identifier or (eligible_ids and identifier[1] not in eligible_ids):
+                continue
             names = (record.get("display_name"), *(record.get("display_name_alternatives") or ()))
-            if not identifier or not any(expected & author_name_keys(str(name or "")) for name in names):
+            if not any(expected & author_name_keys(str(name or "")) for name in names):
                 continue
             units = record.get("last_known_institutions") or ()
-            candidates = preferred if any(isinstance(unit, Mapping) and unit.get("id") == institution_url
-                                          for unit in units) else other
-            candidates.append(identifier.group(1))
-        return tuple(util.distinct_ordered([*preferred, *other])[:3])
+            history = (row.get("institution") for row in record.get("affiliations") or ()
+                       if isinstance(row, Mapping))
+            rank = (
+                any(isinstance(unit, Mapping) and unit.get("id") == institution_url for unit in units),
+                any(isinstance(unit, Mapping) and unit.get("id") == institution_url for unit in history),
+                any(util.norm_for_match(str(name or "")).casefold() == literal for name in names),
+                -position,
+            )
+            key = identifier[1]
+            ranks[key] = max(rank, ranks.get(key, rank))
+        return max(ranks, key=ranks.__getitem__, default="")
 
     @staticmethod
     def _institution_names(record: Mapping[str, Any]) -> tuple[str, ...]:
@@ -610,24 +632,54 @@ class OpenAlexConnector(BaseConnector):
         return tuple(name for name in names if isinstance(name, str) and name)
 
     @staticmethod
-    def _matched_authorship(work: Mapping[str, Any], author: str, institution_id: str,
-                            author_ids: tuple[str, ...] = ()) -> bool:
+    def _matching_work_authors(
+        work: Mapping[str, Any], author: str, institution_id: str,
+    ) -> dict[str, bool]:
+        """Match the name and institution on the same byline and mark literal spelling."""
         expected = author_name_keys(author)
+        literal = util.norm_for_match(author).casefold()
         institution_url = f"https://openalex.org/{institution_id}"
-        author_urls = {f"https://openalex.org/{author_id}" for author_id in author_ids}
+        matches: dict[str, bool] = {}
         for authorship in work.get("authorships") or ():
             if not isinstance(authorship, Mapping):
                 continue
             profile = authorship.get("author") or {}
-            if author_urls and profile.get("id") not in author_urls:
+            if not isinstance(profile, Mapping):
                 continue
             names = (authorship.get("raw_author_name"), profile.get("display_name"))
             if not any(expected.intersection(author_name_keys(str(name or ""))) for name in names):
                 continue
-            if any(isinstance(unit, Mapping) and unit.get("id") == institution_url
-                   for unit in (authorship.get("institutions") or ())):
-                return True
-        return False
+            if not institution_id or any(isinstance(unit, Mapping) and unit.get("id") == institution_url
+                                         for unit in (authorship.get("institutions") or ())):
+                ref = re.fullmatch(_AUTHOR_ID, str(profile.get("id") or ""))
+                identifier = ref[1] if ref else ""
+                exact = any(util.norm_for_match(str(name or "")).casefold() == literal
+                            for name in names)
+                matches[identifier] = matches.get(identifier, False) or exact
+        return matches
+
+    @classmethod
+    def _matched_authorship(cls, work: Mapping[str, Any], author: str, institution_id: str,
+                            author_id: str = "") -> bool:
+        matches = cls._matching_work_authors(work, author, institution_id)
+        return author_id in matches if author_id else bool(matches)
+
+    @classmethod
+    def _top_author_from_works(
+        cls, works: list[dict], author: str, institution_id: str, direction: str,
+    ) -> str:
+        """Choose among distinct author IDs using the existing works response only."""
+        topic = util.norm_for_match(direction).casefold()
+        ranks: dict[str, tuple[bool, int, int, int]] = {}
+        for position, work in enumerate(works):
+            title = str(work.get("title") or work.get("display_name") or "")
+            topic_match = bool(topic and topic in util.norm_for_match(title).casefold())
+            for identifier, exact in cls._matching_work_authors(work, author, institution_id).items():
+                if identifier:
+                    literal, topical, count, first = ranks.get(identifier, (False, 0, 0, -position))
+                    ranks[identifier] = (literal or exact, topical + int(topic_match), count + 1, first)
+        # With zero or one comparable ID, existing name-and-unit matches suffice.
+        return max(ranks, key=ranks.__getitem__) if len(ranks) > 1 else ""
 
     def _institution_result(
         self, payload: dict, sources: tuple[str, ...], status: ObsStatus,

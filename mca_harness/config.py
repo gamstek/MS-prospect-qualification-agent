@@ -695,6 +695,9 @@ def _validate_cross_references(config: Config) -> None:
         for card_id in scenario.cards:
             _require(card_id in config.cards, f"{scenario.scenario_id} references unknown card {card_id}")
     # thresholds / policy
+    from .runtime.scheduling import Scheduling
+
+    Scheduling.load(config.thresholds.get("scheduling"))
     for track in (t.value for t in Track):
         pass
     _require(config.thresholds.priority_min > config.thresholds.verify_min,

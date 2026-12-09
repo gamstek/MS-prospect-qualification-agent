@@ -3,12 +3,14 @@ from __future__ import annotations
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import date
 from pathlib import Path
 
 from mca_harness import app
 from mca_harness.decision import scoring, tiers
 from mca_harness.domain import AccessLevel, DocType, Support, Tier, WindowStatus
 from mca_harness.evidence.gap import build_gaps
+from mca_harness.evidence.issuer_facts import issuer_automation_mention_proposal
 from mca_harness.evidence.procurement import official_lot_event
 from mca_harness.evidence.verifier import VerifyContext, verify_claim
 from mca_harness.reporting.workbook import _rows_tiered
@@ -47,6 +49,56 @@ class IndustryWorkflowTests(unittest.TestCase):
         workflow = score.industry_workflow
         self.assertEqual((workflow.association.status, workflow.intent.status, workflow.need.status), statuses)
         return workflow
+
+    def test_issuer_report_proposes_completed_lab_platform_as_weak_evidence(self) -> None:
+        issuer = self.entity.canonical_name
+        opportunity = replace(self.opp, opportunity_type="research_task", execution_unit=issuer)
+        report = make_doc(source_id="S11", doc_type=DocType.ANNUAL_REPORT, publisher=issuer,
+                          url="https://static.cninfo.com.cn/finalpage/2026-04-21/fixture.pdf")
+        cover = f"{issuer} 2025年年度报告\n"
+        completed = (
+            "公司聚焦实验室自动化及数据集构建，实现两套高通量自动化平台上线。",
+            f"报告期内持续推进实验数据治理。{issuer}已启用实验室自动化管理系统。",
+        )
+        for sentence in completed:
+            with self.subTest(sentence=sentence):
+                original = cover + sentence
+                proposal = issuer_automation_mention_proposal(
+                    report, original, self.entity, opportunity
+                )
+                self.assertIsNotNone(proposal)
+                self.assertIn(proposal.quote, original)
+                verdict = verify_claim(proposal, VerifyContext(
+                    run_id=opportunity.run_id, cutoff=date.fromisoformat(CUTOFF), config=CFG,
+                    store=None, entity=self.entity, opportunity=opportunity,
+                    documents={report.document_id: report},
+                    texts={report.document_id: original},
+                ))
+                self.assertTrue(verdict.accepted, verdict.reason_code)
+                self.assertEqual((verdict.claim.judgment_key, verdict.claim.validated_anchor),
+                                 ("AUT-MENTION", 1))
+        for sentence in (
+            "公司拟实现高通量自动化平台上线。",
+            "公司实现高通量自动化平台上线准备工作。",
+            "公司为客户上线了实验室自动化平台。",
+            "供应商已启用实验室自动化管理系统。",
+        ):
+            with self.subTest(sentence=sentence):
+                self.assertIsNone(issuer_automation_mention_proposal(
+                    report, cover + sentence, self.entity, opportunity,
+                ))
+        for document, target in (
+            (report, self.opp),
+            (replace(report, url="https://example.org/reprint"), opportunity),
+            (replace(report, access_level=AccessLevel.ABSTRACT), opportunity),
+        ):
+            self.assertIsNone(issuer_automation_mention_proposal(
+                document, cover + completed[0], self.entity, target,
+            ))
+        another = f"另一公司 2025年年度报告\n关联方为{issuer}。\n{completed[0]}"
+        self.assertIsNone(issuer_automation_mention_proposal(
+            report, another, self.entity, opportunity,
+        ))
 
     def test_intent_advances_without_material_task_before_formal_need(self) -> None:
         for claims, statuses, gap_code in (

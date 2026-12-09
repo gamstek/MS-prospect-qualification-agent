@@ -21,7 +21,6 @@
 from __future__ import annotations
 
 import re
-import threading
 import time
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -42,7 +41,9 @@ from ..domain import (
 from ..errors import BlockedSource, ContractError, PolicyDenied, ToolError
 from ..events import Event, EventType
 from ..experiment_review import PROBE_CARD, find_experiment_focus
+from ..runtime.async_runtime import RunCancelled
 from ..runtime.q_coverage import coverage_revisit_sources
+from ..runtime.scheduling import DispatchDeadlineReached, Scheduling, request_scope, unsent_request
 from .connectors.bocha import academic_work_matches, academic_work_source, official_grant_source
 from .connectors.procurement import (
     institution_procurement_anchor, institution_procurement_candidate,
@@ -102,14 +103,18 @@ class ToolRegistry:
     """本批可调用工具集合 + 执行器。"""
 
     def __init__(self, config, policy, store, connectors: Mapping[str, Any], *,
-                 offline_only: bool = False, sleep=time.sleep, paper_archive=None) -> None:
+                 offline_only: bool = False, sleep=time.sleep, paper_archive=None,
+                 scheduling: Scheduling | None = None) -> None:
         self.config = config
         self.policy = policy if policy is not None else getattr(config, "policy", None)
         self.store = store
         self.connectors: dict[str, Any] = dict(connectors or {})
         self.offline_only = bool(offline_only)
         self.paper_archive = paper_archive
-        self._request_budget_lock = threading.Lock()
+        config_get = getattr(getattr(config, "thresholds", None), "get", None)
+        self.scheduling = scheduling or Scheduling.load(
+            config_get("scheduling") if callable(config_get) else None,
+        )
         self._sleep = sleep or (lambda _seconds: None)
         self._seq_fallback: dict[str, int] = {}
         # 来源 → 检索连接器（同名工具可有多个适配器，按注册顺序确定）
@@ -232,7 +237,7 @@ class ToolRegistry:
         # 2) 预算预检（Lead 集成修 3）：剩余不足以覆盖本任务全部计划请求时，
         #    直接返回 blocked 观察，不占用幂等键、不发出任何请求；
         #    已成功执行的观察不写预算停止原因。
-        if self._budget_precheck(plan):
+        if self._budget_precheck(plan, task):
             return self._budget_blocked_result(task, plan, now=now, started=started)
 
         # 3) 幂等去重：重复任务不执行、不计预算（Lead 约定 status=empty）
@@ -1592,7 +1597,7 @@ class ToolRegistry:
             return 0, 0
         return used_opportunity, used_run
 
-    def _budget_precheck(self, plan: "_Plan") -> bool:
+    def _budget_precheck(self, plan: "_Plan", task: QueryTask) -> bool:
         """执行前预检：剩余预算不足以覆盖本次计划请求数时返回 True。
 
         预检在幂等键占用之前发生，因此预算恢复后可重新执行同一任务（不产生
@@ -1601,6 +1606,11 @@ class ToolRegistry:
         needed = len(getattr(plan, "calls", ()) or ())
         if needed <= 0 or self.store is None:
             return False
+        if (self.scheduling and self.scheduling.reserve_first_probes
+                and "q_coverage_rank" in task.params):
+            needed = 1
+            if not self.store.has_first_request(task):
+                return True
         tokens = getattr(plan, "budget_tokens", None) or {}
         run_id = str(tokens.get("run_id") or "")
         opportunity_id = str(tokens.get("opportunity_id") or "")
@@ -1639,21 +1649,42 @@ class ToolRegistry:
         return self._finalize(task, plan, result, documents=(), now=now,
                               started=started, retry_count=0)
 
-    def _charge_request(self, task: QueryTask, *,
-                        reserve: int = 0) -> tuple[bool, str | None]:
+    def reserve_first_requests(
+        self, run_id: str, candidates: Mapping[str, Sequence[str]],
+    ) -> None:
+        if self.store is not None:
+            limits = self._budget_limits(run_id)
+            self.store.reserve_first_requests(
+                run_id, candidates, opportunity_limit=limits["opportunity"],
+                run_limit=limits["run"],
+            )
+
+    def _charge_request(
+        self, task: QueryTask, *, reserve: int = 0, first_card: str = "",
+        paper_index_step: bool = False,
+    ) -> tuple[bool, str | None]:
         """每次实际请求前检查并计入预算；返回 (allow, reason_code)。"""
+        scope = request_scope.get()
+        if scope is not None:
+            scope.check()
         store = self.store
         if store is None:
             return True, None
-        run_id, opportunity_id = task.run_id, task.opportunity_id
-        with self._request_budget_lock:
-            limits = self._budget_limits(run_id)
-            used_opportunity, used_run = self._budget_used(run_id, opportunity_id)
-            if limits["opportunity"] and used_opportunity + 1 + reserve > limits["opportunity"]:
-                return False, RC.P_BUDGET_EXHAUSTED
-            if limits["run"] and used_run + 1 + reserve > limits["run"]:
-                return False, RC.P_BUDGET_EXHAUSTED
-            store.add_budget(run_id, opportunity_id, "requests", 1, task_id=task.task_id)
+        limits = self._budget_limits(task.run_id)
+        protect = bool(self.scheduling and self.scheduling.reserve_first_probes)
+        ticket_card = first_card if protect else ""
+        paper_read_reserve = (0 if first_card or paper_index_step
+                              else int(task.params.get("paper_read_request_reserve", 0)))
+        if not store.charge_tool_request(
+            task, opportunity_limit=limits["opportunity"], run_limit=limits["run"],
+            reserve=reserve, protect_first=protect, first_card=ticket_card,
+            paper_read_reserve=paper_read_reserve,
+        ):
+            return False, RC.P_BUDGET_EXHAUSTED
+        if scope is not None and not self.offline_only:
+            unsent_request.set(
+                lambda: store.refund_unsent_tool_request(task, first_card=ticket_card),
+            )
         return True, None
 
     def _budget_limits(self, run_id: str) -> dict[str, int | None]:
@@ -1705,12 +1736,22 @@ class ToolRegistry:
         opportunity_id = str(task.opportunity_id)
         optional_reserve = int(task.params.get("q_coverage_optional_reserve", 0))
         reserve = max(optional_reserve, int(task.params.get("q_coverage_reserve", 0)))
-        ctx.reserve_request = lambda: self._charge_request(task, reserve=reserve)[0]
+        index_step = False
+
+        def reserve_request() -> bool:
+            nonlocal index_step
+            allowed, _ = self._charge_request(task, reserve=reserve, paper_index_step=index_step)
+            if allowed:
+                index_step = False
+            return allowed
+
+        ctx.reserve_request = reserve_request
         results: list[ToolResult] = []
         documents: list[ToolDocument] = []
         completed: dict[str, ToolResult] = {}
         retry_count = 0
         budget_blocked = False
+        first_card = task.card_id if "q_coverage_rank" in task.params else ""
         # These searches apply their scope to the combined results below.
         show_source_hits = not any(plan.request.filters.get(key) for key in (
             "verified_institution_procurement_scope", "verified_academic_work",
@@ -1733,8 +1774,15 @@ class ToolRegistry:
                     error="offline_only 禁止调用 live 连接器", stop_reason="OFFLINE_ONLY",
                 ))
                 continue
-            allowed, reason = self._charge_request(task,
-                                                   reserve=reserve if source_index else optional_reserve)
+            try:
+                allowed, reason = self._charge_request(
+                    task, reserve=reserve if source_index else optional_reserve,
+                    first_card=first_card,
+                )
+            except (DispatchDeadlineReached, RunCancelled):
+                if not completed:
+                    raise
+                break
             if not allowed:
                 budget_blocked = True
                 results.append(make_result(
@@ -1745,11 +1793,24 @@ class ToolRegistry:
                     error="请求预算耗尽", stop_reason=reason or RC.P_BUDGET_EXHAUSTED,
                 ))
                 continue
+            first_card = ""
             per_source_request = plan.request.for_source(
                 source_id, max_results=self._source_limit(source_id, plan.request.max_results))
             if query := plan.source_queries.get(source_id):
                 per_source_request.query = query
-            result = self._safe_call_search(connector, per_source_request, ctx)
+            # An author/affiliation search can need one follow-on request before it returns works.
+            index_step = (source_index == 0 and source_id == "S03" and task.card_id == "Q02"
+                          and task.tool == TOOL_SEARCH_PAPERS
+                          and "q_coverage_rank" in task.params
+                          and bool(task.params.get("paper_read_request_reserve")))
+            try:
+                result = self._safe_call_search(connector, per_source_request, ctx)
+            except (DispatchDeadlineReached, RunCancelled):
+                if not completed:
+                    raise
+                break
+            finally:
+                index_step = False
             result, retried, retry_budget_blocked = self._maybe_retry(
                 connector, per_source_request, ctx, result,
                 search=True, task=task, reserve=reserve)
@@ -1769,7 +1830,12 @@ class ToolRegistry:
                 alternatives = self._search_alternatives(plan.request, source_id, result)
                 if not alternatives:
                     continue
-                audit, extra = self._use_search_alternative(plan.request, alternatives, completed, ctx)
+                try:
+                    audit, extra = self._use_search_alternative(
+                        plan.request, alternatives, completed, ctx,
+                    )
+                except (DispatchDeadlineReached, RunCancelled):
+                    break
                 fallbacks[source_id] = audit
                 if extra is not None:
                     results.append(extra)
@@ -1898,6 +1964,8 @@ class ToolRegistry:
         started = time.perf_counter()
         try:
             result = connector.search(request, ctx)
+        except (DispatchDeadlineReached, RunCancelled):
+            raise
         except PolicyDenied as exc:
             return self._connector_error_result(request.sources, exc, "blocked",
                                                 RC.P_POLICY_DENIED, started)
@@ -1955,18 +2023,24 @@ class ToolRegistry:
         """degraded 有界重试一次；返回 (结果, 是否重试, 是否因预算放弃重试)。"""
         if not retryable(result):
             return result, False, False
-        allowed, _reason = self._charge_request(task, reserve=reserve)
+        try:
+            allowed, _reason = self._charge_request(task, reserve=reserve)
+        except (DispatchDeadlineReached, RunCancelled):
+            return result, False, False
         if not allowed:
             return result, False, True
         try:
             self._sleep(_RETRY_DELAY_SECONDS)
         except Exception:  # pragma: no cover - defensive: sleep 注入不应失败
             pass
-        if search:
-            retry_result = self._safe_call_search(connector, request, ctx)
-        else:
-            retry_result = self._safe_call_read(
-                connector, request, ctx, source_id=(request.source_id or "read_document"))
+        try:
+            if search:
+                retry_result = self._safe_call_search(connector, request, ctx)
+            else:
+                retry_result = self._safe_call_read(
+                    connector, request, ctx, source_id=(request.source_id or "read_document"))
+        except (DispatchDeadlineReached, RunCancelled):
+            return result, False, False
         retry_result.request_count = int(result.request_count or 1) + int(
             retry_result.request_count or 1)
         retry_result.latency_ms = int(result.latency_ms or 0) + int(
@@ -2137,6 +2211,8 @@ class ToolRegistry:
         started = time.perf_counter()
         try:
             result = connector.read(request, ctx)
+        except (DispatchDeadlineReached, RunCancelled):
+            raise
         except PolicyDenied as exc:
             return self._connector_error_result([source_id], exc, "blocked",
                                                 RC.P_POLICY_DENIED, started)

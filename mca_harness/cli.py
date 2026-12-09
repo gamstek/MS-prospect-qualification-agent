@@ -37,6 +37,8 @@ def _print(obj) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
+    from .runtime.scheduling import PROFILES
+
     parser = argparse.ArgumentParser(
         prog="mca",
         description="材料领域潜在商业客户发掘 Agent/Harness（单进程 + SQLite 证据账本）",
@@ -100,6 +102,8 @@ def build_parser() -> argparse.ArgumentParser:
                        help="学术对象编排引擎。首次运行时选择，默认 native")
     p_run.add_argument("--react-planning-output", choices=("json", "structured"),
                        help="ReAct 规划输出格式。首次运行时选择，默认 json")
+    p_run.add_argument("--scheduling", choices=PROFILES,
+                       help="首次运行选择编排试验模式，续跑沿用冻结设置")
     p_run.add_argument("--progress", dest="progress", action="store_true", default=None,
                        help="强制在 stderr 打印实时进度（默认交互终端自动开启）")
     p_run.add_argument("--no-progress", dest="progress", action="store_false",
@@ -193,6 +197,7 @@ def _run_command(args: argparse.Namespace, cancel_token: CancellationToken) -> i
                     stream_model=args.stream_model, read_ranking=args.read_ranking,
                     academic_engine=args.academic_engine,
                     react_planning_output=args.react_planning_output,
+                    **({"scheduling_profile": args.scheduling} if args.scheduling else {}),
                     event_bus=bus, cancel_token=cancel_token)
             finally:
                 if printer is not None:

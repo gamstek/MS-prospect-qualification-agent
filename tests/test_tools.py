@@ -1313,6 +1313,8 @@ class OpenAlexConnectorTest(ToolLayerTestCase):
              "display_name_alternatives": ["Li Ming"], "last_known_institutions": [campus]},
             {"id": "https://openalex.org/A203", "display_name": "Ning Li",
              "last_known_institutions": [campus]},
+            {"id": "https://openalex.org/A204", "display_name": "Li Ming",
+             "last_known_institutions": [campus]},
         ]
 
         def row(identifier: int, name: str, unit: dict) -> dict:
@@ -1352,14 +1354,48 @@ class OpenAlexConnectorTest(ToolLayerTestCase):
         self.assertIn("raw_author_name.search:Ming Li", initial)
         self.assertNotIn("raw_author_name.search:Ming Li", fallback)
         author_filter = next(value for value in fallback if value.startswith("author.id:"))
-        self.assertEqual(author_filter.partition(":")[2].split("|")[0], "A202")
-        self.assertNotIn("A203", author_filter)
+        self.assertEqual(author_filter, "author.id:A202")
         self.assertEqual([value for value in initial if not value.startswith("raw_author_name.search:")],
                          [value for value in fallback if not value.startswith("author.id:")])
         self.assertIn("institutions.id:I123456", fallback)
         self.assertIs(result.status, ObsStatus.OK)
         self.assertEqual([item.title for item in result.items], [papers[0]["title"]])
         self.assertEqual(result.items[0].identifiers["author_affiliation_status"], "matched")
+
+    def test_multiple_work_authors_use_top_candidate_without_another_lookup(self) -> None:
+        campus = {"id": "https://openalex.org/I123456", "display_name": "Example University"}
+        outside = {"id": "https://openalex.org/I654321", "display_name": "Another University"}
+
+        def work(number: int, author_id: int, unit: dict, name: str = "Ming Li") -> dict:
+            return {"id": f"https://openalex.org/W{number}", "title": f"Research work {number}",
+                    "authorships": [{"author": {"id": f"https://openalex.org/A{author_id}",
+                                                "display_name": name}, "institutions": [unit]}]}
+
+        papers = [work(501, 301, campus), work(502, 302, campus), work(503, 302, campus),
+                  work(504, 302, outside), work(505, 303, campus, "Hua Wang")]
+        papers[0]["title"] += " on thin films"
+        for institution, direction, matches, chosen in (
+            ("Example University", "", (502, 503), "A302"),
+            ("Example University", "thin films", (501,), "A301"),
+            ("", "", (502, 503, 504), "A302"),
+        ):
+            with self.subTest(institution=institution, direction=direction):
+                transport = FakeTransport([
+                    ("/institutions?", json_http({"results": [campus]})),
+                    ("/works?", json_http({"results": papers})),
+                ])
+                context = self.ctx()
+                context.reserve_request = mock.Mock(return_value=True)
+                result = OpenAlexConnector(transport=transport).search(SearchRequest(
+                    query="Ming Li Example University 作者", card_id="Q02", sources=("S03",),
+                    filters={"author_name": "Ming Li", "institution": institution},
+                    entity={"material_direction": direction},
+                ), context)
+                self.assertEqual([item.title for item in result.items],
+                                 [papers[number - 501]["title"] for number in matches])
+                self.assertEqual(result.request["discovery_routes"]["S03"]["selected_author_id"], chosen)
+                self.assertEqual(result.request_count, 1 + bool(institution))
+                self.assertEqual(len(transport.calls), 1 + bool(institution))
 
     def test_author_id_fallback_respects_budget_before_each_extra_request(self):
         campus = {"id": "https://openalex.org/I123456", "display_name": "Example University"}

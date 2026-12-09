@@ -9,9 +9,14 @@ from mca_harness.runtime.context import PlanningContext
 from mca_harness.runtime.context_budget import pack_planning_context
 from mca_harness.runtime.q_coverage import coverage_blocker, coverage_cards
 from mca_harness.runtime.runner import ResearchRunner
-from mca_harness.tools.base import ExecutionResult, make_result, source_status
+from mca_harness.runtime.scheduling import Scheduling
+from mca_harness.tools.base import (
+    ConnectorContext, ExecutionResult, ReadRequest, SearchRequest, ToolDocument, ToolResult,
+    make_result, source_status,
+)
 from mca_harness.tools.connectors.base import BaseConnector
 from mca_harness.tools.connectors.bocha import BochaSearchConnector
+from mca_harness.tools.connectors.publisher_papers import publisher_route
 from mca_harness.tools.registry import ToolRegistry
 from tests.test_acceptance import AcceptanceBase, NOW
 
@@ -322,3 +327,96 @@ class FullCoverageRunnerTests(AcceptanceBase):
         self.assertEqual(sent, eligible)
         used = self.ledger.budget_used(self.run.run_id, opportunity.opportunity_id)["requests"]
         self.assertEqual(used, runner.enforcer.requests_per_opportunity)
+
+    def test_matched_paper_gets_a_publisher_read_from_optional_budget(self) -> None:
+        doi = "10.1016/j.actamat.2025.121212"
+        title = "Preparation of thin films and atomic force microscopy"
+        article = "Thin film samples were prepared and measured by atomic force microscopy."
+        original = self.add_document(text=article, title=title, url=publisher_route(doi),
+                                     source_id="S39")
+        paper_sources = ("S03", "S04", "S31", "S32", "S39")
+        record_sources = tuple(sid for sid in self.config.sources if sid not in paper_sources)
+
+        class NoAdditionalActions(EarlyFinishPlanner):
+            def propose_claims(self, _context: object) -> list[domain.ClaimProposal]:
+                return []
+
+        for profile, matched, spare in (("baseline", True, 4), ("parallel-first", True, 4),
+                                        ("baseline", False, 4), ("parallel-first", True, 3)):
+            with self.subTest(profile=profile, matched=matched, spare=spare):
+                publisher_requests: list[str] = []
+
+                class SearchAndRead(BaseConnector):
+                    def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
+                        sid = request.sources[0]
+                        count = 1
+                        for _ in range(7):
+                            if not ctx.reserve_request():
+                                break
+                            count += 1
+                        items = ()
+                        if request.card_id == "Q02" and sid == "S03" and count >= 2:
+                            items = (domain.ObservationItem(
+                                "I-index", title, url=f"https://doi.org/{doi}", source_id=sid,
+                                doc_type=domain.DocType.PAPER, publish_date="2025-03-01",
+                                identifiers={"doi": doi, "author_affiliation_status": (
+                                    "matched" if matched else "unverified")},
+                            ),)
+                        status = domain.ObsStatus.OK if items else domain.ObsStatus.EMPTY
+                        return make_result(self.name, status, items=items, request_count=count,
+                                           per_source={sid: source_status(sid, status)})
+
+                    def read(self, request: ReadRequest, ctx: ConnectorContext) -> ToolResult:
+                        sid = request.source_id
+                        if sid == "S39":
+                            publisher_requests.append(request.document_ref)
+                            if ctx.reserve_request() and ctx.reserve_request():
+                                return make_result("read_document", domain.ObsStatus.OK,
+                                                   documents=(ToolDocument(original, article),),
+                                                   request_count=3)
+                        return make_result("read_document", domain.ObsStatus.EMPTY, request_count=1)
+
+                entity, opportunity = self.add_entity(attrs={"main_direction": "薄膜制样与表征"})
+                covered = {card.card_id for card in coverage_cards(self.config, opportunity.track)
+                           if not coverage_blocker(card, entity, opportunity, self.config)}
+                self.assertIn("Q02", covered)
+                cap = len(covered) + spare
+                config = replace(self.config, thresholds=replace(self.config.thresholds, raw={
+                    **self.config.thresholds.raw, "budgets": {
+                        **self.config.thresholds.budgets, "requests_per_opportunity": cap,
+                    },
+                }))
+                scheduling = Scheduling().with_profile(profile)
+                registry = ToolRegistry(config, config.policy, self.ledger, {
+                    "papers": SearchAndRead(name="search_papers", source_ids=paper_sources),
+                    "records": SearchAndRead(name="search_records", source_ids=record_sources),
+                    "reader": SearchAndRead(name="read_document"),
+                })
+                runner = ResearchRunner(config=config, store=self.ledger, registry=registry,
+                                        planner=NoAdditionalActions(), scheduling=scheduling,
+                                        clock=lambda: NOW, max_workers=2)
+                result = runner.run_opportunity(opportunity.opportunity_id)
+                tasks = {task.task_id: task for task in self.ledger.list_tasks(
+                    opportunity.opportunity_id, self.run.run_id)}
+                observations = self.ledger.list_observations(self.run.run_id,
+                                                             opportunity.opportunity_id)
+                self.assertEqual({tasks[obs.task_id].card_id for obs in observations
+                                  if obs.request_count and obs.tool.startswith("search_")}, covered)
+                self.assertLessEqual(sum(obs.request_count for obs in observations), cap)
+                if matched and spare >= 4:
+                    self.assertEqual(publisher_requests, [doi], (
+                        result.stop_reason,
+                        [(tasks[obs.task_id].card_id, obs.tool, obs.request_count, obs.item_count,
+                          obs.stop_reason, list(obs.per_source)) for obs in observations],
+                        [event["payload"] for event in self.ledger.list_events(
+                            self.run.run_id, opportunity_id=opportunity.opportunity_id,
+                            event_type=EventType.RETRIEVAL_DEPTH_ROUTED.value)],
+                    ))
+                    receipt, = [obs for obs in observations if original.document_id in obs.document_ids]
+                    self.assertEqual(receipt.request_count, 3)
+                    self.assertEqual(tasks[receipt.task_id].params["evidence_decision"]["phase"],
+                                     "verified_paper_original")
+                else:
+                    self.assertEqual(publisher_requests, [])
+                    if not matched:
+                        self.assertEqual(sum(obs.request_count for obs in observations), cap)

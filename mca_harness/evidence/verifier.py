@@ -463,7 +463,7 @@ class VerifyContext:
     run_id: str
     cutoff: _dt.date
     config: Config
-    store: Store
+    store: Store | None
     opportunity: Opportunity
     entity: Entity
     documents: Mapping[str, Any] = field(default_factory=dict)

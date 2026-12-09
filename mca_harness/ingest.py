@@ -482,16 +482,27 @@ def _birth_key(row: _Row) -> int | None:
     return _int_or_none(row.get("birth_year"))
 
 
-def _split_academic(rows: Sequence[_Row]) -> tuple[list[_Row], list[_Row], list[dict]]:
+def _academic_candidate_rank(row: _Row) -> tuple[bool, bool, bool, int]:
+    return (
+        bool(row.get("unit")),
+        "已核实" in _norm(row.get("verification_status")),
+        bool(row.get("profile_url")),
+        sum(bool(row.get(field)) for field in ("research_field", "primary_source"))
+        + int(_birth_key(row) is not None),
+    )
+
+
+def _split_academic(rows: Sequence[_Row]) -> tuple[list[_Row], list[dict], list[dict]]:
     """Return ``(valid_rows, duplicate_rows, clarify_rows)`` for an academic roster.
 
     Rules (CONTRACTS §6.1 + technical design §1.2):
 
-    * identical ``(规范姓名, 规范单位)`` -> duplicate;
+    * identical ``(规范姓名, 规范单位)`` -> keep the strongest row and record duplicates;
     * same name, different units: if every row carries a birth year and they are
       identical the rows describe one person with several affiliations (merged,
       later rows become duplicates); distinct birth years describe different
-      people (kept separately); anything else is ambiguous -> clarify;
+      people (kept separately); remaining candidates are ranked by supplied
+      affiliation, verification status, and available source details;
     * rows explicitly marked ``存疑`` are clarified and excluded from merging.
     """
     clarify: list[dict] = []
@@ -518,18 +529,15 @@ def _split_academic(rows: Sequence[_Row]) -> tuple[list[_Row], list[_Row], list[
     valid: list[_Row] = []
     duplicates: list[dict] = []
     for key in order:
-        bucket = groups[key]
-        # step 1: exact (name, unit) de-duplication
-        seen: dict[tuple[str, str], _Row] = {}
+        rows_by_unit: dict[str, list[_Row]] = {}
+        for row in groups[key]:
+            rows_by_unit.setdefault(_norm(row.get("unit")), []).append(row)
         unique: list[_Row] = []
-        for row in bucket:
-            unit_key = _norm(row.get("unit"))
-            pair = (key, unit_key)
-            if pair in seen:
-                duplicates.append(_duplicate_payload(row, seen[pair], "姓名+单位完全相同，合并为同一对象"))
-                continue
-            seen[pair] = row
-            unique.append(row)
+        for unit_rows in rows_by_unit.values():
+            primary = max(unit_rows, key=_academic_candidate_rank)
+            unique.append(primary)
+            duplicates.extend(_duplicate_payload(row, primary, "姓名+单位完全相同，合并为同一对象")
+                              for row in unit_rows if row is not primary)
         if len(unique) == 1:
             valid.extend(unique)
             continue
@@ -549,9 +557,11 @@ def _split_academic(rows: Sequence[_Row]) -> tuple[list[_Row], list[_Row], list[
                     row.values["_disambiguation"] = "同名不同出生年，按出生年区分为不同学者"
                 valid.extend(unique)
                 continue
-        for row in unique:
-            clarify.append(_clarify_payload(
-                row, "同名不同单位且缺少可消歧字段（出生年）", "name+unit+birth_year"))
+        primary = max(unique, key=_academic_candidate_rank)
+        reason = "同名候选按名单已有单位、核验状态和资料排序，采用首位"
+        primary.values["_disambiguation"] = reason
+        valid.append(primary)
+        duplicates.extend(_duplicate_payload(row, primary, reason) for row in unique if row is not primary)
     return valid, duplicates, clarify
 
 

@@ -452,6 +452,24 @@ def urllib_transport(request: HttpRequest) -> HttpResponse:
         raise TransportError(f"request failed: {request.url}: {exc}") from exc
 
 
+def scheduled_transport(
+    transport: Callable[[HttpRequest], HttpResponse],
+) -> Callable[[HttpRequest], HttpResponse]:
+    """Apply host capacity and deadline at an actual connector HTTP call."""
+    from ..runtime.scheduling import dispatch_external
+
+    def request_with_slot(request: HttpRequest) -> HttpResponse:
+        def send(remaining: float | None) -> HttpResponse:
+            if remaining is not None:
+                request_timeout = max(0.001, min(float(request.timeout), remaining))
+                return transport(dataclasses.replace(request, timeout=request_timeout))
+            return transport(request)
+
+        return dispatch_external(urlsplit(request.url).hostname or "unknown", send)
+
+    return request_with_slot
+
+
 def html_headers() -> dict[str, str]:
     return {
         "User-Agent": DEFAULT_USER_AGENT,

@@ -59,6 +59,14 @@
     ],
     "note": "有效对象数超过 large_batch_threshold 时，按路径×行业分配 first_check 个首查名额，预留 low_publicity_quota 个低公开度对象。固定种子与对象 ID 抽取，未抽中写未评估。"
   },
+  "scheduling": {
+    "rolling": false,
+    "active_opportunities": 1,
+    "parallel_first_probes": false,
+    "external_in_flight": 2,
+    "per_origin_in_flight": 1,
+    "model_in_flight": 2
+  },
   "budgets": {
     "complete_q_coverage": true,
     "cards_per_opportunity_first_round": 6,

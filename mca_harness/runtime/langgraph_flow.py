@@ -28,7 +28,9 @@ class GraphRoundState(TypedDict, total=False):
     cancelled_error: str
 
 
-def check_unconfirmed_requests(store: Store, run_id: str, opportunity_id: str) -> None:
+def check_unconfirmed_requests(
+    store: Store, run_id: str, opportunity_id: str, *, transport_only: bool = False,
+) -> None:
     """Stop when the ledger cannot establish an outbound request outcome."""
     started: set[str] = set()
     model_started: set[tuple[str, str | None]] = set()
@@ -36,11 +38,22 @@ def check_unconfirmed_requests(store: Store, run_id: str, opportunity_id: str) -
         event_type = event["event_type"]
         task_id = event["task_id"]
         model_call = (event["payload"].get("kind", ""), task_id)
-        if event_type == EventType.TOOL_CALL_STARTED.value:
+        if event_type == EventType.TOOL_CALL_STARTED.value and not transport_only:
             started.add(task_id)
+        elif (event_type == EventType.UPSTREAM_REQUEST_STARTED.value
+              and event["payload"].get("resource") == "external"):
+            started.add(task_id)
+        elif event_type == EventType.TOOL_DISPATCH_PAUSED.value:
+            if event["payload"].get("sent_or_unconfirmed"):
+                started.add(task_id)
+            else:
+                started.discard(task_id)
         elif event_type == EventType.TOOL_ERROR.value:
-            started.discard(task_id)
-        elif event_type == EventType.MODEL_CALL_STARTED.value:
+            if event["payload"].get("request_outcome_unknown"):
+                started.add(task_id)
+            else:
+                started.discard(task_id)
+        elif event_type == EventType.MODEL_CALL_STARTED.value and not transport_only:
             model_started.add(model_call)
         elif event_type in (
             EventType.MODEL_CALL_FINISHED.value, EventType.MODEL_CALL_CANCELLED.value,
@@ -55,7 +68,7 @@ def check_unconfirmed_requests(store: Store, run_id: str, opportunity_id: str) -
         task.task_id for task in store.list_tasks(opportunity_id, run_id)
         if task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}
         and task.task_id in unresolved
-        and store.staged_tool_result(run_id, task.task_id) is None
+        and not store.has_staged_tool_result(run_id, task.task_id)
     ]
     if unconfirmed:
         raise McaError(
@@ -228,7 +241,7 @@ def run_academic_graph(
     ) -> Callable[[GraphRoundState], str]:
         def route(state: GraphRoundState) -> str:
             reason = state["stop_reason"]
-            if reason == RC.S_CANCELLED:
+            if reason in (RC.S_CANCELLED, RC.S_CUTOFF_REACHED):
                 return END
             return stop_node if reason else next_node
         return route
@@ -273,7 +286,7 @@ def run_academic_graph(
             result = graph.invoke(None, config=config, durability="sync")
         else:
             checkpoint_reason = snapshot.values.get("stop_reason")
-            if checkpoint_reason and checkpoint_reason != RC.S_CANCELLED:
+            if checkpoint_reason and checkpoint_reason not in (RC.S_CANCELLED, RC.S_CUTOFF_REACHED):
                 return snapshot.values["round_index"], checkpoint_reason
             boundary = runner.store.get_checkpoint(
                 run_id, util.make_id("CP", run_id, opportunity_id, round_index),

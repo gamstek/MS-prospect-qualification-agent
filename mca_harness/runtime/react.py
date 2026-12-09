@@ -679,6 +679,14 @@ class ReActPlanner(LlmPlanner):
         self.repair_attempts = max(0, int(repair_attempts))
         self.diversify_passages = diversify_passages
 
+    def fork_for_opportunity(self) -> ReActPlanner:
+        return ReActPlanner(
+            self.config, self.llm, self.fallback, budget=self.context_budget,
+            max_actions=self.max_actions, repair_attempts=self.repair_attempts,
+            diversify_passages=self.diversify_passages, cancel_token=self.cancel_token,
+            planning_output=self.planning_output,
+        )
+
     # -- planning ---------------------------------------------------------- #
     @property
     def planning_summary(self) -> str:
@@ -1059,6 +1067,11 @@ class ReActPlanner(LlmPlanner):
                          if can_continue and isinstance(refs, list) else ())
             visible_documents = {doc["document_id"] for doc in payload["documents"] if excerpts.get(doc["document_id"])}
             reported, gaps = _document_gaps(data, visible_documents)
+            if requested and reported and payload.get("rule_verified_facts"):
+                verified_reports = {fact["document_id"] for fact in payload["rule_verified_facts"]}
+                unresolved = {gap["document_id"] for gap in gaps}
+                requested = tuple(ref for ref in requested
+                                  if offered[ref] not in verified_reports or offered[ref] in unresolved)
             if article and can_continue and not pass_index and not requested and gaps:
                 requested = execution_reread_passages(payload.get("unread_passages", ()), ctx.text_for, gaps)
                 if requested:
@@ -1110,15 +1123,19 @@ class ReActPlanner(LlmPlanner):
         self.last_error = ""
         self._proposal_state.reading_summary = ""
         question = ""
-        if ctx.documents and all((document.identifiers or {}).get("html_body_scope")
-                                 for document in ctx.documents.values()):
+        if ctx.rule_verified_facts or (ctx.documents and all(
+            (document.identifiers or {}).get("html_body_scope") for document in ctx.documents.values()
+        )):
             question = ctx.question or "核对正文中的承担主体、时间、任务、设备与项目金额。"
         payload = self._reading_payload(ctx, self.context_budget, question=question,
                                         diversify_passages=self.diversify_passages)
         if question:
             payload.pop("unread_passages", None)
-            payload["instructions"] = ("按当前问题分析原件。可引用 document.text、document.passages 或带定位的定向摘录。"
-                                       "每处引文取连续原句，跨段证据分别列出，未展示的内容保持待核。")
+            instructions = ("按当前问题分析原件。可引用 document.text、document.passages 或带定位的定向摘录。"
+                            "每处引文取连续原句，跨段证据分别列出，未展示的内容保持待核。")
+            if ctx.rule_verified_facts:
+                instructions = payload["instructions"] + instructions
+            payload["instructions"] = instructions
         user = json.dumps(payload, ensure_ascii=False)
         try:
             data = self._chat_claims(_READ_SYSTEM, user)

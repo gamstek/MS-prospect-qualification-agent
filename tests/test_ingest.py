@@ -148,9 +148,9 @@ class AcademicIngestTests(unittest.TestCase):
     def test_receipt_closure_and_counts(self) -> None:
         receipt = self.receipt
         self.assertEqual(441, receipt["raw_rows"])
-        self.assertEqual(378, receipt["valid_entities"])
-        self.assertEqual(55, receipt["duplicate_rows"])
-        self.assertEqual(8, receipt["clarify_rows"])
+        self.assertEqual(382, receipt["valid_entities"])
+        self.assertEqual(59, receipt["duplicate_rows"])
+        self.assertEqual(0, receipt["clarify_rows"])
         self.assertEqual(0, receipt["unsupported_rows"])
         self.assertTrue(receipt["closure_ok"])
         self.assertEqual(
@@ -178,7 +178,7 @@ class AcademicIngestTests(unittest.TestCase):
         self.assertEqual(self.receipt["clarify_rows"], sum(item["clarify"] for item in sheets))
 
     def test_entity_ids_and_academic_attrs(self) -> None:
-        self.assertEqual(378, len(self.result.entities))
+        self.assertEqual(382, len(self.result.entities))
         first = self.result.entities[0]
         self.assertEqual("E-ACA-00001", first.entity_id)
         self.assertEqual("吕昭平", first.canonical_name)
@@ -205,20 +205,20 @@ class AcademicIngestTests(unittest.TestCase):
         self.assertEqual(6, len(merged_rows))
         self.assertIn("施剑林", {row["name"] for row in merged_rows})
 
-    def test_ambiguous_rows_are_clarified_not_researched(self) -> None:
-        clarify_names = {row["name"] for row in self.result.clarify_rows}
-        self.assertEqual({"付红兵", "李峰", "殷福星", "黄辉"}, clarify_names)
-        self.assertEqual(8, len(self.result.clarify_rows))
-        for row in self.result.clarify_rows:
-            self.assertIn("同名不同单位", row["reason"])
-            self.assertIn("row_no", row)
+    def test_same_name_candidates_select_one_record_each(self) -> None:
+        discarded = [row for row in self.result.duplicate_rows if row["reason"].startswith("同名候选")]
+        self.assertEqual({"付红兵", "李峰", "殷福星", "黄辉"}, {row["name"] for row in discarded})
+        self.assertEqual(len(discarded), 4)
+        for row in discarded:
+            selected = [entity for entity in self.result.entities if entity.canonical_name == row["name"]]
+            self.assertEqual([entity.raw_row_no for entity in selected], [row["duplicate_of_row_no"]])
 
     def test_sampling_counts_and_determinism(self) -> None:
         receipt = self.receipt
         self.assertEqual(20, receipt["sampled_entities"])
         self.assertEqual(20, len(self.result.opportunities))
-        self.assertEqual(358, len(self.result.not_sampled))
-        self.assertEqual(358, receipt["not_sampled_rows"])
+        self.assertEqual(362, len(self.result.not_sampled))
+        self.assertEqual(362, receipt["not_sampled_rows"])
         self.assertEqual(20, receipt["opportunity_splits"])
         self.assertEqual(1, receipt["sampling"]["applied"])
         self.assertEqual(100, receipt["sampling"]["threshold"])
@@ -246,11 +246,12 @@ class AcademicIngestTests(unittest.TestCase):
 
     def test_strata_cover_all_entities(self) -> None:
         strata = self.receipt["sampling"]["strata"]
-        self.assertEqual(378, sum(item["total"] for item in strata))
+        self.assertEqual(382, sum(item["total"] for item in strata))
         self.assertEqual(20, sum(item["sampled"] for item in strata))
         self.assertEqual(20, len([item for item in strata if item["sampled"] > 0]))
-        self.assertEqual(254, len(strata))  # one stratum per research direction
-        self.assertTrue(all(item["stratum"].startswith("academic×") for item in strata))
+        expected_strata = {f"academic×{entity.material_direction or '未标注方向'}"
+                           for entity in self.result.entities}
+        self.assertEqual({item["stratum"] for item in strata}, expected_strata)
         self.assertTrue(all(item["uncovered_reason"] for item in strata
                             if item["sampled"] == 0))
 
@@ -342,14 +343,17 @@ class UpdatedRosterTests(unittest.TestCase):
 
     def test_closure_and_counts(self) -> None:
         receipt = self.result.receipt
-        self.assertEqual(1795, receipt["raw_rows"])
-        self.assertEqual(1336, receipt["valid_entities"])
-        self.assertEqual(373, receipt["duplicate_rows"])
-        self.assertEqual(86, receipt["clarify_rows"])
         self.assertEqual(0, receipt["unsupported_rows"])
         self.assertTrue(receipt["closure_ok"])
         self.assertEqual(20, receipt["sampled_entities"])
-        self.assertEqual(1316, receipt["not_sampled_rows"])
+        self.assertEqual(len(self.result.entities) - 20, receipt["not_sampled_rows"])
+        self.assertEqual(len(self.result.duplicate_rows), receipt["duplicate_rows"])
+        candidates = [row for row in self.result.duplicate_rows if row["reason"].startswith("同名候选")]
+        self.assertTrue(candidates)
+        selected = {(entity.attrs["raw_sheet"], entity.raw_row_no) for entity in self.result.entities}
+        self.assertTrue(all((row["duplicate_of_sheet"], row["duplicate_of_row_no"]) in selected
+                            for row in candidates))
+        self.assertTrue(all("同名不同单位" not in row["reason"] for row in self.result.clarify_rows))
 
     def test_verification_status_and_disputed_row(self) -> None:
         verified_entities = [entity for entity in self.result.entities
@@ -482,18 +486,21 @@ class SyntheticWorkbookTests(unittest.TestCase):
         self.config = _config_stub()
         self.batch_run = _run("R-ING-SYNTHETIC")
 
-    def test_clarify_merge_duplicate_and_unsupported(self) -> None:
+    def test_ranked_candidates_merges_and_roster_closure(self) -> None:
         path = _make_workbook(self.dir / "academic_edge.xlsx", [
             ("材料领域院士", [
                 ["材料领域院士"],
-                ["姓名", "单位", "出生年", "研究领域", "主来源", "补充来源"],
+                ["姓名", "单位", "出生年", "研究领域", "主来源", "补充来源", "官方主页"],
                 ["张三", "清华大学", "1970", "高分子", "官网", "校友录"],
                 ["张三", "清华大学", "1970", "高分子", "官网", "校友录"],
                 ["李四", "北京大学", "", "金属", "", ""],
-                ["李四", "复旦大学", "", "复合材料", "", ""],
+                ["李四", "复旦大学", "", "复合材料", "", "", "https://example.edu.cn/li"],
+                ["李四", "北京大学", "", "金属", "高校官网", "", "https://sample.edu.cn/li"],
                 ["王五", "浙江大学", "1975", "陶瓷", "官网", "名录"],
                 ["王五", "上海交通大学", "1975", "陶瓷", "官网", "名录"],
                 ["赵六", "南京大学", "1960", "电池", "官网", ""],
+                ["钱同", "甲大学", "1965", "金属", "", ""],
+                ["钱同", "乙大学", "1972", "陶瓷", "", ""],
             ]),
             ("供应商合作客户名单", [
                 ["供应商名单"],
@@ -505,17 +512,24 @@ class SyntheticWorkbookTests(unittest.TestCase):
         result = ingest_workbook(path, run=self.batch_run, config=self.config, track="academic",
                                  sampling=SamplingConfig(threshold=10000))
         receipt = result.receipt
-        self.assertEqual(8, receipt["raw_rows"])
-        self.assertEqual(3, receipt["valid_entities"])
-        self.assertEqual(2, receipt["duplicate_rows"])
-        self.assertEqual(2, receipt["clarify_rows"])
+        self.assertEqual(11, receipt["raw_rows"])
+        self.assertEqual(6, receipt["valid_entities"])
+        self.assertEqual(4, receipt["duplicate_rows"])
+        self.assertEqual(0, receipt["clarify_rows"])
         self.assertEqual(1, receipt["unsupported_rows"])
         self.assertTrue(receipt["closure_ok"])
         self.assertEqual(1, len(result.unsupported_rows))
-        self.assertEqual(["李四", "李四"], [row["name"] for row in result.clarify_rows])
+        selected = _entity_by_name(result, "李四")
+        self.assertEqual(selected.primary_unit, "北京大学")
+        self.assertEqual(selected.attrs["profile_url"], "https://sample.edu.cn/li")
+        discarded = [row for row in result.duplicate_rows if row["name"] == "李四"]
+        self.assertEqual(len(discarded), 2)
+        self.assertEqual({row["duplicate_of_row_no"] for row in discarded}, {selected.raw_row_no})
+        self.assertEqual({entity.primary_unit for entity in result.entities if entity.canonical_name == "钱同"},
+                         {"甲大学", "乙大学"})
         merged = _entity_by_name(result, "王五")
         self.assertEqual(["浙江大学", "上海交通大学"], merged.attrs["affiliations"])
-        self.assertEqual(3, len(result.opportunities))
+        self.assertEqual(6, len(result.opportunities))
 
     def test_industry_synthetic_attrs_and_duplicate(self) -> None:
         path = _make_workbook(self.dir / "industry_edge.xlsx", [
@@ -699,15 +713,17 @@ class TextIngestTests(unittest.TestCase):
                          [entity.canonical_name for entity in result.entities])
         self.assertEqual(2, len(result.opportunities))
 
-    def test_text_ambiguity_is_clarified(self) -> None:
+    def test_text_candidates_with_equal_fields_use_input_order(self) -> None:
         text = "姓名,单位,研究领域\n张三,清华大学,高分子\n张三,复旦大学,复合材料\n"
         result = ingest_text(text, run=self.batch_run, config=self.config, track="academic",
                              sampling=SamplingConfig())
         self.assertEqual(2, result.receipt["raw_rows"])
-        self.assertEqual(0, result.receipt["valid_entities"])
-        self.assertEqual(2, result.receipt["clarify_rows"])
+        self.assertEqual(1, result.receipt["valid_entities"])
+        self.assertEqual(0, result.receipt["clarify_rows"])
+        self.assertEqual(1, result.receipt["duplicate_rows"])
         self.assertTrue(result.receipt["closure_ok"])
-        self.assertEqual([], result.opportunities)
+        opportunity, = result.opportunities
+        self.assertEqual(opportunity.execution_unit, "清华大学")
 
     def test_empty_text_raises(self) -> None:
         with self.assertRaises(InputError):

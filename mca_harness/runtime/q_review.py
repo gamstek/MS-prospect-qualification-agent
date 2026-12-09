@@ -213,14 +213,13 @@ def plan_q_review(
         return document.content_fingerprint or document_id
 
     keys = config.rubric.judgment_keys
-    examined: dict[str, set[Dimension]] = defaultdict(set)
+    # A check for operating use leaves distinct questions about weaker evidence open.
+    examined: dict[str, set[str]] = defaultdict(set)
     for review in prior_reviews:
         for doc_id in review.get("document_ids", ()):
             if doc_id in documents:
                 examined[version(doc_id)].update(
-                    Dimension(keys[key].dimension)
-                    for key in review.get("review_keys", ())
-                    if key in keys
+                    key for key in review.get("review_keys", ()) if key in keys
                 )
 
     by_doc: dict[str, dict[Dimension, int]] = defaultdict(dict)
@@ -304,15 +303,13 @@ def plan_q_review(
         )
         if not card_keys or card_keys == ("DIR-MENTION",):
             continue
-        dimensions = {Dimension(keys[key].dimension) for key in card_keys}
-        lowest_grade = {
-            dim: min(keys[key].base_anchor for key in card_keys if keys[key].dimension == dim.value)
-            for dim in dimensions
-        }
+        dimensions = {key: Dimension(keys[key].dimension) for key in card_keys}
         ranked = []
         for doc_id, (hits, linked) in signals.items():
             document = documents[doc_id]
-            unread_dimensions = dimensions - examined[version(doc_id)]
+            unread_dimensions = {
+                dim for key, dim in dimensions.items() if key not in examined[version(doc_id)]
+            }
             if not unread_dimensions:
                 continue
             relevance = sum(hits.get(dim, 0) for dim in unread_dimensions)
@@ -336,15 +333,15 @@ def plan_q_review(
         if not selected:
             continue
         first = next(iter(selected.values()))
-        found_dimensions = dimensions.intersection(signals[first][0]) - examined[version(first)]
+        unread_keys = [key for key in card_keys if key not in examined[version(first)]]
+        found_dimensions = {dimensions[key] for key in unread_keys}.intersection(signals[first][0])
         reach = sum(
-            config.rubric.weight(opportunity.track.value, dim.value) * (4 - lowest_grade[dim])
+            config.rubric.weight(opportunity.track.value, dim.value)
+            * (4 - min(keys[key].base_anchor for key in unread_keys if dimensions[key] == dim))
             for dim in found_dimensions
         )
-        remaining = dimensions - set.intersection(*(examined[content] for content in selected))
-        selected_keys = tuple(
-            key for key in card_keys if Dimension(keys[key].dimension) in remaining
-        )
+        already_examined = set.intersection(*(examined[content] for content in selected))
+        selected_keys = tuple(key for key in card_keys if key not in already_examined)
         options.append(
             (
                 (bool(found_dimensions), signals[first][1], reach, -card.priority, -order),
@@ -362,10 +359,23 @@ def q_review_passages(
     claims: Sequence[Claim],
     *,
     limit: int,
+    prior_reviews: Sequence[Mapping] = (),
 ) -> tuple[str, ...]:
     """Pin useful source spans before the ordinary context packer trims full documents."""
-    dimensions = {
-        Dimension(config.rubric.judgment_keys[key].dimension) for key in focus.judgment_keys
+    judgments = config.rubric.judgment_keys
+    current = [judgments[key] for key in focus.judgment_keys]
+    dimensions = {Dimension(judgment.dimension) for judgment in current}
+    stronger_keys = {
+        key
+        for key, previous in judgments.items()
+        if any(previous.dimension == target.dimension and previous.base_anchor > target.base_anchor
+               for target in current)
+    }
+    inspected_for_stronger_keys = {
+        ref
+        for review in prior_reviews
+        if stronger_keys.intersection(review.get("review_keys", ()))
+        for ref in review.get("inspected_passages", ())
     }
     preferred = []
     for doc_id, document in documents.items():
@@ -394,7 +404,8 @@ def q_review_passages(
                 bool(_REVIEW_CUES[dim].search(body)) for dim in dimensions if dim in _REVIEW_CUES
             )
             if prior or signals:
-                candidates.append(((prior, signals), span.passage_id))
+                reused = span.passage_id in inspected_for_stronger_keys
+                candidates.append(((prior, reused, signals), span.passage_id))
         candidates.sort(key=lambda item: item[0], reverse=True)
         preferred.extend(ref for _, ref in candidates[:2])
     return tuple(preferred)

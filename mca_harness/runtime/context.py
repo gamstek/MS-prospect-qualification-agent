@@ -109,6 +109,7 @@ class ReadingContext:
     review_attributed_papers: tuple[str, ...] = ()
     review_direction_card_id: str = ""
     review_role: Mapping[str, str] = field(default_factory=dict)
+    rule_verified_facts: tuple[Claim, ...] = ()
 
     def doc_for_item(self, item: ObservationItem) -> DocumentVersion | None:
         explicit = item.raw.get("document_id") if isinstance(item.raw, dict) else None
@@ -215,6 +216,7 @@ def build_reading_context(
     paper_questions: tuple[tuple[str, str], ...] = (),
     requested_passages: tuple[str, ...] = (),
     preferred_passages: tuple[str, ...] = (),
+    rule_verified_facts: tuple[Claim, ...] = (),
 ) -> ReadingContext:
     seen = frozenset(
         f"{c.judgment_key}|{c.document_id}|{c.quote}" for c in claims
@@ -225,6 +227,7 @@ def build_reading_context(
         claims=tuple(claims), already_seen=seen, question=question, paper_questions=paper_questions,
         requested_passages=requested_passages,
         preferred_passages=preferred_passages,
+        rule_verified_facts=rule_verified_facts,
     )
 
 

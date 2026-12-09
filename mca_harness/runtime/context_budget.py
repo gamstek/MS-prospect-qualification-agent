@@ -386,14 +386,17 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
         payload["unread_passages"] = list(ctx.unread_passages[:5])
     if ctx.action_feedback:
         payload["action_feedback"] = list(ctx.action_feedback[:5])
-    if candidates := academic_affiliation_candidates(entity, scoped):
-        diagnosed = {doc.identifiers.get("affiliation_candidate_id"): doc.document_id
-                     for doc in ctx.documents if doc.identifiers.get("candidate_scope") == AFFILIATION_SCOPE}
-        payload["affiliation_candidates"] = [
+    diagnosed = {doc.identifiers.get("affiliation_candidate_id"): doc.document_id
+                 for doc in ctx.documents if doc.identifiers.get("candidate_scope") == AFFILIATION_SCOPE}
+    if diagnosed:
+        retained = [
             {**vars(candidate), "diagnostic_document_id": diagnosed.get(candidate.candidate_id),
-             "scope": "用于核查任职时段，当前评估单位沿用输入"}
-            for candidate in candidates
+             "scope": "历史任职核查记录，当前评估单位沿用输入"}
+            for candidate in academic_affiliation_candidates(entity, scoped)
+            if candidate.candidate_id in diagnosed
         ]
+        if retained:
+            payload["affiliation_candidates"] = retained
     if ctx.original_reads:
         states = ("read", "abstract", "index_only", "failed")
         open_cards = {card for gap in ctx.gaps for card in gap.suggested_cards}
@@ -710,6 +713,19 @@ def pack_reading_context(
             "document.passages 也是可引原文。按当前问题研读，"
             "可用 unread_passages 的 passage_id 继续回读同一份已保存原件。"
         )
+    if ctx.rule_verified_facts:
+        payload["rule_verified_facts"] = [
+            {"document_id": claim.document_id, "judgment_key": claim.judgment_key,
+             "fact": _clip(claim.fact, 160), "locator": _clip(claim.locator, 80),
+             "validated_anchor": claim.validated_anchor, "claim_scope": claim.claim_scope}
+            for claim in ctx.rule_verified_facts
+            if any(document["document_id"] == claim.document_id for document in documents)
+        ][:budget.max_known_facts]
+        payload["instructions"] += (
+            "rule_verified_facts 列出本次已按原件核验的字段。保留原报告期、披露口径和证据档位。"
+            "优先找尚未核到、可以提高证据档位或构成反证的内容。"
+            "如需补读这些年报，在 missing_fields 写明对应 document_id、待核字段和理由。"
+        )
 
     limit = budget.max_chars - min(400, budget.max_chars // 10) if focused_reading else budget.max_chars
     while len(json.dumps(payload, ensure_ascii=False)) > limit and documents:
@@ -739,6 +755,9 @@ def pack_reading_context(
             payload["omitted_documents"] = payload.get("omitted_documents", 0) + 1
             payload["items"] = [item for item in items
                                 if item.get("document_id") != removed.get("document_id")]
+            if "rule_verified_facts" in payload:
+                payload["rule_verified_facts"] = [fact for fact in payload["rule_verified_facts"]
+                                                  if fact["document_id"] != removed["document_id"]]
     if focused_reading:
         unread = payload["unread_passages"]
         for document in documents:

@@ -458,10 +458,13 @@ def detect_track(path) -> str | None   # 学术表 / 企业表 / 混合
   `attrs` 保留主方向、细分方向、代表产品、关联方向、所在地、证券代码、
   `revenue_cny_100m`、`revenue_currency`、`fiscal_year`、`revenue_scope`（“合并”=group，“单体”=entity）、
   规模依据、材料进展依据。
-- 去重：学术按（规范姓名+单位）完全相同合并；产业按规范企业全称合并；
+- 去重：学术在规范姓名和单位相同的行中按核验状态、主页及资料完整度选代表行。产业按规范企业全称合并。
   去重行写入 `duplicate_rows`（记录原行号）。
-- 同名不同单位且无消歧字段 → `clarify_rows`（不进有效对象，不建机会）；
-  含“供应商/合作客户/对标”等字样的工作表 → `unsupported_rows`。
+- 同名不同单位时，出生年齐全且各不相同的学者分别受理，符合原有条件的多单位记录合并。
+  其余候选按已给单位、核验状态、主页及资料完整度排序，字段相同时按名单顺序取首位。
+  其余行记录于 `duplicate_rows`，附选择原因与选中行号。
+- 缺姓名或名单标注“存疑”的行进入 `clarify_rows`。
+  含“供应商/合作客户/对标”等字样的工作表进入 `unsupported_rows`。
 - 回执闭合：`raw_rows == valid_entities + len(duplicate_rows) + len(clarify_rows) + len(unsupported_rows)`
   （`receipt["closure_ok"]`）。`raw_rows` 只数数据行（跳过标题/说明行）。
 - 抽样：有效对象 > `threshold` 时按 `track × 主方向` 分层、固定种子与对象 ID 排序抽取 `first_check` 个，

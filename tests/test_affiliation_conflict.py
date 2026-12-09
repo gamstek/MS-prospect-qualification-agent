@@ -117,6 +117,8 @@ class AffiliationConflictTests(unittest.TestCase):
                          failure.stop_reason)
         self.assertEqual(payload["affiliation_candidates"][0]["diagnostic_document_id"],
                          self.doc.document_id)
+        unverified = replace(ctx, observations=(self.search,), documents=())
+        self.assertNotIn("affiliation_candidates", pack_planning_context(unverified))
         self.assertEqual(payload["evidence_state"], {"scored": 1, "background": 1, "pending": 1})
         self.assertTrue(payload["known_facts"][0]["counted_in_score"])
         self.assertFalse(payload["known_facts"][1]["counted_in_score"])
@@ -149,5 +151,5 @@ class AffiliationConflictTests(unittest.TestCase):
         )
         rejected = summary()
         self.assertNotIn("**任职变更**", rejected)
-        self.assertIn("**任职待核**", rejected)
+        self.assertNotIn("**任职待核**", rejected)
         self.assertNotIn("https://other.edu.cn/profile.pdf", rejected)

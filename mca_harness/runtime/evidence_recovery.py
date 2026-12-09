@@ -128,6 +128,7 @@ class OriginalRecovery:
     goal: str
     requests: int
     read_params: dict
+    matched_paper_index: bool = False
 
 
 def original_recoveries(
@@ -275,7 +276,8 @@ def original_recoveries(
                     "按已核作者和单位的 DOI 回读制样、表征、作者分工和致谢", 3 if doi.startswith("10.1016/") else 2,
                     {"url": url, "source_id": "S39", "document_ref": doi, "max_chars": 80000,
                      "task_priority": priority, "paper_execution_focus": True,
-                     **({"focus_observation_id": observation.observation_id} if focused else {})})))
+                     **({"focus_observation_id": observation.observation_id} if focused else {})},
+                    matched_paper_index=True)))
                 exact_reads.add(key)
         for priority, candidate in sorted(candidates, key=lambda pair: -pair[0]):
             if priority or not generic_read:

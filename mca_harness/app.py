@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 from contextlib import suppress
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
@@ -491,6 +491,7 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
               read_ranking: str | None = None,
               academic_engine: str | None = None,
               react_planning_output: str | None = None,
+              scheduling_profile: str | None = None,
               mcp_client: Any | None = None,
               event_bus: Any | None = None,
               cancel_token: Any | None = None) -> dict:
@@ -503,6 +504,7 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
     from .runtime.runner import ResearchRunner
     from .runtime.planner import HeuristicPlanner, LlmConfig, LlmPlanner
     from .runtime.react import ReActPlanner
+    from .runtime.scheduling import Scheduling
     from .tools import build_registry
     from .tools.paper_archive import HistoricalPaperArchive
 
@@ -535,6 +537,14 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
         planning_output = _resolve_react_planning_output(
             run, previous_runtime, react_planning_output, react_requested,
         )
+        scheduling = Scheduling.load(previous_runtime.get(
+            "scheduling", config.thresholds.get("scheduling"),
+        ))
+        if scheduling_profile is not None:
+            requested_schedule = (scheduling or Scheduling()).with_profile(scheduling_profile)
+            if run.status is not RunStatus.INITIALIZED and requested_schedule != scheduling:
+                raise ConfigError("批次已启动，请沿用冻结的编排设置或创建新批次")
+            scheduling = requested_schedule
         if graph_academic and run.status is not RunStatus.INITIALIZED and not resume:
             raise ConfigError("该 LangGraph 批次已启动，请使用 --resume 续跑或创建新批次。")
     except ConfigError:
@@ -559,9 +569,12 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
     registry = build_registry(config, policy, store, offline_only=offline,
                               mcp_command=command, mcp_client=mcp_client,
                               mcp_enabled=mcp_enabled, paper_mcp_sources=paper_sources,
-                              paper_archive=HistoricalPaperArchive(archive_roots))
+                              paper_archive=HistoricalPaperArchive(archive_roots),
+                              scheduling=scheduling)
     capabilities = registry.capability_snapshot()
     runtime = {**capabilities, "read_ranking": read_ranking}
+    if scheduling is not None:
+        runtime["scheduling"] = asdict(scheduling)
     # Keep historical native snapshots compatible when they lack this metadata.
     if run.status is RunStatus.INITIALIZED or "academic_engine" in previous_runtime:
         runtime["academic_engine"] = engine
@@ -614,6 +627,7 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
         runner = ResearchRunner(
             config=config, store=store, registry=registry, planner=planner,
             cancel_token=cancel_token, read_ranking=read_ranking, academic_engine=engine,
+            scheduling=scheduling,
         )
         store.update_run(run)
         result = runner.run_batch(run.run_id, resume=resume,
@@ -621,6 +635,8 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
         result_payload = result.to_dict()
         result_payload["read_ranking"] = read_ranking
         result_payload["academic_engine"] = engine
+        if scheduling is not None:
+            result_payload["scheduling"] = asdict(scheduling)
         if active_planning_output := getattr(planner, "planning_output", None):
             result_payload["react_planning_output"] = active_planning_output
         result_payload["model_runtime"] = _model_runtime_summary(

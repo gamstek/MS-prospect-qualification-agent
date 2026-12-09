@@ -23,6 +23,21 @@
 
 `budgets.requests_per_opportunity` 当前允许每个机会最多 150 次实际检索与回读请求，`budgets.requests_per_run` 允许整批最多 3,600 次，`budgets.model_calls_per_opportunity` 单独限制每个机会的研究模型调用，当前为 120 次。`batch.large_batch_threshold` 的 150 指名单对象数，超过该数量时进入首轮抽样。 [预算与抽样配置](thresholds.v1.json)
 
+## 编排试验配置
+
+| 键 | 默认值 | 作用 |
+| --- | --- | --- |
+| `scheduling.rolling` | `false` | 开启后，按前置结果补充空闲工具槽。同级任务优先推进能解锁更长依赖链的工作。 |
+| `scheduling.active_opportunities` | `1` | 同一个批次内活跃的独立机会数，试点用 2。已核实的正式窗口截止日用于批内优先级。 |
+| `scheduling.parallel_first_probes` | `false` | 需要开启 `rolling`。每张适用卡在机会和批次两级预算内取得一次首次请求，后续调用共享余额。 |
+| `scheduling.external_in_flight` | `2` | 研究进程内公开检索、直接回读和论文 MCP 上游调用共享的在途上限。 |
+| `scheduling.per_origin_in_flight` | `1` | 同一上游主机的在途上限。HTTP 429 按 `Retry-After` 暂缓该上游，其他就绪上游仍可派发。 |
+| `scheduling.model_in_flight` | `2` | 研究规划、阅读和复核的模型调用共享的进程内在途上限。 |
+
+CLI 的试验模式只调整前三项，资源容量继续取批次配置。首次运行后，有效设置写入账本的运行时快照。已有历史批次快照缺少 `scheduling` 时沿用原编排。进程内限制覆盖同一进程的活跃批次，每次由论文 MCP 代理的查询按宿主观察到的 RPC 计，并使用连接器返回的分源状态。 [批次运行入口](../mca_harness/app.py)
+
+达到批次时限后停止派新工作，收存已返回结果。确认未发出的请求可以续跑，已经发出且结果无凭据时保留待核回执。每次续跑的墙钟预算从本次批次启动计时。 [时间和请求调度](../mca_harness/runtime/scheduling.py)
+
 ## 身份卡和来源标记怎样配合
 
 以学术轨的一条名单为例，导入后先生成包含规范姓名、单位和身份状态的对象记录。手册将 `Q01` 放入首轮候选，卡上登记了 `S33` 高校官方目录、`S01` ORCID、`S02` ROR 和 `S29` 博查。找到原件后，核验器检查姓名、任职关系和引文。核实的身份事实可使用 `DIR-IDENTITY` 判断键，归入 `direction.identity`，用于资格判定。材料方向得分由实际方法、实验或任务类证据支撑。 [身份卡](cards/cards.v1.json#L5) · [判断键](rubric.v1.json#L399) · [资格判定](../mca_harness/decision/scoring.py#L458)

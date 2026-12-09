@@ -7,7 +7,9 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from .. import util
+from ..config import Policy
 from ..domain import Entity, ObservationItem, Opportunity, QueryTask, Track
+from ..tools.connectors.academic_portal import campus_root, publisher_matches
 from ..tools.connectors.procurement import labelled_lot_refs
 
 
@@ -147,6 +149,27 @@ def read_preference(item: ObservationItem, expected_type: str, *, task: QueryTas
 
 
 ReadCandidate = tuple[float, bool, int, ObservationItem, str]
+
+
+def faculty_profile_rank(
+    item: ObservationItem, entity: Entity, policy: Policy,
+) -> tuple[bool, bool, bool, bool, bool, float, str]:
+    """Rank directory hits using the subject and publisher fields already returned."""
+    names = _names(entity.canonical_name, *entity.aliases)
+    unit = entity.primary_unit or ""
+    excerpt = f"{item.title} {item.snippet}"
+    title_names = _names(*re.split(r"[-—–_|｜·:/：]", item.title))
+    campus_match = bool(unit and campus_root(item.url, policy)
+                        and publisher_matches(unit, "", publisher=item.publisher))
+    return (
+        not _mentions(names, excerpt),
+        not campus_match,
+        not _mentions(_names(unit), f"{item.publisher} {excerpt}"),
+        not bool(names & title_names),
+        not _mentions(_names(entity.material_direction), excerpt),
+        item.rank if item.rank and item.rank > 0 else float("inf"),
+        util.url_key(item.url) or item.url,
+    )
 
 
 def reorder_read_candidates(ordered: list[ReadCandidate], questions: Mapping[int, QueryTask], *,

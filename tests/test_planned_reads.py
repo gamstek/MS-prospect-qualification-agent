@@ -11,7 +11,7 @@ from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.react import ReActPlanner
 from mca_harness.runtime.reading_passages import document_passages
 from mca_harness.runtime.runner import ResearchRunner
-from mca_harness.tools.base import ToolDocument, build_document, make_result
+from mca_harness.tools.base import ExecutionResult, ToolDocument, build_document, make_result
 from mca_harness.tools.reader import DocumentReaderConnector
 from mca_harness.tools.registry import ToolRegistry
 from tests.test_acceptance import AcceptanceBase, NOW, legacy_q_config
@@ -127,6 +127,8 @@ class PlannedReadTests(AcceptanceBase):
         self.assertEqual(reason, domain.RC.P_DEPENDENCY_UNMET)
 
     def test_affiliation_read_is_scoped_to_saved_candidate_and_excluded_from_verification(self):
+        from mca_harness.runtime.affiliation_conflict import academic_affiliation_candidates
+
         entity, opportunity = self.add_entity(name="林秋实", unit="山海大学")
         rejected_url = "http://new-campus.edu.cn/faculty/profile.pdf"
         obs = domain.ToolObservation("O-affiliation-lead", self.run.run_id, opportunity.opportunity_id,
@@ -137,9 +139,18 @@ class PlannedReadTests(AcceptanceBase):
         reader = DocumentReaderConnector(policy=self.config.policy)
         registry = ToolRegistry(self.config, self.config.policy, self.ledger, {"read_document": reader})
         runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry)
-        task = runner._queue_affiliation_diagnosis(self.run, opportunity, entity, (obs,), now=NOW)
-        self.assertIsNotNone(task)
-        self.assertEqual(task.params["url"], rejected_url.replace("http:", "https:"))
+        runner._plan_round(self.run, opportunity, entity, 0, now=NOW)
+        self.assertFalse(any(task.params.get("affiliation_candidate_id") for task in
+                             self.ledger.list_tasks(opportunity.opportunity_id, self.run.run_id)))
+        lead, = academic_affiliation_candidates(entity, (obs,), self.config.policy)
+        task = domain.QueryTask(
+            "QT-historical-affiliation", self.run.run_id, opportunity.opportunity_id, "READ",
+            "历史任职核查", "read_document", ("S29",), idempotency_key="past-affiliation-check",
+            params={"url": lead.url, "source_id": "S29", "planned_read": True,
+                    "candidate_scope": "affiliation_diagnosis", "affiliation_candidate_id": lead.candidate_id,
+                    "affiliation_observation_id": lead.observation_id},
+        )
+        self.ledger.add_task(task)
         text = "姓名：林秋实\n2005-2016 山海大学教授\n2016-现在天川大学教授"
         document = build_document(run_id=self.run.run_id, source_id="S29", url=task.params["url"], text=text,
                                   publisher="天川大学", title="林秋实", doc_type=domain.DocType.NEWS,
@@ -156,3 +167,33 @@ class PlannedReadTests(AcceptanceBase):
         self.assertEqual(retained.identifiers["candidate_scope"], "affiliation_diagnosis")
         self.assertEqual(retained.identifiers["affiliation_observation_id"], obs.observation_id)
         self.assertIsNone(runner._reading_context_for_execution(self.run, opportunity, entity, acquired, now=NOW))
+
+    def test_reads_one_ranked_faculty_profile_across_sources(self) -> None:
+        preferred = "https://sample.edu.cn/faculty/selected"
+        supplied = "https://sample.edu.cn/faculty/supplied"
+        items = tuple(domain.ObservationItem(
+            f"I-{rank}", f"林秋实 · {unit}材料学院", url, publisher=f"{unit}材料学院",
+            source_id=source, doc_type=domain.DocType.NEWS, snippet=snippet, rank=rank,
+            identifiers={"discovery_route": "official_faculty_directory"},
+        ) for source, url, unit, snippet, rank in (
+            ("S33", "https://sample.edu.cn/faculty/unrelated", "山海大学", "研究多孔陶瓷", 1),
+            ("S29", "https://other.edu.cn/faculty/another", "西川大学", "研究薄膜光学", 2),
+            ("S33", "https://sample.edu.cn/faculty/second", "山海大学", "研究薄膜光学", 6),
+            ("S29", preferred, "山海大学", "研究薄膜光学", 3),
+        ))
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=object())
+        for hits, profile_url, expected in ((items, "", preferred), (items[::-1], "", preferred),
+                                            (items, supplied, supplied)):
+            with self.subTest(profile_url=profile_url, first_hit=hits[0].url):
+                entity, opportunity = self.add_entity(
+                    name="林秋实", unit="山海大学", attrs={"profile_url": profile_url,
+                                                              "main_direction": "薄膜光学"},
+                )
+                observation = domain.ToolObservation(
+                    "O-profiles", self.run.run_id, opportunity.opportunity_id, "T-profiles",
+                    "search_records", items=hits,
+                )
+                tasks = runner._auto_read_tasks(
+                    [ExecutionResult(observation)], self.run, opportunity, entity, now=NOW,
+                )
+                self.assertEqual([task.params["url"] for task in tasks], [expected])

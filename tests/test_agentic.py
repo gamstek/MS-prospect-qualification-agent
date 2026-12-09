@@ -14,6 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from mca_harness import domain
+from mca_harness.events import EventType
 from mca_harness.runtime.context import (
     build_planning_context, build_reading_context, first_round_issue_limit,
 )
@@ -1527,6 +1528,61 @@ class RetainedEvidenceReviewTests(AcceptanceBase):
         review = runner._saved_evidence_review(self.run.run_id, opportunity.opportunity_id)
         self.assertEqual(review["recovered_claim_prior_reasons"], {"C-archived": domain.RC.R_REVIEW_REQUIRED})
 
+    def test_q_review_reuses_the_original_for_an_unchecked_weaker_judgment(self):
+        from mca_harness.runtime.reading_passages import document_passages
+
+        self.config = self.default_config
+        company = "示例新材有限公司"
+        entity, opportunity = self.add_entity(
+            track=domain.Track.INDUSTRY, name=company, unit=company
+        )
+        quote = f"{company}报告期内上线实验室自动化管理平台。"
+        filler = "\n".join(f"第 {i} 项介绍软件与数字化规划。" for i in range(280))
+        text = f"{company} 2025年年度报告\n{filler}\n【正文节：本期研发进展】\n{quote}"
+        original = self.add_document(
+            text=text, title=f"{company}年度报告", source_id="S11",
+            doc_type=domain.DocType.ANNUAL_REPORT,
+            url="https://static.cninfo.com.cn/finalpage/2026-04-21/fixture.pdf",
+        )
+        self._record_retained_original(opportunity, original)
+        span = next(span for span in document_passages(original.document_id, text, {}, 4000)
+                    if quote in text[span.start:span.end])
+        self.ledger.log_event(self.run.run_id, "gap_check", EventType.EVIDENCE_REVIEW, {
+            "review_card_id": "Q04",
+            "review_keys": [
+                "PAIN-RULE-ONLY", "PAIN-PARTIAL-METRIC", "PAIN-BOTTLENECK", "AUT-IN-USE",
+            ],
+            "document_ids": [original.document_id],
+            "inspected_passages": [span.passage_id],
+            "accepted": 0,
+        }, opportunity_id=opportunity.opportunity_id, now=NOW)
+
+        def respond(payload):
+            if "candidates" in payload:
+                return {"reviews": [{"candidate_id": row["candidate_id"], "verdict": "supported"}
+                                    for row in payload["candidates"]]}
+            self.assertEqual(payload["q_card"]["id"], "Q11")
+            self.assertIn("AUT-MENTION", payload["allowed_judgments"])
+            self.assertNotIn("AUT-IN-USE", payload["allowed_judgments"])
+            self.assertIn(quote, json.dumps(payload, ensure_ascii=False))
+            return {"claims": [{"judgment_key": "AUT-MENTION", "document_id": original.document_id,
+                                "fact": quote, "quote": quote}]}
+
+        runner = self._retained_review_runner(opportunity, respond)
+        before, _, _ = self.evaluate(entity, opportunity)
+        added = runner._review_saved_evidence(self.run, opportunity, entity, before, now=NOW)
+        self.assertEqual(added, 1)
+        after, claims, _ = self.evaluate(entity, opportunity)
+        claim, = claims
+        self.assertEqual(
+            (claim.review_card_id, claim.quote, claim.validated_anchor), ("Q11", quote, 1)
+        )
+        self.assertEqual(after.dimensions["automation"].anchor, 1)
+        self.assertEqual(
+            runner._review_saved_evidence(self.run, opportunity, entity, after, now=NOW), 0
+        )
+        self.assertEqual(runner.registry.calls, 0)
+
     def test_workflow_review_submits_two_visible_original_steps_for_semantic_verification(self):
         self._verify_grouped_workflow(focused_retry=False)
 
@@ -1684,6 +1740,107 @@ class RetainedEvidenceReviewTests(AcceptanceBase):
         self.assertEqual(after.dimensions["automation"].anchor, 2)
         self.assertEqual(claims[0].review_card_id, "Q11")
         self.assertEqual(runner.registry.calls, 0)
+
+
+class IssuerReportReadingTests(AcceptanceBase):
+    def setUp(self) -> None:
+        super().setUp()
+        issuer = "示例材料科技有限公司"
+        self.entity, self.opportunity = self.add_entity(
+            track=domain.Track.INDUSTRY, name=issuer, unit=issuer,
+        )
+        header = "2025 年 1-12 月\n单位: 元 币种: 人民币\n项目 2025年度 2024年度\n"
+        self.pain_quote = "公司质检实验室仍需逐件手工录入检测结果，重复录入占用大量人工时间。"
+        pages = (
+            f"{issuer} 2025年年度报告\n公司代码: 600000\n"
+            "公司聚焦实验室自动化及数据集构建，实现两套高通量自动化平台上线。\n",
+            f"合并利润表\n{header}营业收入 1,200,000,000 1,000,000,000\n",
+            f"母公司利润表\n{header}研发费用 35,000,000 30,000,000\n",
+            ("其他年度报告附注。" * 90 + "\n"),
+            self.pain_quote + "\n",
+        )
+        text = "".join(pages)
+        ranges = []
+        start = 0
+        for page in pages:
+            ranges.append((start, start + len(page)))
+            start += len(page)
+        document = self.add_document(
+            text=text, publisher=issuer, source_id="S11", doc_type=domain.DocType.ANNUAL_REPORT,
+            url="https://static.cninfo.com.cn/finalpage/2026-04-21/fixture.pdf",
+            publish_date="2026-04-21",
+        )
+        self.document = replace(document, identifiers={"pdf_page_ranges": ranges})
+        task = domain.QueryTask(
+            "QT-issuer-report", self.run.run_id, self.opportunity.opportunity_id, "Q09",
+            "核对发行人年报", "read_document", ("S11",), created_at=NOW,
+        )
+        self.ledger.add_task(task)
+        observation = domain.ToolObservation(
+            "TO-issuer-report", self.run.run_id, self.opportunity.opportunity_id, task.task_id,
+            task.tool, status=domain.ObsStatus.OK, document_ids=(document.document_id,), created_at=NOW,
+        )
+        self.execution = ExecutionResult(observation, (self.document,), {document.document_id: text})
+        self.planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "fixture"))
+        self.addCleanup(self.planner.close)
+        self.planner.context_budget = replace(self.planner.context_budget, max_document_chars=320)
+        self.runner = ResearchRunner(config=self.config, store=self.ledger, registry=_RaisingRegistry(),
+                                     planner=self.planner, clock=lambda: NOW)
+
+    def test_rule_facts_precede_reading_and_resolved_fields_need_no_supplement(self) -> None:
+        payloads: list[dict] = []
+
+        def respond(_system: str, encoded: str) -> dict:
+            payload = json.loads(encoded)
+            payloads.append(payload)
+            return {"claims": [], "missing_fields": [], "read_passages": [
+                payload["unread_passages"][0]["passage_id"],
+            ]}
+
+        self.planner._chat_claims = respond
+        result = self.runner._settle_executions(self.run, self.opportunity, self.entity,
+                                                 [self.execution], 0, now=NOW)
+        self.assertEqual(len(payloads), 1)
+        expected = {"AUT-MENTION", "DIR-IDENTITY", "PUR-GROUP-REVENUE", "PUR-WEAK"}
+        self.assertEqual({fact["judgment_key"] for fact in payloads[0]["rule_verified_facts"]}, expected)
+        self.assertEqual({claim.judgment_key for claim in result[0]}, expected)
+        self.assertEqual(self.execution.observation.article_reading["additional_reads"], 0)
+        self.assertEqual(len(self.ledger.list_claims(self.opportunity.opportunity_id)), len(expected))
+
+    def test_unresolved_field_can_read_a_new_dimension_from_same_report(self) -> None:
+        payloads: list[dict] = []
+        doc_id = self.document.document_id
+
+        def respond(_system: str, encoded: str) -> dict:
+            payload = json.loads(encoded)
+            payloads.append(payload)
+            excerpts = payload["documents"][0]
+            visible = [excerpts["text"], *(part["text"] for part in excerpts.get("passages", ()))]
+            if any(self.pain_quote in part for part in visible):
+                return {"claims": [{"judgment_key": "PAIN-RULE-ONLY", "dimension": "pain",
+                                    "fact": self.pain_quote, "quote": self.pain_quote,
+                                    "document_id": doc_id, "proposed_anchor": 1}]}
+            page = next(ref for ref in payload["unread_passages"] if ref.get("pdf_page") == 5)
+            return {"claims": [], "read_passages": [page["passage_id"]], "missing_fields": [
+                {"document_id": doc_id, "field": "actual_activity", "reason": "尚需核对质检重复操作"},
+            ]}
+
+        self.planner._chat_claims = respond
+        accepted, = self.runner._settle_executions(self.run, self.opportunity, self.entity,
+                                                   [self.execution], 0, now=NOW)
+        self.assertEqual(len(payloads), 2)
+        self.assertIn("PAIN-RULE-ONLY", {claim.judgment_key for claim in accepted})
+
+    def test_resume_keeps_verified_rule_facts_when_the_model_has_no_proposal(self) -> None:
+        self.planner._chat_claims = lambda _system, _payload: {"claims": []}
+        self.runner._persist_execution(self.execution, (), self.run, self.opportunity,
+                                       0, now=NOW, defer_verification=True)
+        inserted = self.runner._recover_pending_observations(self.run, self.opportunity, self.entity,
+                                                               now=NOW)
+        self.assertEqual(inserted, 4)
+        self.assertEqual(self.runner._recover_pending_observations(
+            self.run, self.opportunity, self.entity, now=NOW), 0)
+        self.assertEqual(len(self.ledger.list_claims(self.opportunity.opportunity_id)), 4)
 
 
 class ArticleReadingHandoffTests(AcceptanceBase):

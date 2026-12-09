@@ -572,6 +572,8 @@ class _ReaderReport:
                         != campus_root(candidate.url, self.config.policy)):
                     continue
                 diagnosed.append(document)
+        if not diagnosed:
+            return []
         candidates_with_current = []
         for document in diagnosed:
             try:
@@ -597,12 +599,9 @@ class _ReaderReport:
                         f"本次仍按{supplied}口径评估。{f' {origin}' if origin else ''}", ""]
             return [f"**现任单位线索** 官方资料列出的现任单位为{site}。与输入记录的历史关系仍待核实。"
                     f"本次沿用{supplied}。{f' {origin}' if origin else ''}", ""]
-        if diagnosed:
-            origin = _named_document_link(diagnosed[0]) if include_source else ""
-            return ["**任职待核** 已回读同名官方资料，当前单位或任职时段仍待核实。"
-                    f"本次沿用输入单位。{f' {origin}' if origin else ''}", ""]
-        return ["**任职待核** 检索命中同名官方资料，待回读核对输入单位及任职时段。"
-                "本次沿用输入单位。", ""]
+        origin = _named_document_link(diagnosed[0]) if include_source else ""
+        return ["**任职待核** 已回读同名官方资料，当前单位或任职时段仍待核实。"
+                f"本次沿用输入单位。{f' {origin}' if origin else ''}", ""]
 
     def overview(self, keys, *, summary=False):
         lines = []

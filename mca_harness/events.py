@@ -31,6 +31,8 @@ class EventType(str, Enum):
     BATCH_START = "batch_start"
     BATCH_END = "batch_end"
     OPPORTUNITY_START = "opportunity_start"
+    OPPORTUNITY_ADMITTED = "opportunity_admitted"
+    OPPORTUNITY_FINISHED = "opportunity_finished"
     OPPORTUNITY_ERROR = "opportunity_error"
     RUN_CANCELLED = "run_cancelled"
     RANKING_ERROR = "ranking_error"
@@ -61,6 +63,11 @@ class EventType(str, Enum):
 
     # tools / observations
     TOOL_CALL_STARTED = "tool_call_started"
+    TOOL_DISPATCH_PAUSED = "tool_dispatch_paused"
+    TOOL_RESULT_STAGED = "tool_result_staged"
+    UPSTREAM_REQUEST_QUEUED = "upstream_request_queued"
+    UPSTREAM_REQUEST_STARTED = "upstream_request_started"
+    UPSTREAM_REQUEST_FINISHED = "upstream_request_finished"
     TOOL_HITS_RETURNED = "tool_hits_returned"
     TOOL_ERROR = "tool_error"
     OBSERVATION = "observation"

@@ -69,7 +69,10 @@ class OpenAlexInstitutionRecoveryTest(ToolLayerTestCase):
         profiles = [
             {"id": "https://openalex.org/A4", "display_name": "Li Ming",
              "last_known_institutions": [OTHER]},
+            {"id": "https://openalex.org/A7", "display_name": "Li Ming",
+             "last_known_institutions": [], "affiliations": [{"institution": MATCHED}]},
             {"id": "https://openalex.org/A5", "display_name": "Li Ming",
+             "display_name_alternatives": [AUTHOR],
              "last_known_institutions": [], "affiliations": [{"institution": MATCHED}]},
             {"id": "https://openalex.org/A6", "display_name": "Nan Zhang",
              "last_known_institutions": [MATCHED]},
@@ -81,6 +84,8 @@ class OpenAlexInstitutionRecoveryTest(ToolLayerTestCase):
              "authorships": [_author(5, AUTHOR, OTHER), _author(6, "Nan Zhang", MATCHED)]},
             {"id": "https://openalex.org/W333333", "title": "Wrong author identifier",
              "authorships": [_author(4, AUTHOR, MATCHED)]},
+            {"id": "https://openalex.org/W444444", "title": "Lower-ranked author profile",
+             "authorships": [_author(7, AUTHOR, MATCHED)]},
         ]
 
         def institution_response(req: HttpRequest) -> HttpResponse:

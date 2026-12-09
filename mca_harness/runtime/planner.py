@@ -40,6 +40,7 @@ from .context import PlanningContext, ReadingContext
 from .context_budget import ContextBudget, pack_planning_context, pack_reading_context
 from .llm_stream import ChatCompletionStream
 from .planning_output import parse_planned_action
+from .scheduling import DispatchDeadlineReached, RequestScope, dispatch_request
 from ..tools.async_http import AsyncHttpClient, AsyncHttpError
 
 #: minimum characters of a quote the reading role may propose
@@ -641,6 +642,14 @@ class LlmPlanner:
         self._async_runtime: AsyncRuntime | None = None
         self._http_client: AsyncHttpClient | None = None
         self._model_call_hook = None
+        self._request_scope: RequestScope | None = None
+
+    def fork_for_opportunity(self) -> LlmPlanner:
+        """Give the opportunity its own model hooks and async runtime."""
+        return LlmPlanner(self.config, self.llm, self.fallback, cancel_token=self.cancel_token)
+
+    def set_request_scope(self, scope: RequestScope) -> None:
+        self._request_scope = scope
 
     @property
     def last_error(self) -> str:
@@ -715,17 +724,26 @@ class LlmPlanner:
         url = self.llm.base_url.rstrip("/") + "/chat/completions"
         runtime, client = self._ensure_async()
         for attempt in range(2):
-            if self._model_call_hook is not None:
-                self._model_call_hook()
             stream = (ChatCompletionStream(getattr(self._proposal_state, "stream_hook", None))
                       if use_stream else None)
             stream_args = {"on_chunk": stream.feed} if stream is not None else {}
-            try:
-                response = runtime.run(
-                    client.post_json(url, payload, headers=headers, timeout=call_timeout,
+
+            def send(remaining: float | None) -> Any:
+                allowed = call_timeout if remaining is None else min(call_timeout, remaining)
+                return runtime.run(
+                    client.post_json(url, payload, headers=headers, timeout=allowed,
                                      token=self.cancel_token, **stream_args),
-                    timeout=call_timeout + 1.0, token=self.cancel_token)
+                    timeout=allowed + 1.0, token=self.cancel_token,
+                )
+
+            try:
+                response = dispatch_request(
+                    self._request_scope, urlsplit(url).hostname or "model", send,
+                    resource="model", before_send=self._model_call_hook,
+                )
                 break
+            except DispatchDeadlineReached as exc:
+                raise ConfigError("研究批次已到截止时间") from exc
             except TimeoutError as exc:
                 raise ConfigError("LLM request timeout") from exc
             except (ConnectionError, ssl.SSLEOFError) as exc:
@@ -840,7 +858,8 @@ class LlmPlanner:
     def propose_claims(self, ctx: ReadingContext) -> list[ClaimProposal]:
         self.last_error = ""
         try:
-            payload = self._reading_payload(ctx, ContextBudget.from_config(self.config))
+            payload = self._reading_payload(ctx, ContextBudget.from_config(self.config),
+                                            question=ctx.question if ctx.rule_verified_facts else "")
             user = json.dumps(payload, ensure_ascii=False)
             data = self._chat_claims(_SYSTEM_CLAIMS, user)
             proposals: list[ClaimProposal] = []
