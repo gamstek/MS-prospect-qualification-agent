@@ -6,6 +6,7 @@ from datetime import date
 from typing import Any, Mapping, Sequence
 
 from .. import util
+from ..academic_papers import COOPERATIVE_PAPER_TASK_REASON
 from ..domain import (BusinessWorkflow, Claim, ClaimStatus, Dimension, Entity, Opportunity, OpportunityScore,
                       Support, WorkflowStep)
 from .workflow import (
@@ -31,6 +32,7 @@ def _bound_scope(opportunity: Opportunity, entity: Entity | None, scoped: Sequen
         return True
     for claim in accepted_scoped_originals(scoped, documents):
         if (claim.support != Support.SUPPORT or
+                COOPERATIVE_PAPER_TASK_REASON in claim.reasons or
                 (claim.judgment_key != "DIR-IDENTITY" and claim.fact_class not in task_classes)):
             continue
         document = documents[claim.document_id]
@@ -47,10 +49,13 @@ def evaluate_academic_workflow(
     same = opportunity_claims(opportunity, claims)
     scoped = scope_claims(opportunity, same, documents)
     tasks = tuple(claim.claim_id for claim in scoped if claim.status == ClaimStatus.ACCEPTED
-                  and claim.support == Support.SUPPORT and claim.fact_class in task_classes)
+                  and claim.support == Support.SUPPORT and claim.fact_class in task_classes
+                  and COOPERATIVE_PAPER_TASK_REASON not in claim.reasons)
     scope_bound = _bound_scope(opportunity, entity, scoped, documents, score, task_classes) if parallel else None
-    if score.qualification.get("status") != "pass" or scope_bound is False:
+    if score.qualification.get("status") != "pass":
         association = WorkflowStep("pending", "学者身份待消歧，需核姓名、单位或正式任职原件")
+    elif scope_bound is False:
+        association = WorkflowStep("pending", "已定位学者，需核实材料任务实际由哪个执行团队承担")
     elif not tasks:
         association = WorkflowStep("pending", "需用可定位原件把材料实物实验或平台任务对应到本人及执行单元")
     else:

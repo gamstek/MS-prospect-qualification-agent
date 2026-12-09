@@ -1,5 +1,6 @@
 import asyncio
 import importlib.util
+import json
 import os
 import sys
 import tempfile
@@ -9,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from mca_harness.errors import InputError
+from mca_harness.errors import ConfigError, InputError
 
 
 def message(content, elements=()):
@@ -53,6 +54,38 @@ class FrozenComparisonChatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request.text.splitlines()[1].split("\t")[:2],
                          ["苏良碧", "中国科学院上海硅酸盐研究所"])
         self.assertTrue(offline)
+
+    async def test_live_browser_uses_model_fields_before_research_and_history_naming(self):
+        self._replace_chat(profile="live")
+        settings = self.ui.LlmConfig("http://127.0.0.1:1/v1", "", "fixture")
+        response = {"targets": [{"index": 1, "name": "单智伟", "unit": "西安交通大学"}]}
+        with (patch.object(self.ui.LlmConfig, "from_env", return_value=settings),
+              patch.object(self.ui.LlmPlanner, "_chat", return_value=response) as chat,
+              patch.object(self.ui, "_show_run", new_callable=AsyncMock) as show_run):
+            await self.ui.research(message("单智伟 西安交通大学"))
+        chat.assert_called_once()
+        self.assertEqual(json.loads(chat.call_args.args[1]), [{"index": 1, "input": "单智伟 西安交通大学"}])
+        request, offline, _ = show_run.await_args.args
+        self.assertFalse(offline)
+        self.assertEqual(request.name, "单智伟")
+        self.assertEqual(request.text.splitlines()[1], "单智伟\t西安交通大学")
+
+    async def test_report_rate_limit_is_shown_after_the_saved_research(self):
+        steps, messages = self._replace_chat(profile="offline")
+        failure = ConfigError("LLM HTTP/协议错误（HTTP 429），不应显示的诊断细节")
+        with (patch.object(self.ui, "get_data_layer", return_value=None),
+              patch.object(self.ui.app, "create_run", return_value={"run_dir": self.archive, "opportunities": 1}),
+              patch.object(self.ui.app, "run_batch", return_value={"status": "partial", "cancelled": False}),
+              patch.object(self.ui.app, "generate_reports", side_effect=failure),
+              self.assertLogs(self.ui.LOGGER, level="ERROR")):
+            await self.ui.research(message("测试对象 | 测试大学"))
+        parent, report = steps
+        self.assertIn("阶段结果已保存在本地账本", parent.output)
+        self.assertTrue(parent.is_error)
+        self.assertIn("报告", report.name)
+        self.assertIn("HTTP 429", report.output)
+        self.assertNotIn("诊断细节", report.output)
+        self.assertEqual(messages, [])
 
     async def test_concurrent_turn_is_rejected_before_first_browser_announcement_finishes(self):
         _, messages = self._replace_chat(profile="offline")
@@ -139,6 +172,142 @@ class FrozenComparisonChatTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(scholar, messages[-1].content)
             self.assertIn(company, messages[-1].content)
             self.assertIn("覆盖", messages[-1].content)
+
+    async def test_interrupted_chat_resumes_only_unfinished_persisted_targets(self) -> None:
+        self._replace_chat(profile="offline")
+        session = self.ui.context.session
+        history_path = self.root.parent / "resume.sqlite"
+        history = self.ui.LocalHistoryDataLayer(history_path)
+        session.user = await history.create_user(self.ui.LOCAL_USER)
+        original_ids = {}
+
+        async def interrupt(request, offline, token, *, job):
+            self.assertTrue(offline)
+            original_ids[request.name] = job.run_id
+            if request.name == "乙学者":
+                token.cancel("网页连接中断")
+                return False
+            return True
+
+        with (patch.object(self.ui, "get_data_layer", return_value=history),
+              patch.object(self.ui, "_show_run", side_effect=interrupt)):
+            await self.ui.research(message(
+                "学术 | 甲学者 | 甲大学\n学术 | 乙学者 | 乙大学\n学术 | 丙学者 | 丙大学",
+            ))
+
+        reopened = self.ui.LocalHistoryDataLayer(history_path)
+        pending = await reopened.pending_research_jobs(session.thread_id, session.user.id)
+        self.assertEqual([job.request.name for job in pending], ["乙学者", "丙学者"])
+        self.assertEqual(pending[0].run_id, original_ids["乙学者"])
+        with (patch.object(self.ui, "get_data_layer", return_value=reopened),
+              patch.object(self.ui, "_show_run", new=AsyncMock(return_value=True)) as process):
+            await self.ui.research(message("继续评估"))
+            self.assertEqual([call.kwargs["job"] for call in process.await_args_list], pending)
+            self.assertTrue(all(call.args[1] for call in process.await_args_list))
+        self.assertFalse(await reopened.pending_research_jobs(session.thread_id, session.user.id))
+
+    async def test_explicit_stop_does_not_requeue_cancelled_targets(self) -> None:
+        self._replace_chat(profile="offline")
+        session = self.ui.context.session
+        history = self.ui.LocalHistoryDataLayer(self.root.parent / "stop.sqlite")
+        session.user = await history.create_user(self.ui.LOCAL_USER)
+
+        async def request_stop(_request, _offline, token, *, job):
+            token.cancel(self.ui.USER_STOP_REASON)
+            return False
+
+        with (patch.object(self.ui, "get_data_layer", return_value=history),
+              patch.object(self.ui, "_show_run", side_effect=request_stop) as process):
+            await self.ui.research(message("学术 | 甲学者 | 甲大学\n学术 | 乙学者 | 乙大学"))
+        process.assert_awaited_once()
+        self.assertFalse(await history.pending_research_jobs(session.thread_id, session.user.id))
+
+    async def test_saved_job_reuses_original_run_and_published_reports(self) -> None:
+        self._replace_chat(profile="offline")
+        session = self.ui.context.session
+        history = self.ui.LocalHistoryDataLayer(self.root.parent / "saved.sqlite")
+        session.user = await history.create_user(self.ui.LOCAL_USER)
+        request = self.ui.parse_turn("学术 | 陈某 | 测试大学").targets[0]
+        await history.enqueue_research_jobs(
+            session.thread_id, session.user.id, "prompt", [request], offline=True,
+        )
+        job, = await history.pending_research_jobs(session.thread_id, session.user.id)
+        run = self.ui.app.create_run(
+            text=request.text, track=request.track, cutoff=job.cutoff_date,
+            run_id=job.run_id, run_name=job.run_name,
+        )
+        run_dir = Path(run["run_dir"])
+        from mca_harness.store import Store
+
+        def publish(directory: Path, *, cancel_token: object) -> dict:
+            del cancel_token
+            with Store(directory / "ledger.sqlite", read_only=True) as ledger:
+                snapshot = ledger.latest_snapshot(job.run_id)
+            reports = directory / "reports"
+            reports.mkdir(exist_ok=True)
+            files = {kind: reports / f"{kind}.md" for kind in ("summary", "report")}
+            for artifact in files.values():
+                artifact.write_text("# 冻结结果\n", encoding="utf-8")
+            self.ui.util.save_json(reports / "manifest.json", {
+                "validation": {"ok": True}, "snapshot_id": snapshot.snapshot_id,
+                "evidence_digest": snapshot.evidence_digest,
+            })
+            return {"files": files}
+
+        def no_action(*args, **kwargs):
+            del args, kwargs
+
+        with (patch.object(self.ui.app, "create_run") as create,
+              patch.object(self.ui.app, "run_batch", wraps=self.ui.app.run_batch) as execute,
+              patch.object(self.ui.app, "generate_reports", side_effect=publish) as report):
+            for _ in range(2):
+                result = await asyncio.to_thread(
+                    self.ui._research, request, True, self.ui.CancellationToken(),
+                    self.ui.ProgressLog(), no_action, no_action, job=job,
+                )
+                self.assertEqual([path.parent for path in result[:2]], [run_dir / "reports"] * 2)
+            create.assert_not_called()
+            execute.assert_called_once()
+            self.assertTrue(execute.call_args.kwargs["resume"])
+            report.assert_called_once()
+
+    async def test_natural_general_question_and_continuation_use_the_chat_model(self):
+        from mca_harness.runtime.planner import LlmPlanner
+
+        steps, messages = self._replace_chat()
+        session = self.ui.context.session
+        history_path = self.root.parent / "chat.sqlite"
+        history = self.ui.LocalHistoryDataLayer(history_path)
+        session.user = await history.create_user(self.ui.LOCAL_USER)
+        await history.update_thread(session.thread_id, user_id=session.user.id)
+        first = "什么是实验过程溯源？"
+        captured = []
+
+        def model(_planner, _system, message, **kwargs):
+            packet = json.loads(message)
+            captured.append(packet)
+            self.assertIsNone(packet["assessment"])
+            self.assertEqual(packet["evidence"], {})
+            return {"items": [{"kind": "knowledge", "text": "记录样品从接收到处理和结果回传的全过程。",
+                               "citations": []}]}
+
+        with (patch.object(self.ui, "get_data_layer", return_value=history),
+              patch.object(self.ui.app, "create_run") as research_run,
+              patch.object(LlmPlanner, "_chat", model),
+              patch.dict(os.environ, {"MCA_LLM_BASE_URL": "http://127.0.0.1:1/v1", "MCA_LLM_API_KEY": "fake",
+                                      "MCA_LLM_MODEL": "glm-5.3-flash"})):
+            await self.ui.research(message(first))
+            self.assertIn("全过程", messages[-1].content)
+            self.assertEqual(steps[-1].name, "回答问题")
+            await history.create_step({
+                "id": "saved-model-answer", "threadId": session.thread_id, "type": "assistant_message",
+                "output": messages[-1].content, "metadata": messages[-1].metadata,
+            })
+            await self.ui.research(message("那怎么做？"))
+            self.assertEqual(captured[1]["history"][0]["question"], first)
+            self.assertIn("结果回传", captured[1]["history"][0]["answer"])
+            research_run.assert_not_called()
+        self.assertEqual(await history.list_thread_research_run_ids(session.thread_id, session.user.id), [])
 
     async def test_chat_streams_engine_steps_then_publishes_real_artifacts(self):
         first_step_sent = threading.Event()

@@ -33,7 +33,6 @@ from ..domain import (
     DIMENSIONS,
     Claim,
     ClaimStatus,
-    Confidence,
     Conflict,
     Dimension,
     DocumentVersion,
@@ -51,6 +50,7 @@ from ..domain import (
     reason_label,
 )
 from ..errors import ConfigError, ContractError
+from ..evidence.verifier import scoring_source_issue
 from .publish import evidence_date_is_traceable
 
 __all__ = ["render_track_report", "render_summary", "traceability_check"]
@@ -112,7 +112,6 @@ _FIELD_LABELS: dict[str, str] = {
     "judgment_key": "判断键",
     "status": "状态",
     "reason_code": "理由码",
-    "confidence": "置信",
     "source_family": "来源家族",
     "url": "原始链接",
     "doc_type": "文档类型",
@@ -128,12 +127,10 @@ _FIELD_LABELS: dict[str, str] = {
     "contribution": "加权贡献",
     "claim_ids": "证据 ID",
     "fact_classes": "事实类别",
-    "dimension_confidence": "维度置信",
     "total_s": "总分 S",
     "lower_l": "下限 L",
     "upper_u": "上限 U",
     "coverage": "覆盖率",
-    "opportunity_confidence": "机会置信",
     "device_table_gate": "设备表门",
     # §5 tiers
     "tier": "档位",
@@ -504,12 +501,12 @@ def _status_value(claim: Claim) -> str:
 
 
 def traceability_check(*, scores: Any, claims: Any, documents: Any,
-                       config: Any) -> list[str]:
+                       config: Any, cutoff: str | None = None) -> list[str]:
     """Return a deterministic list of traceability problems (empty == pass).
 
     A score may only carry an anchor when it binds accepted claims of the same
     opportunity/dimension, and those claims must point at a stored document
-    version whose quote is locatable and whose publication date is known.
+    version with a locatable quote and an explicit date status.
     """
     problems: list[str] = []
     score_map = _score_map(scores)
@@ -609,12 +606,8 @@ def traceability_check(*, scores: Any, claims: Any, documents: Any,
                 if len(_norm_quote(quote)) < min_quote:
                     problems.append(
                         f"{prefix}: 证据 {claim_id} 原文摘记过短（<{min_quote} 字），无法定位")
-                if not getattr(document, "publish_date", None):
-                    problems.append(f"{prefix}: 文档版本 {document_id} 缺少公开日，无法核验时间窗")
-                access = _track_value(getattr(document, "access_level", ""))
-                if access in ("metadata", "index"):
-                    problems.append(
-                        f"{prefix}: 文档版本 {document_id} 读取层级为 {access}，不能支持带原文的分数")
+                if issue := scoring_source_issue(claim, document, cutoff):
+                    problems.append(f"{prefix}: 文档版本 {document_id} {issue}")
 
         if formal:
             if not complete:
@@ -672,9 +665,8 @@ _CLOSED_WINDOW_VALUES = {"awarded", "terminated", "accepted", "operational"}
 _RISK_LABELS: dict[str, tuple[str, str]] = {
     "COMPLIANCE_LOW": ("合规与数据安全证据偏低：权限、留存与部署边界尚不可审查", "待核风险"),
     "COMPLIANCE_GAP": ("合规与数据安全维度缺证", "待核风险"),
-    "CONFIDENCE_LOW": ("证据置信度偏低：关键判断需更多独立来源交叉核验", "待核风险"),
     "DIMENSION_MISSING": ("存在缺维：未形成正式总分，按 V2 §4 保留区间", "待核风险"),
-    "INCOMPLETE_SCORE": ("评分不完整：存在缺维或低置信维度", "待核风险"),
+    "INCOMPLETE_SCORE": ("评分不完整：存在缺维", "待核风险"),
     "QUALIFICATION_PENDING": ("资格未决：营收、身份或项目经费待核", "待核风险"),
     "QUALIFICATION_FAIL": ("资格不符：未满足资格门槛", "硬阻断"),
     "WINDOW_UNKNOWN": ("任务或采购窗口状态未核", "待核风险"),
@@ -1268,7 +1260,7 @@ def _evidence_traceability(*, claims: Sequence[Claim], documents: Mapping[str, D
 
     Returns ``(traceable, checked, total)``: of the accepted claims, those with a
     stored document version, a locatable quote (same threshold as the traceability
-    check), a locator, a verifiable date and a reviewable access level.
+    check), a locator, a recorded date status and a reviewable access level.
     """
     min_quote = int(_threshold(config, "report.min_quote_chars", 8))
     accepted = [claim for claim in claims
@@ -1685,12 +1677,12 @@ def _render_section_research(*, tasks: Sequence[QueryTask], observations: Sequen
     if claims:
         lines.append("### 3.4 证据台账")
         lines.extend(_table(
-            ["证据 ID", "机会 ID", "判断键", "维度", "支持/反证/背景", "状态", "置信", "理由码",
+            ["证据 ID", "机会 ID", "判断键", "维度", "支持/反证/背景", "状态", "理由码",
              "来源类型", "来源名称"],
             [(claim.claim_id, claim.opportunity_id, claim.judgment_key,
               _enum_cn(getattr(claim, "dimension", None)),
               _enum_cn(getattr(claim, "support", None)),
-              _enum_cn(claim.status), _enum_cn(claim.confidence),
+              _enum_cn(claim.status),
               _stop_reason_text(claim.reason_code),
               _enum_cn(getattr(doc_map.get(str(claim.document_id)), "doc_type", None))
               if doc_map.get(str(claim.document_id)) is not None else "待核",
@@ -1737,16 +1729,14 @@ def _render_section_scoring(*, scores: Mapping[str, OpportunityScore],
             claim_ids = [str(cid) for cid in (getattr(dim_score, "claim_ids", ()) or ())] if dim_score is not None else []
             rows.append((_dimension_label(config, dimension.value), weight if weight is not None else "—",
                          _fmt_num(anchor), _fmt_num(contribution) if contribution is not None else "缺证",
-                         _claim_binding_text(claim_ids, claim_map),
-                         _enum_cn(getattr(dim_score, "confidence", None)) if dim_score is not None else "—"))
-        lines.extend(_table(["维度", "权重", "锚点", "加权贡献", "证据 ID（文档）", "维度置信"],
+                         _claim_binding_text(claim_ids, claim_map)))
+        lines.extend(_table(["维度", "权重", "锚点", "加权贡献", "证据 ID（文档）"],
                             rows, unabridged_columns=(4,)))
         evidence_digest = getattr(score, "evidence_digest", "") or "—"
         lines.append("")
         lines.append(
             f"- 总分 S：{_fmt_num(getattr(score, 's', None))}；下限 L：{_fmt_num(getattr(score, 'l', None))}；"
             f"上限 U：{_fmt_num(getattr(score, 'u', None))}；覆盖率：{_fmt_num(getattr(score, 'coverage', None))}；"
-            f"机会置信：{_enum_cn(getattr(score, 'confidence', None))}；"
             f"证据摘要：{_md_plain(evidence_digest, limit=80)}")
         if getattr(score, "s", None) is None:
             lines.append("- 本机会未形成正式总分（缺维度）：按 V2 §4 保留区间，不赋销售名次。")
@@ -1829,7 +1819,6 @@ def _render_section_tiers(*, scores: Mapping[str, OpportunityScore],
                      opportunity.execution_unit if opportunity is not None else "—",
                       _opportunity_scope(opportunity), _opportunity_project_label(opportunity),
                      total_text,
-                     _enum_cn(getattr(score, "confidence", None)),
                      _enum_cn(window),
                      _window_deadline_text(opportunity, cutoff),
                      qualification, risk, ordering_text, representative))
@@ -1840,16 +1829,16 @@ def _render_section_tiers(*, scores: Mapping[str, OpportunityScore],
         if bound:
             bindings.append(f"- {opp_id}：{'、'.join(util.distinct_ordered(bound))}")
     lines.extend(_table(
-         ["档位", "名次", "机会 ID", "对象", "执行单元", "研究范围", "项目/标包", "总分/区间", "置信", "窗口", "窗口截止日",
+         ["档位", "名次", "机会 ID", "对象", "执行单元", "研究范围", "项目/标包", "总分/区间", "窗口", "窗口截止日",
          "资格", "风险", "排序键", "代表机会（是/否）"], rows))
     if bindings:
         lines.append("")
         lines.append("结论证据绑定（claim_id｜document_id）：")
         lines.extend(bindings)
     lines.append("")
-    lines.append("- 排序键：总分降序 → 置信度 → 最新有效证据发布日 → 痛点分 → 合规风险 → 机会 ID；"
+    lines.append("- 排序键：总分降序 → 最新有效证据发布日 → 痛点分 → 合规风险 → 机会 ID；"
                  "无正式分者排在档末，不赋销售名次。")
-    lines.append("- 同一对象仅一条代表机会，不合并不同机会各维最高分；代表机会按正式总分、置信、"
+    lines.append("- 同一对象仅一条代表机会，不合并不同机会各维最高分；代表机会按正式总分、"
                  "最新有效证据发布日、痛点分与机会 ID 确定性选取，其余机会只保留在明细。")
     return lines
 
@@ -2333,7 +2322,7 @@ def render_track_report(*, run: Any, receipt: dict, entities: Any, opportunities
 
     if strict:
         problems = traceability_check(scores=scores, claims=claims, documents=documents,
-                                      config=config)
+                                      config=config, cutoff=getattr(run, "cutoff_date", None))
         if problems:
             raise ContractError("报告可追溯性检查失败：" + "；".join(problems))
 
@@ -2513,13 +2502,12 @@ def render_summary(*, run: Any, receipt: Any, scores: Any, config: Any,
         if _track_value(getattr(score, "tier", None)) != Tier.PRIORITY.value or score.s is None:
             continue
         preview_rows.append((_enum_cn(score.tier), score.rank if score.rank is not None else "—",
-                             score.opportunity_id, _fmt_num(score.s),
-                             _enum_cn(getattr(score, "confidence", None))))
+                             score.opportunity_id, _fmt_num(score.s)))
     if preview_rows:
-        lines.extend(_table(["档位", "名次", "机会 ID", "总分", "置信"], preview_rows))
+        lines.extend(_table(["档位", "名次", "机会 ID", "总分"], preview_rows))
     else:
         lines.append(f"{_threshold(config, 'report.empty_marker', '无／不适用')}："
-                     "本批没有通过 70 分且置信高/中、资格成立的优先机会。")
+                     "本批没有满足优先档条件的机会。")
     lines.append("")
     lines.append("## 4. 说明")
     lines.append("- 分轨细节见各轨八节报告；未抽中对象记为“未评估”，不进入评分与名单。")

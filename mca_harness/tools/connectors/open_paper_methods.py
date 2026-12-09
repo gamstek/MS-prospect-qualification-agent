@@ -16,6 +16,7 @@ from .base import (
     classify_http_status, html_headers, make_result, source_family_for,
     source_status, urllib_transport,
 )
+from .paper_supplements import FIGSHARE_ARTICLES, read_supplement, search_supplement, supplement_record_url
 from .publisher_papers import arxiv_id_for_doi, publisher_route, read_publisher_paper
 
 
@@ -242,7 +243,7 @@ class OpenPaperMethodsConnector(BaseConnector):
             "access_level": AccessLevel.ARTICLE_TEXT.value,
             "supports": {"entities": ["work"], "filters": ["doi", "pmcid"],
                          "fields": ["doi", "pmcid", "methods_sections"], "per_source_limit": 1},
-            "note": "按 DOI 和 PMCID 精确回读 Europe PMC、期刊及 arXiv 的开放原件。",
+            "note": "按 DOI 和 PMCID 回读开放原件，正文缺失时查有明确论文 DOI 的公开补充材料。",
         }
 
     def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
@@ -313,6 +314,18 @@ class OpenPaperMethodsConnector(BaseConnector):
             if matches:
                 candidates = matches
         if len(candidates) != 1:
+            if (not candidates and doi and not pmcid and ctx.policy is not None
+                    and ctx.policy.domain_allowed(FIGSHARE_ARTICLES)
+                    and (ctx.reserve_request is None or ctx.reserve_request())):
+                payload["discovery_routes"][source_id]["fallback"] = "figshare_resource_doi"
+                status, item = search_supplement(doi, source_id, self.transport, self.timeout)
+                if item is not None:
+                    return self.ok(items=[item], request=payload, request_count=2,
+                                   per_source={source_id: source_status(source_id, status, count=1)})
+                return self._failure(self.name, source_id, payload, status,
+                                     "OPEN_PAPER_NOT_FOUND" if status is ObsStatus.EMPTY
+                                     else "PAPER_SUPPLEMENT_UNCONFIRMED",
+                                     "未取得可唯一对应原论文的开放全文或公开补充材料", count=2)
             reason = "PAPER_ARCHIVE_AMBIGUOUS" if candidates else "OPEN_PAPER_NOT_FOUND"
             status = ObsStatus.UNKNOWN_EMPTY if candidates else ObsStatus.EMPTY
             return self._failure(self.name, source_id, payload, status, reason,
@@ -336,6 +349,14 @@ class OpenPaperMethodsConnector(BaseConnector):
         payload = request.to_dict()
         expected_pmcid = _xml_pmcid(request.url)
         expected_doi = normal_doi(request.document_ref)
+        if not ctx.offline_only and expected_doi and supplement_record_url(request.url):
+            status, error, count, document = read_supplement(
+                request, ctx, doi=expected_doi, transport=self.transport, timeout=self.timeout)
+            if document is None:
+                return self._failure(tool, source_id, payload, status, "PAPER_SUPPLEMENT_UNAVAILABLE",
+                                     error, count=count)
+            return self.ok(documents=[document], request=payload, request_count=count,
+                           per_source={source_id: source_status(source_id, status, count=1)})
         if not ctx.offline_only and expected_doi and request.url == publisher_route(expected_doi):
             status, error, count, document = read_publisher_paper(
                 request, ctx, transport=self.transport, timeout=self.timeout, doi=expected_doi)

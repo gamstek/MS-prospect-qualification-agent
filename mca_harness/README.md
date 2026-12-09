@@ -50,7 +50,7 @@ report → app.generate_reports
 
 1. `app.create_run()` 加载 [`config/manifest.json`](../config/manifest.json) 指定的规则，校验配置间的引用并计算 `config_digest`。随后创建 `ledger.sqlite`，把该批次所用的规则复制到 `config_snapshot/`。
 2. `ingest.py` 识别 Excel、CSV 和粘贴文本中的轨道及表头，归一化姓名、单位和企业名，处理重复、缺字段、同名待澄清及不支持的行。导入回执记录有效行、重复行、待澄清行和抽样结果。
-3. 合并各输入后统一应用批次抽样。当前默认超过 100 个对象时首查 20 个，并预留低公开度名额。有效对象保留在 `entities` 中，进入首查计划的对象才生成待执行的初始机会。
+3. 合并各输入后统一应用批次抽样。`batch.large_batch_threshold` 当前为 150 个对象，超过时首查 20 个，并预留低公开度名额。有效对象保留在 `entities` 中，进入首查计划的对象才生成待执行的初始机会。
 4. `run`、续跑和 `report` 重开已有批次时，优先读取它自己的配置快照并校验摘要。修改项目根目录的规则后，用新建批次运行相应口径。
 
 初始机会通常记录已知执行单元，其实验环节、项目和采购窗口待定位。在线研究中，符合对应来源和归属条件的执行基地、专项预算项目及具体采购标包可以形成子机会。子机会带父机会、来源原件、采购人或项目编号，并可进入同批调度。 [导入流程](ingest.py#L1129) · [初始机会](ingest.py#L1016) · [规则快照](app.py#L383) · [子机会发现](runtime/runner.py#L1286)
@@ -131,7 +131,7 @@ report → app.generate_reports
 
 `Claim.status` 记录事实的处理结果，`Claim.support` 记录支持、反证或背景性质。**已接纳事实仍按用途使用**。它可以是身份或营收资格依据、窗口事件、背景资料，或符合七维锚点要求的评分证据。 [事实校验](evidence/verifier.py#L945) · [冲突检测](evidence/verifier.py#L1286)
 
-[`academic_originals.py`](evidence/academic_originals.py)、[`project_trace.py`](evidence/project_trace.py)、[`procurement.py`](evidence/procurement.py) 和 [`lot_dossier.py`](evidence/lot_dossier.py) 分别处理高校原件、同项目追证、采购事件和标包文件。Runner 还会提取公开资助、共享设备登记和招采附件事实。通过统一核验后，观察、文档索引、事实与检查点一起提交到 SQLite，正文保存到批次的 `documents/`。 [`gap.py`](evidence/gap.py) 根据冲突、缺维度、置信不足、资格和窗口待核生成缺口，附建议检索卡，供后续轮次使用。 [候选事实汇合](runtime/runner.py#L2052) · [落账事务](store.py#L486) · [生成缺口](evidence/gap.py#L214)
+[`academic_originals.py`](evidence/academic_originals.py)、[`project_trace.py`](evidence/project_trace.py)、[`procurement.py`](evidence/procurement.py) 和 [`lot_dossier.py`](evidence/lot_dossier.py) 分别处理高校原件、同项目追证、采购事件和标包文件。Runner 还会提取公开资助、共享设备登记和招采附件事实。通过统一核验后，观察、文档索引、事实与检查点一起提交到 SQLite，正文保存到批次的 `documents/`。 [`gap.py`](evidence/gap.py) 根据冲突、缺维度、资格和窗口待核生成缺口，附建议检索卡，供后续轮次使用。 [候选事实汇合](runtime/runner.py#L2052) · [落账事务](store.py#L486) · [生成缺口](evidence/gap.py#L214)
 
 ## 7. 机会窗口与 `decision/` 的评分、分档
 
@@ -140,9 +140,8 @@ report → app.generate_reports
 | 模块 | 职责 |
 | --- | --- |
 | [`scoring.py`](decision/scoring.py) | 对同一机会的已核证据逐维寻找最高成立锚点，保存支撑证据 ID 并计算加权结果。缺证维度留空，0 分要求相应反证。七维齐全才生成正式总分。 |
-| [`confidence.py`](decision/confidence.py) | 根据实际支撑维度的证据计算置信，检查来源独立性、时间窗、读取层级和冲突。 |
 | [`device.py`](decision/device.py) | 核对集成相关事实，包括设备表版本与行号、双方接口依据及必要的联合验证。 |
-| [`tiers.py`](decision/tiers.py) | 依据正式分数、资格、证据置信、机会窗口和硬门槛决定优先、待验证或排除，随后按轨道和档位排序。正式名次只分配给有正式总分的记录。 |
+| [`tiers.py`](decision/tiers.py) | 依据正式分数、资格、机会窗口和轨道门槛决定优先、待验证或排除，随后按轨道和档位排序。正式名次只分配给有正式总分的记录。 |
 
 维度贡献按 `权重 × 维度分 ÷ 5` 计算。缺维时，下限是所有已成立维度的贡献之和，上限为下限加全部缺项权重，覆盖率为 `1 − (上限 − 下限) ÷ 100`。因此覆盖率反映的是**有评分锚点的维度权重**，已接纳事实的数量另行记录。 [评分汇总](decision/scoring.py#L588) · [优先与排除门槛](decision/tiers.py#L143)
 

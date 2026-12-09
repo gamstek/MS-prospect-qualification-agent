@@ -23,9 +23,10 @@ from __future__ import annotations
 import os
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
+from ..runtime.scheduling import Scheduling
 from .base import (
     ALLOWED_ACTIONS,
     PAPER_CONNECTOR_TYPES,
@@ -50,6 +51,7 @@ from .base import (
     dedupe_items,
     fingerprint_text,
     make_result,
+    scheduled_transport,
     source_family_for,
     urllib_transport,
 )
@@ -176,7 +178,8 @@ def build_registry(config, policy, store, *, offline_only: bool = False,
                    mcp_enabled: bool = True,
                    paper_mcp_sources: Sequence[str] = (),
                    sleep=time.sleep,
-                   extra_connectors: Mapping[str, Any] | None = None, paper_archive=None) -> ToolRegistry:
+                   extra_connectors: Mapping[str, Any] | None = None, paper_archive=None,
+                   scheduling: Scheduling | None = None) -> ToolRegistry:
     """装配本批默认连接器并返回 :class:`ToolRegistry`。
 
     * ``offline_only=True``：检索全部路由到 offline 连接器（fixtures 回放），
@@ -189,15 +192,18 @@ def build_registry(config, policy, store, *, offline_only: bool = False,
     """
     grouped = _sources_by_connector(config)
     connectors: dict[str, Any] = {}
-    live_transport = _offline_guard_transport if (offline_only and transport is None) \
-        else transport
+    if offline_only:
+        live_transport = transport or _offline_guard_transport
+    else:
+        live_transport = scheduled_transport(transport or urllib_transport)
 
     offline_sources = tuple(grouped.get("offline", ()))
     connectors["offline"] = OfflineConnector(
         fixture_root=fixture_root, source_ids=offline_sources)
 
     reader = DocumentReader(policy, offline_only=offline_only,
-                            fixture_root=fixture_root, transport=transport)
+                            fixture_root=fixture_root,
+                            transport=transport if offline_only else live_transport)
     connectors["read_document"] = DocumentReaderConnector(reader)
 
     connectors["openalex"] = OpenAlexConnector(
@@ -293,7 +299,7 @@ def build_registry(config, policy, store, *, offline_only: bool = False,
     if extra_connectors:
         for key, connector in extra_connectors.items():
             connectors[str(key)] = connector
-    registry = ToolRegistry(config, policy, store, connectors,
+    registry = ToolRegistry(config, policy, store, connectors, scheduling=scheduling,
                             offline_only=offline_only, sleep=sleep, paper_archive=paper_archive)
     if paper_mcp_sources and not offline_only:
         for source_id in paper_mcp_sources:

@@ -1,9 +1,10 @@
 import importlib.util
+from datetime import datetime
 from pathlib import Path
 import tempfile
 import unittest
 
-from mca_harness.chainlit_conversation_index import load_conversation_index
+from mca_harness.chainlit_conversation_index import SavedFollowup, load_conversation_index
 from mca_harness.domain import Entity, Opportunity, Run, RunStatus, Track
 from mca_harness.errors import InputError
 from mca_harness.store import Store
@@ -76,6 +77,24 @@ class ConversationIndexTests(unittest.TestCase):
         reports.mkdir()
         (reports / "summary.md").write_text("# 迟到的评估", encoding="utf-8")
         self.assertEqual(load_conversation_index(self.root, ["only-report"]).resolve("李四").run_id, "only-report")
+
+    def test_natural_question_uses_an_explicit_name_or_recent_subject(self):
+        self.make_assessment("person-a", "王明", unit="甲大学")
+        self.make_assessment("person-b", "王明", unit="乙大学")
+        index = load_conversation_index(self.root, ["person-a", "person-b"])
+        self.assertEqual(index.resolve_question("王明（甲大学）为什么共建？", None).run_id, "person-a")
+        with self.assertRaisesRegex(InputError, "需要指定对象"):
+            index.resolve_question("王明为什么共建？", None)
+        with self.assertRaisesRegex(InputError, "需要指定对象"):
+            index.resolve_question("那项目预算呢？", None)
+        previous = SavedFollowup("person-b", "王明（乙大学）的项目？", "之前的说明",
+                                 datetime.fromisoformat("2026-12-02T12:00:00+08:00"))
+        self.assertEqual(index.resolve_question("那项目预算呢？", previous).run_id, "person-b")
+        self.assertIsNone(index.resolve_question("什么是项目预算？", previous))
+        self.make_assessment("new-c", "林青", created="2026-12-03T10:00:00+08:00")
+        updated = load_conversation_index(self.root, ["person-a", "person-b", "new-c"])
+        with self.assertRaisesRegex(InputError, "需要指定对象"):
+            updated.resolve_question("那项目预算呢？", previous)
 
 
 @unittest.skipUnless(importlib.util.find_spec("chainlit"), "requires the Chainlit environment")

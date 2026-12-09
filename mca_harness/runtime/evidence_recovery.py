@@ -8,10 +8,13 @@ from urllib.parse import urlsplit
 
 from .. import util
 from ..academic_papers import paper_task_priority, paper_task_signals
-from ..domain import AccessLevel, DocType, DocumentVersion, QueryTask, ToolObservation, Track
+from ..config import Policy
+from ..domain import AccessLevel, Claim, ClaimStatus, Dimension, DocType, DocumentVersion, QueryTask, RC, Support, TaskStatus, ToolObservation, Track
 from ..tools.connectors.open_paper_methods import normal_doi
 from ..tools.connectors.publisher_papers import arxiv_id_for_doi, publisher_route
 from ..tools.reader import pdf_parser_available
+from .academic_seeds import grant_campus_entry_url
+from .retry_policy import certificate_failure
 
 if TYPE_CHECKING:
     from ..tools.paper_archive import HistoricalPaper
@@ -20,13 +23,98 @@ if TYPE_CHECKING:
 PAPER_EXECUTION_FOCUS = (
     "按同一篇论文核对实体样品的制备和实际表征，再把作者贡献中的姓名或缩写对应到署名和单位。"
     "定位谁亲自实施、是否委托、设备或检测平台如何参与，以及有无同一项目或样品的上机、送样、校准或数据交接记录。"
-    "只有机构名、设备目录、署名或计算结果时，明确写出仍缺的执行证据。"
+    "同时保留致谢中的资助号。只看到署名、设备目录或计算结果时，明确写出仍缺的执行证据。"
 )
+
+_READABLE_ORIGINALS = {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT, AccessLevel.MANUAL_TRANSCRIPTION}
+
+
+def original_url_key(url: str, policy: Policy) -> str:
+    """Merge aliases of a known campus page without conflating paths or query IDs."""
+    if not url or not (campus := grant_campus_entry_url(url, policy)):
+        return url
+    parts = urlsplit(campus)
+    return parts._replace(netloc=(parts.hostname or "").removeprefix("www."),
+                          path=parts.path.rstrip("/")).geturl()
+
+
+def covered_read_urls(observations: Sequence[ToolObservation], tasks: Sequence[QueryTask],
+                      documents: Mapping[str, DocumentVersion], policy: Policy) -> set[str]:
+    """Do not re-fetch a committed original or a pending read for the same opportunity."""
+    read_tasks = {task.task_id: task for task in tasks if task.tool == "read_document"}
+    urls = {str(task.params.get("url") or "") for task in read_tasks.values()
+            if task.status in {TaskStatus.QUEUED, TaskStatus.RUNNING}}
+    for observation in observations:
+        if not observation.status.usable:
+            continue
+        originals = [doc for doc_id in observation.document_ids if (doc := documents.get(doc_id)) is not None
+                     and doc.access_level in _READABLE_ORIGINALS]
+        if originals:
+            urls.update(doc.url for doc in originals)
+            if task := read_tasks.get(observation.task_id):
+                urls.add(str(task.params.get("url") or ""))
+    return {original_url_key(url, policy) for url in urls if url}
+
+
+def certificate_failed_originals(observations: Sequence[ToolObservation], tasks: Sequence[QueryTask],
+                                 policy: Policy) -> set[str]:
+    """Recognize aliases of an academic URL whose certificate could not be verified."""
+    failed = {observation.task_id for observation in observations if not observation.document_ids
+              and certificate_failure(str(observation.stop_reason or ""), str(observation.error or ""))}
+    return {original_url_key(url, policy) for task in tasks if task.tool == "read_document" and task.task_id in failed
+            and (url := str(task.params.get("url") or "")) and grant_campus_entry_url(url, policy)}
+
+
+def prior_original_reads(observations: Sequence[ToolObservation], tasks: Sequence[QueryTask],
+                         documents: Mapping[str, DocumentVersion], claims: Sequence[Claim],
+                         policy: Policy) -> tuple[dict, ...]:
+    """Recover document access and evidence outcomes from all rounds of this opportunity."""
+    states = {}
+    by_task = {task.task_id: task for task in tasks}
+    fact_keys: dict[str, set[str]] = {}
+    for claim in claims:
+        if claim.status is ClaimStatus.ACCEPTED and claim.support is Support.SUPPORT:
+            fact_keys.setdefault(claim.document_id, set()).add(claim.judgment_key)
+    for obs in observations:
+        task = by_task.get(obs.task_id)
+        url = str(task.params.get("url") or "") if task else str(obs.actual_params.get("url") or "")
+        found = [doc for doc_id in obs.document_ids if (doc := documents.get(doc_id)) is not None]
+        if not found and obs.tool == "read_document" and url:
+            key = original_url_key(url, policy)
+            states.setdefault(key, (-1, {"url": key, "status": "failed", "outcome": obs.status.value}))
+        for doc in found:
+            key = original_url_key(doc.url, policy) or doc.document_id
+            rank = doc.access_level.rank
+            previous = states.get(key)
+            if previous is not None and previous[0] > rank:
+                continue
+            status = ("read" if doc.access_level in _READABLE_ORIGINALS else
+                      "abstract" if doc.access_level is AccessLevel.ABSTRACT else "index_only")
+            origin = by_task.get(task.params.get("search_task_id")) if task else None
+            states[key] = rank, {"url": key, "document_id": doc.document_id, "title": doc.title,
+                                 "status": status, "card_id": (origin or task).card_id if task else "",
+                                 "accepted_keys": sorted(fact_keys.get(doc.document_id, ()))}
+    return tuple(state for _, state in states.values())
 
 
 def paper_recovery_dimensions(priority: int) -> tuple[str, ...]:
     """Target a process gap only when the discovery has a specific experimental signal."""
     return ("direction", "integration") if priority >= 2 else ("direction",)
+
+
+def retained_paper_dois(claims: Sequence[Claim], documents: Mapping[str, DocumentVersion]) -> frozenset[str]:
+    """Prioritize the exact paper already used for a substantive direction candidate."""
+    related = {claim.document_id for claim in claims if claim.status is ClaimStatus.ACCEPTED
+               and claim.judgment_key == "DIR-IDENTITY" and claim.support is Support.SUPPORT}
+    return frozenset(
+        doi for claim in claims
+        if claim.dimension is Dimension.DIRECTION and claim.support is Support.SUPPORT
+        and ((claim.status is ClaimStatus.ACCEPTED and (claim.validated_anchor or 0) >= 2)
+             or (claim.document_id in related and claim.judgment_key == "DIR-MATERIAL-TASK"
+                 and claim.reason_code == RC.R_ANCHOR_UNSUPPORTED))
+        and (document := documents.get(claim.document_id)) is not None and document.doc_type is DocType.PAPER
+        and (doi := normal_doi((document.identifiers or {}).get("doi") or document.url))
+    )
 
 
 @dataclass(frozen=True)
@@ -40,13 +128,14 @@ class OriginalRecovery:
     goal: str
     requests: int
     read_params: dict
+    matched_paper_index: bool = False
 
 
 def original_recoveries(
     observations: Sequence[ToolObservation], tasks: Sequence[QueryTask],
     documents: Mapping[str, DocumentVersion], *, cutoff: str, track: Track,
     domain_allowed: Callable[[str], bool], enabled_sources: set[str],
-    historical: Sequence[HistoricalPaper] = (),
+    historical: Sequence[HistoricalPaper] = (), focused_dois: frozenset[str] = frozenset(),
 ) -> list[OriginalRecovery]:
     reads = {util.url_key(task.params.get("url", "")) for task in tasks
              if task.tool == "read_document" and task.params.get("evidence_followup")}
@@ -110,7 +199,7 @@ def original_recoveries(
             reads.add(key)
 
     if track is Track.ACADEMIC and "S39" in enabled_sources:
-        has_task_candidates = any(
+        has_task_candidates = bool(focused_dois) or any(
             (item.identifiers or {}).get("author_affiliation_status") == "matched" and paper_task_priority(item)
             for observation in observations for item in observation.items
             if item.publish_date and item.publish_date <= cutoff)
@@ -130,10 +219,11 @@ def original_recoveries(
             if (original.doi in recovered_dois or original.doi in local_dois or original.doi in attempted_local
                     or not url or not domain_allowed(url)):
                 continue
+            priority = max(original.priority, 4 if original.doi in focused_dois else 0)
             result.append(OriginalRecovery("paper_methods", "Q02", "S39", original.doi, original.origin_item_id,
                 url, "先读取同一 DOI 的已验证历史原件，核对实验分工和平台", 0,
                 {"url": url, "source_id": "S39", "document_ref": original.doi, "historical_paper": True,
-                 "max_chars": 80000, "task_priority": original.priority, "paper_execution_focus": True}))
+                 "max_chars": 80000, "task_priority": priority, "paper_execution_focus": True}))
             local_dois.add(original.doi)
         parent_observations = {obs.task_id: obs for obs in observations}
         for observation in reversed(observations):
@@ -155,9 +245,10 @@ def original_recoveries(
             if not origin or not url or key in exact_reads or key in readable or not domain_allowed(url):
                 continue
             result.append(OriginalRecovery("paper_methods", "Q02", "S39", doi, origin.item_id, url,
-                "全文入口未读到原件，从出版方按相同 DOI 回查方法、分工及致谢", 2,
+                "全文入口未读到原件，从出版方按相同 DOI 回查方法、分工及致谢", 3 if doi.startswith("10.1016/") else 2,
                 {"url": url, "source_id": "S39", "document_ref": doi, "max_chars": 80000,
-                 "task_priority": paper_task_priority(origin), "alternate_of": task.task_id,
+                 "task_priority": max(paper_task_priority(origin), 4 if doi in focused_dois else 0),
+                 "alternate_of": task.task_id,
                  "paper_execution_focus": True}))
             exact_reads.add(key)
         candidates = []
@@ -175,15 +266,18 @@ def original_recoveries(
                 key = util.url_key(url)
                 if not url or not domain_allowed(url) or key in exact_reads or key in readable:
                     continue
-                priority = paper_task_priority(item)
-                if not arxiv_id_for_doi(doi) and not paper_task_signals(item):
+                focused = doi in focused_dois
+                priority = max(paper_task_priority(item), 4 if focused else 0)
+                if not focused and not arxiv_id_for_doi(doi) and not paper_task_signals(item):
                     continue
                 if not priority and has_task_candidates:
                     continue
                 candidates.append((priority, OriginalRecovery("paper_methods", "Q02", "S39", doi, item.item_id, url,
-                    "按已核作者和单位的 DOI 回读制样、实际表征、作者分工和测试平台", 2,
+                    "按已核作者和单位的 DOI 回读制样、表征、作者分工和致谢", 3 if doi.startswith("10.1016/") else 2,
                     {"url": url, "source_id": "S39", "document_ref": doi, "max_chars": 80000,
-                     "task_priority": priority, "paper_execution_focus": True})))
+                     "task_priority": priority, "paper_execution_focus": True,
+                     **({"focus_observation_id": observation.observation_id} if focused else {})},
+                    matched_paper_index=True)))
                 exact_reads.add(key)
         for priority, candidate in sorted(candidates, key=lambda pair: -pair[0]):
             if priority or not generic_read:

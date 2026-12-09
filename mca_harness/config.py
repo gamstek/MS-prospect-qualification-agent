@@ -224,18 +224,6 @@ class Thresholds:
         return int(self.get("time_windows.project_months", 60))
 
     @property
-    def confidence_window_months(self) -> int:
-        return int(self.get("time_windows.confidence_months", 36))
-
-    @property
-    def high_min_sources(self) -> int:
-        return int(self.get("confidence.high_min_independent_sources", 2))
-
-    @property
-    def medium_min_sources(self) -> int:
-        return int(self.get("confidence.medium_min_independent_sources", 1))
-
-    @property
     def large_batch_threshold(self) -> int:
         return int(self.get("batch.large_batch_threshold", 100))
 
@@ -707,6 +695,9 @@ def _validate_cross_references(config: Config) -> None:
         for card_id in scenario.cards:
             _require(card_id in config.cards, f"{scenario.scenario_id} references unknown card {card_id}")
     # thresholds / policy
+    from .runtime.scheduling import Scheduling
+
+    Scheduling.load(config.thresholds.get("scheduling"))
     for track in (t.value for t in Track):
         pass
     _require(config.thresholds.priority_min > config.thresholds.verify_min,

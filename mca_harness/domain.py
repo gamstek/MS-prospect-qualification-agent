@@ -90,20 +90,6 @@ DIMENSIONS: tuple[Dimension, ...] = (
 DIMENSION_ORDER: dict[str, int] = {d.value: i for i, d in enumerate(DIMENSIONS)}
 
 
-class Confidence(_LabeledEnum):
-    HIGH = "high"
-    MEDIUM = "medium"
-    LOW = "low"
-
-    @property
-    def value_cn(self) -> str:
-        return {"high": "高", "medium": "中", "low": "低"}[self.value]
-
-    @property
-    def rank(self) -> int:
-        return {"high": 3, "medium": 2, "low": 1}[self.value]
-
-
 class Tier(_LabeledEnum):
     PRIORITY = "priority"
     VERIFY = "verify"
@@ -549,6 +535,7 @@ REASON_LABELS: dict[str, str] = {
     RC.P_RETENTION_REQUIRED: "存在超过留存期的文档，需要归档或删除",
     "N_ANCHOR_CLAMPED": "提议锚点已按事实类别钳制",
     "N_WINDOW_UNMATCHED_SCOPE": "同机构其他标包的采购事件，仅作背景，不关闭本机会",
+    "N_UNDATED_EVIDENCE": "原件未标公开日，保留可核事实",
 }
 
 
@@ -978,7 +965,6 @@ class Claim:
     claim_scope: str = "unit"
     applicable_unit: str = ""
     fact_class: str = ""
-    confidence: Confidence = Confidence.LOW
     status: ClaimStatus = ClaimStatus.PROPOSED
     reason_code: str = ""
     reasons: tuple[str, ...] = ()
@@ -993,6 +979,7 @@ class Claim:
     verified_at: str = ""
     supersedes: str | None = None
     additional_citations: tuple[CitationExcerpt, ...] = ()
+    review_card_id: str = ""
 
     @property
     def citations(self) -> tuple[CitationExcerpt, ...]:
@@ -1002,8 +989,9 @@ class Claim:
         d = _dump(self)
         d["dimension"] = self.dimension.value
         d["support"] = self.support.value
-        d["confidence"] = self.confidence.value
         d["status"] = self.status.value
+        if not self.review_card_id:
+            d.pop("review_card_id")
         return d
 
     @classmethod
@@ -1011,7 +999,7 @@ class Claim:
         data = dict(d)
         data["dimension"] = _get_enum(Dimension, data.get("dimension"))
         data["support"] = _get_enum(Support, data.get("support", "support"))
-        data["confidence"] = _get_enum(Confidence, data.get("confidence", "low"))
+        data.pop("confidence", None)  # Historical ledgers still carry this field.
         data["status"] = _get_enum(ClaimStatus, data.get("status", "proposed"))
         data["reasons"] = tuple(_as_list(data.get("reasons")))
         data["additional_citations"] = _read_additional_citations(data)
@@ -1055,7 +1043,6 @@ class DimensionScore:
     anchor: int | None = None
     claim_ids: tuple[str, ...] = ()
     fact_classes: tuple[str, ...] = ()
-    confidence: Confidence | None = None
     notes: tuple[str, ...] = ()
     required_module_levels: dict[str, int | None] = field(default_factory=dict)
 
@@ -1064,14 +1051,13 @@ class DimensionScore:
         if not self.required_module_levels:
             d.pop("required_module_levels")
         d["dimension"] = self.dimension.value
-        d["confidence"] = self.confidence.value if self.confidence else None
         return d
 
     @classmethod
     def from_dict(cls, d: Mapping[str, Any]) -> "DimensionScore":
         data = dict(d)
         data["dimension"] = _get_enum(Dimension, data.get("dimension"))
-        data["confidence"] = _get_enum(Confidence, data.get("confidence"))
+        data.pop("confidence", None)
         data["claim_ids"] = tuple(_as_list(data.get("claim_ids")))
         data["fact_classes"] = tuple(_as_list(data.get("fact_classes")))
         data["notes"] = tuple(_as_list(data.get("notes")))
@@ -1145,7 +1131,6 @@ class OpportunityScore:
     l: float | None = None          # lower bound when dimensions are missing
     u: float | None = None          # upper bound
     coverage: float | None = None   # proven weight share (0..1)
-    confidence: Confidence | None = None
     complete: bool = False
     tier: Tier | None = None
     rank: int | None = None
@@ -1168,7 +1153,6 @@ class OpportunityScore:
             "track": self.track.value,
             "dimensions": {k: v.to_dict() for k, v in self.dimensions.items()},
             "s": self.s, "l": self.l, "u": self.u, "coverage": self.coverage,
-            "confidence": self.confidence.value if self.confidence else None,
             "complete": self.complete,
             "tier": self.tier.value if self.tier else None,
             "rank": self.rank,
@@ -1192,7 +1176,9 @@ class OpportunityScore:
         data = dict(d)
         data["track"] = _get_enum(Track, data.get("track"))
         data["tier"] = _get_enum(Tier, data.get("tier"))
-        data["confidence"] = _get_enum(Confidence, data.get("confidence"))
+        data.pop("confidence", None)
+        data["ordering"] = dict(data.get("ordering") or {})
+        data["ordering"].pop("confidence_rank", None)
         data["dimensions"] = {k: DimensionScore.from_dict(v) for k, v in (data.get("dimensions") or {}).items()}
         data["reasons"] = tuple(_as_list(data.get("reasons")))
         data["risk"] = tuple(_as_list(data.get("risk")))

@@ -4,23 +4,397 @@ import json
 import unittest
 from dataclasses import replace
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
-from mca_harness.academic_papers import paper_task_material, paper_task_priority
+from mca_harness import app
+from mca_harness.academic_papers import PAPER_NEED_LEAD, paper_task_material, paper_task_priority
 from mca_harness.decision.workflow import academic_construction_background, academic_schoolwide_call
-from mca_harness.domain import AccessLevel, CitationExcerpt, Confidence, DocType, ObservationItem, ObsStatus, QueryTask, TaskStatus, ToolObservation, Track
+from mca_harness.domain import (AccessLevel, ActionName, ActionProposal, CitationExcerpt, Dimension, DocType, Gap,
+                                ObservationItem, ObsStatus, QueryTask, TaskStatus, ToolObservation, Track)
 from mca_harness.errors import PolicyDenied
 from mca_harness.experiment_review import experiment_review, find_experiment_focus, probe_item_state
+from mca_harness.reporting.narrative import _ReportWriter
 from mca_harness.reporting.report import _paper_manual_review_section
-from mca_harness.runtime.academic_seeds import academic_funding_programs
+from mca_harness.runtime.academic_seeds import academic_funding_programs, unrelated_faculty_candidate
+from mca_harness.runtime.context import build_planning_context
+from mca_harness.runtime.context_budget import pack_planning_context
 from mca_harness.runtime.evidence_recovery import original_recoveries, paper_recovery_dimensions
+from mca_harness.runtime.planner import LlmConfig
+from mca_harness.runtime.react import ReActPlanner
+from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.runtime.stop_rules import academic_progress, academic_progress_delta
 from mca_harness.tools.base import ConnectorContext, HttpResponse, ReadRequest, SearchRequest
 from mca_harness.tools.connectors.academic_portal import faculty_candidate_campus
 from mca_harness.tools.connectors.institution_directory import InstitutionDirectoryConnector
 from mca_harness.tools.connectors.lab_operations import LabOperationsConnector
+from mca_harness.tools.connectors.openalex import OpenAlexConnector
 from mca_harness.tools.connectors.publisher_papers import publisher_route, read_publisher_paper
 from mca_harness.tools.registry import ToolRegistry
+from tests.test_acceptance import AcceptanceBase
+from tests.test_report_narrative import _reply
 from tests.test_scoring import CFG, make_doc, make_entity, make_opp
+
+
+class AcademicPaperQueueTests(AcceptanceBase):
+    def _record_index(self, opportunity, items):
+        task = QueryTask("QT-index", self.run.run_id, opportunity.opportunity_id, "Q02", "作者论文",
+                         "search_papers", ("S03",), idempotency_key="index", status=TaskStatus.DONE)
+        self.ledger.add_task(task)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-index", self.run.run_id, opportunity.opportunity_id, task.task_id,
+            task.tool, items=items, request_count=0))
+
+    def _case(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        self.ledger.save_gaps([Gap("G-method", self.run.run_id, opportunity.opportunity_id,
+                                   "G_ACADEMIC_ASSOCIATION", "核实制样和表征执行方",
+                                   Dimension.DIRECTION, suggested_cards=("Q03",))])
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=SimpleNamespace())
+        return entity, opportunity, runner
+
+    @staticmethod
+    def _hit(key, rank, *, affiliation="matched", date="2025-02-01"):
+        return ObservationItem(
+            key, f"Preparation and optical characterization of thin films {key}",
+            url=f"https://doi.org/10.1021/{key}", source_id="S03", doc_type=DocType.PAPER,
+            rank=rank, publish_date=date,
+            snippet="Samples were prepared by sputtering and characterized using X-ray diffraction.",
+            identifiers={"doi": f"10.1021/{key}", "author_affiliation_status": affiliation})
+
+    def test_retained_papers_supply_a_different_exact_followup_after_a_miss(self):
+        entity, opportunity, runner = self._case()
+        self._record_index(opportunity, (
+            self._hit("unmatched", 1, affiliation="unverified"), self._hit("a", 2),
+            self._hit("b", 3), self._hit("c", 4)))
+
+        first, = runner._followup_search_tasks((), self.run, opportunity, entity, now=self.run.created_at)
+        self.assertEqual((first.card_id, first.sources, first.params["query"]),
+                         ("Q02", ("S39",), "10.1021/a"))
+        first.status = TaskStatus.DONE
+        self.ledger.update_task(first)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-empty", self.run.run_id, opportunity.opportunity_id, first.task_id, first.tool,
+            status=ObsStatus.EMPTY, stop_reason="OPEN_PAPER_NOT_FOUND"))
+
+        second, = runner._followup_search_tasks((), self.run, opportunity, entity, now=self.run.created_at)
+        self.assertEqual(second.params["query"], "10.1021/b")
+        self.assertEqual(runner._followup_search_tasks((), self.run, opportunity, entity,
+                                                       now=self.run.created_at), [])
+
+    def test_scope_and_method_original_are_checked_before_scheduling(self):
+        _, opportunity, runner = self._case()
+        _, unrelated = self.add_entity(name="另一个对象", unit="西川大学")
+        self._record_index(opportunity, (self._hit("old", 1, date="2020-01-01"), self._hit("read", 2)))
+        document = self.add_document(text="The samples were characterized by scanning electron microscopy.",
+                                     url="https://doi.org/10.1021/read", access_level=AccessLevel.ARTICLE_TEXT)
+        task = QueryTask("QT-original", self.run.run_id, opportunity.opportunity_id, "READ", "方法原件",
+                         "read_document", ("S39",), idempotency_key="original", status=TaskStatus.DONE)
+        self.ledger.add_task(task)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-original", self.run.run_id, opportunity.opportunity_id, task.task_id, task.tool,
+            document_ids=(document.document_id,)))
+        self.assertIsNone(runner._queue_open_paper_methods(self.run, unrelated, now=self.run.created_at))
+        self.assertIsNone(runner._queue_open_paper_methods(self.run, opportunity, now=self.run.created_at))
+
+
+class AcademicFundingProgramTests(AcceptanceBase):
+    def test_undated_official_profile_prefers_explicit_award_year_for_followup(self) -> None:
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        award = "(1) 2021年国家自然科学基金杰出青年科学基金获得者;"
+        original = "\n".join((
+            "林华",
+            "职称：研究员",
+            "专家类别：博导、国家杰出青年科学基金获得者",
+            "科研项目",
+            award,
+            "来访学者赵宁：2025年国家杰出青年科学基金获得者",
+        ))
+        profile = self.add_document(
+            text=original, title="林华 -- 东川大学", publisher="东川大学",
+            source_id="S29", doc_type=DocType.NEWS, publish_date=None,
+            access_level=AccessLevel.ARTICLE_TEXT, url="https://www.east.edu.cn/faculty/lin",
+        )
+        observed_profile = ToolObservation(
+            "TO-profile", self.run.run_id, opportunity.opportunity_id, "QT-profile",
+            "read_document", document_ids=(profile.document_id,),
+        )
+        self.ledger.record_observation(observed_profile)
+        registry = ToolRegistry(self.config, self.config.policy, self.ledger, {})
+        self.addCleanup(registry.close)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry)
+
+        route, = (
+            item for item in runner._evidence_followup_specs(
+                self.run, opportunity, entity, [observed_profile]
+            )
+            if item[4]["kind"] == "named_funding_program"
+        )
+        card, source, goal, query_text, proof, _ = route
+        self.assertEqual((card, source), ("Q05", "S29"))
+        self.assertEqual(proof["identifier"], "杰出青年科学基金")
+        self.assertEqual(proof["award_year"], "2021")
+        self.assertEqual(proof["quotes"], [award])
+        self.assertEqual(proof["lines"], [5])
+        query = QueryTask(
+            "QT-award", self.run.run_id, opportunity.opportunity_id, card, goal, "search_records",
+            (source,), {"query": query_text, "evidence_followup": proof}, idempotency_key="award",
+        )
+        request = registry._plan_search(query, opportunity, entity).request
+        self.assertEqual(request.query, '"林华" "东川大学" "杰出青年科学基金" 项目 2021 资助名单 获批')
+        altered_proof = {**proof, "award_year": "2025"}
+        altered_query = replace(query, params={**query.params, "evidence_followup": altered_proof})
+        with self.assertRaises(PolicyDenied):
+            registry._plan_search(altered_query, opportunity, entity)
+
+        self.ledger.add_task(query)
+        url = "https://east.edu.cn/news/award"
+        self.ledger.record_observation(ToolObservation(
+            "TO-award", self.run.run_id, opportunity.opportunity_id, query.task_id, query.tool,
+            items=(ObservationItem(
+                "I-award", "东川大学杰出青年科学基金获批公告", url, source_id=source,
+                identifiers={"funding_program": proof["identifier"]},
+            ),),
+        ))
+        scope = registry._academic_evidence_read_scope(
+            query, query.task_id, url, opportunity, entity,
+        )
+        self.assertEqual((scope["program"], scope["origin_document_id"], scope["person"]),
+                         ("杰出青年科学基金", profile.document_id, "林华"))
+
+    def test_same_name_profile_from_a_different_unit_does_not_seed_funding(self) -> None:
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        original = "林华\n职称：研究员\n2021年国家杰出青年科学基金获得者。"
+        profile = self.add_document(
+            text=original, title="林华 -- 西川大学", publisher="西川大学",
+            source_id="S29", doc_type=DocType.NEWS, publish_date=None,
+            access_level=AccessLevel.ARTICLE_TEXT, url="https://www.west.edu.cn/faculty/lin",
+        )
+
+        self.assertEqual(academic_funding_programs(
+            profile, original, entity=entity, opportunity=opportunity,
+            config=self.config, cutoff=self.run.cutoff_date,
+        ), ())
+
+
+class AcademicPaperNeedTests(AcceptanceBase):
+    def test_topic_abstract_becomes_a_scoped_followup_lead_with_no_authorship_match(self):
+        topic = "oxide thin films"
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学", attrs={"main_direction": topic})
+        self.ledger.save_gaps([Gap("G-paper-flow", self.run.run_id, opportunity.opportunity_id,
+                                   "G_FIXTURE", "核实制样交接", Dimension.DIRECTION, suggested_cards=("Q03",))])
+        self.ledger.add_task(QueryTask(
+            "QT-material-done", self.run.run_id, opportunity.opportunity_id, "Q02", "作者论文已查",
+            "search_papers", ("S03",), {"academic_discovery": {"kind": "material", "identifier": topic}},
+            status=TaskStatus.DONE, idempotency_key="material-done"))
+        title = "Parallel screening of oxide thin films"
+        abstract = "Parallel annealing of oxide thin films creates repeated sample transfer steps."
+        work = {
+            "id": "https://openalex.org/W81", "doi": "https://doi.org/10.1234/oxide",
+            "display_name": title, "publication_date": "2025-02-01", "type": "article",
+            "abstract_inverted_index": {word: [i] for i, word in enumerate(abstract.split())},
+            "authorships": [{"author": {"display_name": "Other Author"},
+                             "institutions": [{"display_name": "Other University"}]}],
+        }
+        calls = []
+
+        def transport(request):
+            calls.append(parse_qs(urlsplit(request.url).query))
+            return HttpResponse(url=request.url, status=200, body=json.dumps({"results": [work]}).encode())
+
+        connector = OpenAlexConnector(transport=transport)
+        registry = ToolRegistry(self.config, self.config.policy, self.ledger, {"openalex": connector})
+        planner = ReActPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "fixture"))
+        self.addCleanup(registry.close)
+        self.addCleanup(planner.close)
+        next_check = "是否有同类退火批次及样品交接记录"
+
+        def model(system, user):
+            planner._model_call_hook()
+            payload = json.loads(user)
+            document, = payload["documents"]
+            self.assertIn("Q03", payload["paper_questions"])
+            lead = {"document_id": document["document_id"], "quote": abstract, "value": "sample transfer",
+                    "signal": "可调查薄膜样品的批量转运是否有自动化切口", "verify_next": next_check,
+                    "q_card": "Q03"}
+            return {"need_leads": [lead, {**lead, "quote": title, "value": "screening"}],
+                    "claims": [{"document_id": document["document_id"], "judgment_key": "DIR-MENTION",
+                                "fact": "林华团队实施了这篇论文的实验。", "quote": abstract}]}
+
+        planner._chat = model
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry, planner=planner)
+        runner._install_model_budget_hook(self.run.run_id, opportunity.opportunity_id)
+        self.assertTrue(runner._run_academic_discovery(self.run, opportunity, entity, 0,
+                                                      now=self.run.created_at, errors=[]))
+        self.assertFalse(runner._run_academic_discovery(self.run, opportunity, entity, 1,
+                                                       now=self.run.created_at, errors=[]))
+        query, = calls
+        self.assertEqual(query["search"], [topic])
+        self.assertEqual(query["filter"], [f"to_publication_date:{self.run.cutoff_date}"])
+        self.assertEqual(self.ledger.budget_used(self.run.run_id, opportunity.opportunity_id)["requests"], 1)
+
+        observation, = self.ledger.list_observations(self.run.run_id, opportunity.opportunity_id)
+        lead, = observation.article_reading["leads"]
+        self.assertEqual((lead["kind"], lead["quote"], lead["verify_next"]), (PAPER_NEED_LEAD, abstract, next_check))
+        self.assertEqual(lead["q_card"], "Q03")
+        self.assertIn(next_check, observation.article_reading["decision_summary"])
+        self.assertTrue(any(ref.endswith("摘要") for ref in observation.article_reading["section_refs"]))
+        route, = [option for option in runner._evidence_followup_specs(self.run, opportunity, entity, [observation])
+                  if option[4]["kind"] == "paper_gap_lead"]
+        self.assertEqual(route[:3], ("Q03", "S29", next_check))
+        self.assertIn('"林华" "东川大学" "sample transfer"', route[3])
+        self.assertEqual(route[4]["quotes"], [abstract])
+        score, claims, documents = self.evaluate(entity, opportunity)
+        self.assertEqual(claims, [])
+        self.assertEqual(score.coverage, 0)
+        self.assertEqual(academic_progress_delta(academic_progress(score, ()),
+                         academic_progress(score, [observation]))["relevant_new_leads"], 1)
+        context = build_planning_context(
+            run=self.run, opportunity=opportunity, entity=entity, stage="gap_check", round_index=1,
+            gaps=[], claims=[], documents=list(documents.values()), observations=[observation],
+            tasks=self.ledger.list_tasks(opportunity.opportunity_id, self.run.run_id), config=self.config,
+            cards_remaining=2, rounds_remaining=2, requests_remaining=50, requests_used=1)
+        self.assertEqual(pack_planning_context(context)["article_leads"][0]["verify_next"], next_check)
+
+        views = app._collect_views(self.ledger, self.run.run_id)
+        writer = _ReportWriter(lambda _, user, **kw: _reply(json.loads(user)), "fixture", 5, max_tokens=3000)
+        report = writer.render(self.run, self.config, views, traceable=set(),
+                               read_document=self.ledger.get_verified_document_text)
+        self.assertIn("文献提示的需求方向（待现场核实）", report)
+        self.assertIn(next_check, report)
+        self.assertIn("https://doi.org/10.1234/oxide", report)
+
+    def test_original_workload_lead_routes_to_a_card_without_becoming_an_owned_fact(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        self.ledger.save_gaps([Gap(
+            "G-workload", self.run.run_id, opportunity.opportunity_id, "G_FIXTURE",
+            "核实批量样品交接", Dimension.PAIN, suggested_cards=("Q28",),
+        )])
+        registry = ToolRegistry(self.config, self.config.policy, self.ledger, {})
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry)
+        paper = make_doc("D-workload", run_id=self.run.run_id, doc_type=DocType.PAPER, source_id="S39",
+                         access_level=AccessLevel.ARTICLE_TEXT)
+        quote = "Each specimen was transferred by hand from the preparation bench to the measurement rack."
+        need = {"kind": PAPER_NEED_LEAD, "document_id": paper.document_id, "quote": quote,
+                "value": "transferred by hand", "q_card": "Q28", "locator": "第 3 页",
+                "signal": "样品交接可能有改造空间", "verify_next": "核本团队样品交接记录"}
+        obs = ToolObservation(
+            "TO-workload", self.run.run_id, opportunity.opportunity_id, "QT-workload", "read_document",
+            document_ids=(paper.document_id,), article_reading={"leads": [need]}, created_at=self.run.created_at,
+        )
+        self.ledger.record_observation(obs, [paper], {paper.document_id: quote})
+        card, source, gap, query, proof, params = next(
+            row for row in runner._evidence_followup_specs(self.run, opportunity, entity, [obs])
+            if row[4]["kind"] == "paper_gap_lead"
+        )
+        self.assertEqual((card, source, proof["locator"]), ("Q28", "S29", "第 3 页"))
+        task = QueryTask("QT-workload-check", self.run.run_id, opportunity.opportunity_id, card,
+                         gap, "search_records", (source,), dict(params, query=query, evidence_followup=proof))
+        check = registry._plan_search(task, opportunity, entity)
+        self.assertTrue(check.request.filters["verified_evidence_followup"])
+        self.assertEqual(self.ledger.list_claims(opportunity.opportunity_id, self.run.run_id), [])
+        forged = replace(task, params=dict(task.params, evidence_followup={**proof, "quotes": ["无原文"]}))
+        with self.assertRaises(PolicyDenied):
+            registry._plan_search(forged, opportunity, entity)
+
+    def test_previously_read_campus_url_is_shared_by_the_planner_and_host(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        url = "https://www.sample.edu.cn/news/methods.htm"
+        duplicate = "http://sample.edu.cn/news/methods.htm"
+        alternative = "https://sample.edu.cn/news/methods.htm?id=2"
+        original = self.add_document(text="公开团队介绍", source_id="S29", url=url, doc_type=DocType.NEWS)
+        run_id, opportunity_id = self.run.run_id, opportunity.opportunity_id
+        done = QueryTask("QT-read-earlier", run_id, opportunity_id, "READ", "读原件", "read_document", ("S29",),
+                         {"url": url}, status=TaskStatus.DONE, idempotency_key="fixture-original")
+        self.ledger.add_task(done)
+        opened = ToolObservation("TO-read-earlier", run_id, opportunity_id, done.task_id, done.tool,
+                                 status=ObsStatus.OK, document_ids=(original.document_id,))
+        filler = [ToolObservation(f"TO-filler-{idx}", run_id, opportunity_id, f"QT-filler-{idx}", "search_records",
+                                  status=ObsStatus.EMPTY) for idx in range(12)]
+        items = tuple(ObservationItem(f"I-{idx}", "林华 东川大学 实验方法", url=link, source_id="S29")
+                      for idx, link in enumerate((duplicate, alternative)))
+        recent = ToolObservation("TO-search", run_id, opportunity_id, "QT-search", "search_records",
+                                 status=ObsStatus.OK, items=items)
+        observations = [opened, *filler, recent]
+        for entry in observations:
+            self.ledger.record_observation(entry)
+        context = build_planning_context(
+            run=self.run, opportunity=opportunity, entity=entity, stage="gap_check", round_index=2,
+            gaps=[], claims=[], documents=[original], observations=observations, tasks=[done], config=self.config,
+            cards_remaining=2, rounds_remaining=2, requests_remaining=30, requests_used=10)
+        packed = pack_planning_context(context)
+        self.assertNotIn(opened.observation_id, str(packed["recent_observations"]))
+        self.assertEqual(packed["original_read_counts"]["read"], 1)
+        self.assertEqual(packed["original_reads"][0]["document_id"], original.document_id)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=SimpleNamespace())
+        read = ActionProposal(ActionName.READ, tool="read_document", params={"url": duplicate, "source_id": "S29"})
+        self.assertIsNone(runner._build_task(read, self.run, opportunity, entity, self.run.created_at))
+        tasks = runner._auto_read_tasks([SimpleNamespace(observation=recent, documents=[])],
+                                        self.run, opportunity, entity, now=self.run.created_at)
+        self.assertEqual([task.params["url"] for task in tasks], [alternative])
+
+    def test_faculty_recovery_skips_certificate_alias_and_unrelated_same_name(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        run_id, oid = self.run.run_id, opportunity.opportunity_id
+        correct = ObservationItem("correct", "林华 · 东川大学材料学院", "https://www.east.edu.cn/profile/1",
+                                  publisher="东川大学材料学院", source_id="S29")
+        older = replace(correct, item_id="same-url", url="http://east.edu.cn/profile/1")
+        wrong = ObservationItem("wrong", "西川大学教师主页 林华 中文主页", "https://faculty.west.edu.cn/linhua",
+                                source_id="S29", snippet="西川大学体育系讲师")
+        linked = replace(wrong, item_id="linked", url="https://news.west.edu.cn/info/team.htm",
+                         snippet="该记录同时明确东川大学林华在两校项目中的分工")
+        new_original = replace(correct, item_id="other-source", url="https://lab.east.edu.cn/groups/1")
+        done = QueryTask("QT-profile", run_id, oid, "READ", "原件", "read_document", ("S29",),
+                         {"url": correct.url}, status=TaskStatus.DONE, idempotency_key="cert-profile")
+        check = ToolObservation("TO-cert", run_id, oid, done.task_id, "read_document", status=ObsStatus.DEGRADED,
+                                error="[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+        latest = ToolObservation("TO-candidates", run_id, oid, "QT-candidates", "search_records",
+                                 items=(wrong, older, new_original, linked))
+        self.ledger.add_task(done)
+        self.ledger.record_observation(check)
+        self.ledger.record_observation(latest)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=SimpleNamespace())
+        tasks = runner._auto_read_tasks([SimpleNamespace(observation=latest, documents=[])],
+                                        self.run, opportunity, entity, now=self.run.created_at)
+        self.assertEqual({task.params["url"] for task in tasks}, {new_original.url, linked.url})
+        proposed = ActionProposal(ActionName.READ, tool="read_document", params={"url": wrong.url, "source_id": "S29"})
+        self.assertIsNone(runner._build_task(proposed, self.run, opportunity, entity, self.run.created_at))
+        dual_role = "林华现任东川大学材料学院教授，兼任西川大学材料科学学院教授。"
+        self.assertFalse(unrelated_faculty_candidate(wrong, entity, self.config, {"east.edu.cn"},
+                                                    identity_excerpts=(dual_role,)))
+
+    def test_blocked_platform_routes_the_paper_method_to_an_official_original(self):
+        entity, opportunity = self.add_entity(name="林华", unit="东川大学")
+        run_id, opportunity_id = self.run.run_id, opportunity.opportunity_id
+        text = "Methods\nThe measurements were carried out using a time-resolved spectrometer."
+        paper = self.add_document(text=text, source_id="S39", title="A thin film measurement",
+                                  doc_type=DocType.PAPER)
+        doi = "10.1234/experimental-method"
+        paper = replace(paper, identifiers={"doi": doi})
+        self.ledger.upsert_document(paper, text)
+        self.ledger.save_gaps([Gap("G-method", run_id, opportunity_id, "G_FIXTURE", "核实执行方",
+                                   Dimension.DIRECTION, suggested_cards=("Q03",))])
+        item = ObservationItem("I-matched", paper.title, source_id="S04", doc_type="paper",
+                               identifiers={"author_affiliation_status": "matched", "doi": doi})
+        found = ToolObservation("TO-paper", run_id, opportunity_id, "QT-paper", "search_papers",
+                                items=(item,))
+        cue = {"document_id": paper.document_id, "kind": "instrument_name", "value": "time-resolved spectrometer",
+               "quote": text.splitlines()[1], "locator": "Methods"}
+        read = ToolObservation("TO-method", run_id, opportunity_id, "QT-method", "read_document",
+                               document_ids=(paper.document_id,), article_reading={"leads": [cue]})
+        platform = QueryTask("QT-platform", run_id, opportunity_id, "Q04", "查共享平台", "search_records", ("S40",),
+                             {"evidence_followup": {"kind": "instrument_name", "identifier": cue["value"]}},
+                             status=TaskStatus.DONE, idempotency_key="method-platform")
+        self.ledger.add_task(platform)
+        blocked = ToolObservation("TO-platform", run_id, opportunity_id, platform.task_id, platform.tool,
+                                  status=ObsStatus.BLOCKED)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=SimpleNamespace())
+        before = runner._evidence_followup_specs(self.run, opportunity, entity, [found, read])
+        self.assertFalse(any(option[4]["kind"] == "paper_method_original" for option in before))
+        after = runner._evidence_followup_specs(self.run, opportunity, entity, [found, read, blocked])
+        recovered, = [option for option in after if option[4]["kind"] == "paper_method_original"]
+        self.assertEqual(recovered[:2], ("Q03", "S29"))
+        self.assertIn(f'"{cue["value"]}"', recovered[3])
+        self.assertEqual(recovered[4]["quotes"], [cue["quote"]])
 
 
 class AcademicFollowupTests(unittest.TestCase):
@@ -291,6 +665,5 @@ class AcademicFollowupTests(unittest.TestCase):
         stronger = SimpleNamespace(dimensions={"direction": SimpleNamespace(anchor=3)})
         self.assertEqual(academic_progress_delta(before, academic_progress(stronger, []))["improved_dimensions"],
                          ["direction"])
-        better_source = SimpleNamespace(dimensions={"direction": SimpleNamespace(anchor=1, confidence=Confidence.HIGH)})
-        self.assertEqual(academic_progress_delta(before, academic_progress(better_source, []))["improved_dimensions"],
-                         ["direction"])
+        same_anchor = SimpleNamespace(dimensions={"direction": SimpleNamespace(anchor=1, confidence="high")})
+        self.assertEqual(academic_progress_delta(before, academic_progress(same_anchor, []))["improved_dimensions"], [])

@@ -1,7 +1,7 @@
 """Evidence gap queue ("补证队列") for one opportunity.
 
-Gap sources (CONTRACTS §5.5 / V2 §5): missing dimensions in weight order, low
-dimension confidence, pending qualification or unknown purchase window,
+Gap sources (CONTRACTS §5.5 / V2 §5): missing dimensions in weight order,
+pending qualification or unknown purchase window,
 unresolved conflicts, missing company device table when integration claims aim
 at level 4/5, and claims parked for human review.
 
@@ -33,7 +33,6 @@ from ..domain import (
 )
 
 G_MISSING_DIMENSION = "G_MISSING_DIMENSION"
-G_LOW_CONFIDENCE = "G_LOW_CONFIDENCE"
 G_QUALIFICATION_PENDING = "G_QUALIFICATION_PENDING"
 G_WINDOW_UNKNOWN = "G_WINDOW_UNKNOWN"
 G_PROJECT_FUNDING_UNCONFIRMED = "G_PROJECT_FUNDING_UNCONFIRMED"
@@ -300,7 +299,7 @@ def build_gaps(
             )
         else:
             association_cards = (("Q03", "Q26") if _qualification_status(score) == "pass"
-                                 else ("Q01", "Q02"))
+                                 else ("Q03", "Q01", "Q02"))
             workflow_gaps = (
                 (workflow.association, G_ACADEMIC_ASSOCIATION, Dimension.DIRECTION, association_cards),
                 (workflow.intent, G_ACADEMIC_INTENT, Dimension.WILLINGNESS, ("Q14", "Q27", "Q15")),
@@ -360,22 +359,7 @@ def build_gaps(
             dimension=dimension, cards=cards,
         )
 
-    # 3) low dimension confidence ------------------------------------------ #
-    for dimension in DIMENSIONS:
-        if dimension.value in conflict_dims:
-            continue
-        dim_score = dimension_scores.get(dimension.value)
-        anchor = _attr(dim_score, "anchor", None) if dim_score is not None else None
-        if anchor is None:
-            continue
-        confidence = str(_value(_attr(dim_score, "confidence", "")) or "")
-        if confidence == "low":
-            add(
-                G_LOW_CONFIDENCE,
-                f"低置信：{dimension.value_cn} 仅有单一/弱来源，需交叉核验另一独立来源",
-                dimension=dimension,
-            )
-
+    # 3) funding scope ---------------------------------------------------- #
     purchasing = dimension_scores.get(Dimension.PURCHASING_POWER.value)
     if track == Track.INDUSTRY.value and _attr(purchasing, "anchor", None) == 1:
         from .financial_tables import ISSUER_RD_EXPENSE_WEAK_REASON
@@ -466,7 +450,6 @@ def build_gaps(
 
 __all__ = [
     "BUSINESS_GAP_CODES",
-    "G_LOW_CONFIDENCE",
     "G_MISSING_DIMENSION",
     "G_QUALIFICATION_PENDING",
     "G_WINDOW_UNKNOWN",

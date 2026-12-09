@@ -1,24 +1,18 @@
 {
-  "version": "1.3.7",
+  "version": "1.4.3",
   "note": "所有阈值、时间窗、预算与停止条件集中在此文件；批次启动时随规则摘要冻结。数值来自 V2 方案与技术设计的拟议初始值，可按成本与覆盖试验校准。",
   "time_windows": {
     "default_months": 36,
     "project_months": 60,
-    "confidence_months": 36,
     "procurement_priority_months": 12,
     "include_boundary_day": true,
-    "note": "默认看近 36 个月；项目和背景最多回看 60 个月；高置信须在 36 个月内交叉核验。2026-11-25 减去 36 个月为 2023-11-25，两端含当日。"
+    "allow_undated_evidence": true,
+    "note": "一般证据使用 36 个月窗口，项目和背景使用 60 个月，两端含当日。日期未标的材料继续核验，依赖明确时点的判断保留待核。"
   },
   "tiers": {
     "priority_min": 70,
     "verify_min": 40,
-    "note": "正式总分 >=70 且置信高/中且资格成立才可进优先名单；40<=分<70 或缺维/低置信/资格未决进待验证；<40 且证据充分进排除/不建议。"
-  },
-  "confidence": {
-    "high_min_independent_sources": 2,
-    "medium_min_independent_sources": 1,
-    "high_requires_distinct_source_families": true,
-    "note": "高：至少两类原始形成过程独立的公开来源，近 36 个月内交叉支持同一关键业务判断，主体、时间、场景一致。中：至少一类可靠原始来源或局部待核。低：仅有线索、推断或关键反证未解决。"
+    "note": "正式总分达到 70 且资格、窗口及轨道条件具备时可进优先名单。40<=分<70 或存在判定缺口时进待验证。低于 40 分且评分完整、资格成立时进排除/不建议。"
   },
   "access_levels": {
     "anchor_caps": {
@@ -29,10 +23,7 @@
       "metadata": 2,
       "manual_transcription": 4
     },
-    "confidence_caps": {
-      "manual_transcription": "medium"
-    },
-    "note": "读取层级限制证据可支持的档位：只有索引/元数据时不得支持 3 分以上；摘要不得支持 4 分以上；人工转录与原件不同源，置信上限为中。"
+    "note": "锚点上限按读取层级确定。索引或元数据最多支撑 2 分，摘要最多支撑 3 分，人工转录最多支撑 4 分。"
   },
   "qualification": {
     "industry_min_revenue_cny_100m": 5.0,
@@ -57,7 +48,7 @@
     "academic_hard_gate_note": "V2 §2 硬门槛：进入优先名单前，除身份可消歧外还必须有材料实验/平台任务类已核事实；仅有机构简介或方向提及只能进待验证。"
   },
   "batch": {
-    "large_batch_threshold": 100,
+    "large_batch_threshold": 150,
     "first_check": 20,
     "low_publicity_quota": 4,
     "sampling_seed": 20261125,
@@ -66,20 +57,36 @@
       "path",
       "industry"
     ],
-    "note": "超过 100 个对象可首查 20 个，按路径×行业分配名额，并在其中预留约 4 个低公开度对象；固定种子与对象 ID 抽取，未抽中写未评估。100/20/4 为可调首轮配置。"
+    "note": "有效对象数超过 large_batch_threshold 时，按路径×行业分配 first_check 个首查名额，预留 low_publicity_quota 个低公开度对象。固定种子与对象 ID 抽取，未抽中写未评估。"
+  },
+  "scheduling": {
+    "rolling": false,
+    "active_opportunities": 1,
+    "parallel_first_probes": false,
+    "external_in_flight": 2,
+    "per_origin_in_flight": 1,
+    "model_in_flight": 2
   },
   "budgets": {
+    "complete_q_coverage": true,
     "cards_per_opportunity_first_round": 6,
     "first_round_reserve_cards": 2,
     "card_attempts_max": 2,
     "targeted_rounds_max": 4,
     "evidence_history_ranking": true,
+    "adaptive_retrieval_depth": true,
     "concurrent_tasks_max": 2,
-    "requests_per_opportunity": 100,
+    "requests_per_opportunity": 150,
     "requests_per_run": 3600,
     "model_calls_per_opportunity": 120,
+    "saved_evidence_reviews_max": 3,
+    "focus_saved_q_reviews": true,
+    "structured_workflow_review": true,
+    "review_followup_slots": 1,
+    "original_read_followups_max": 2,
+    "paper_need_searches_max": 2,
     "wall_clock_minutes": 45,
-    "note": "学术轨首轮从研究手册的 Q01–Q06 规划，预留 2 张卡供定向补查，补查最多 4 轮。实时检索命中后由宿主安排读原件，再把公开正文交给阅读角色分析。请求按实际上游调用计量，多来源扇出、回读和重试均计入，预算为每机会 100 次和每批次 3600 次。同一张卡最多发 2 次，重试计入请求预算并沿用该卡。",
+    "note": "学术轨首轮从研究手册的 Q01–Q06 规划，预留 2 张卡供定向补查，补查最多 4 轮。实时检索命中后由宿主安排读原件，再把公开正文交给阅读角色分析。请求按实际上游调用计量，多来源扇出、回读和重试均计入，分别受 requests_per_opportunity 和 requests_per_run 限制。研究模型调用受 model_calls_per_opportunity 限制。同一张卡最多发 2 次，重试计入请求预算并沿用该卡。",
     "read_tasks_per_observation": 3,
     "read_tasks_per_round": 6
   },
@@ -114,7 +121,6 @@
   },
   "ordering": [
     "total_desc",
-    "confidence_desc",
     "latest_evidence_date_desc",
     "pain_desc",
     "compliance_risk_asc",
@@ -142,7 +148,6 @@
       "automation.rebuttal_manual"
     ],
     "ban_is_hard_stop": true,
-    "conflict_forces_low_confidence": true,
     "same_family_not_independent": true
   },
   "window_willingness_map": {

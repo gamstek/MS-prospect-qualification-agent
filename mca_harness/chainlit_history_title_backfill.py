@@ -27,7 +27,8 @@ def read_research_subject(run_dir: Path, run_id: str) -> ResearchSubject | None:
             return None
     except (OSError, RuntimeError):
         return None
-    record = _read_archive(ledger, set(), wanted_run_ids={run_id}, accept_scored_partial=True)
+    record = _read_archive(ledger, set(), wanted_run_ids={run_id}, accept_scored_partial=True,
+                           read_committed=ledger.parent.parent.name != "archive")
     if record is None:
         return None
     return research_subject(record.entity)
@@ -38,7 +39,8 @@ def _find_subjects(
 ) -> dict[str, tuple[ResearchSubject, str]]:
     subjects = {}
     for ledger in _candidate_ledgers(runs_root, maxsize):
-        record = _read_archive(ledger, set(), wanted_run_ids=pending_ids, accept_scored_partial=True)
+        record = _read_archive(ledger, set(), wanted_run_ids=pending_ids, accept_scored_partial=True,
+                               read_committed=ledger.parent.parent == runs_root)
         if record is None or (subject := research_subject(record.entity)) is None:
             continue
         subjects[record.run.run_id] = (

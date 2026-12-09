@@ -134,6 +134,7 @@ _GAP_LABELS = {
 }
 _ASSOCIATION_KINDS = {
     "field_trial", "author_identity", "participant_role", "paper_methods", "test_report", "test_method",
+    "faculty_research_original",
 }
 _INTERNAL_KINDS = {
     "shared_instrument", "instrument_name", "instrument_model", "testing_lab", "lab_operations",
@@ -143,7 +144,8 @@ _EXTERNAL_KINDS = {
     "external_testing", "outsourced_testing", "test_contract", "test_service", "service_record",
     "handoff", "data_handoff",
 }
-_PROCUREMENT_KINDS = {"institution_procurement", "procurement_window", "project_procurement", "procurement_original"}
+_PROCUREMENT_ORIGINAL_KINDS = {"project_procurement", "procurement_original", "paper_procurement"}
+_PROCUREMENT_KINDS = _PROCUREMENT_ORIGINAL_KINDS | {"institution_procurement", "procurement_window"}
 _INTENT_KINDS = _PROCUREMENT_KINDS | {"official_project", "project_number"}
 _NEED_KINDS = _INTERNAL_KINDS | _EXTERNAL_KINDS | {
     "grant_equipment_budget", "grant_shared_instrument", "paper_instrument_topic",
@@ -222,7 +224,7 @@ def _priority(option: EvidenceOption, gap_code: str, role: str) -> int:
             return 0
         return 2 if option.kind in _PROCUREMENT_KINDS else 1
     if gap_code.endswith("_INTENT") or gap_code == "G_WINDOW_UNKNOWN":
-        if option.kind in {"procurement_window", "project_procurement", "procurement_original"}:
+        if option.kind in _PROCUREMENT_ORIGINAL_KINDS | {"procurement_window"}:
             return 0
         if option.kind in _INTENT_KINDS:
             return 1
@@ -237,7 +239,7 @@ def business_gaps_by_option(options: Sequence[EvidenceOption], gaps: Sequence[Ga
     for option in options:
         if option.kind == "research_grant_original":
             continue  # Research funding affects purchasing power, independently of construction intent.
-        if option.kind in {"project_procurement", "procurement_original", "institution_procurement"} and any(
+        if option.kind in _PROCUREMENT_ORIGINAL_KINDS | {"institution_procurement"} and any(
                 gap.reason_code == G_WINDOW_UNKNOWN for gap in gaps):
             matched[option.option_id] = G_WINDOW_UNKNOWN
             continue
@@ -263,6 +265,7 @@ def choose_evidence_next(
     option_gap_codes: Mapping[str, str] | None = None,
     model: Callable[[dict[str, Any]], Any] | None = None,
     compared_evidence: Mapping[str, Sequence[Mapping[str, str]]] | None = None,
+    known_evidence_ids: Sequence[str] = (),
 ) -> EvidenceDecision:
     """Select up to two options given an independently verified testing role."""
     capacity = max(0, min(max_choices, 2))
@@ -287,7 +290,17 @@ def choose_evidence_next(
                                 "记录未核事项，等待可用原件或后续批次。", "rule")
 
     if model is not None and len(ranked) > 1:
-        offered = ranked[:_MAX_MODEL_OPTIONS]
+        # Keep the best affordable route to each still-uncovered dimension visible to the model.
+        representatives = []
+        covered = set()
+        for option in ranked:
+            dimensions = {dim for dim in option.target_dimensions if weights.get(dim, 0) > 0}
+            if dimensions - covered:
+                representatives.append(option)
+                covered.update(dimensions)
+        representative_ids = {option.option_id for option in representatives}
+        other_options = [option for option in ranked if option.option_id not in representative_ids]
+        offered = (representatives + other_options)[:_MAX_MODEL_OPTIONS]
         payload = {
             "pending_decision": ("并行核验可推进的判断" if option_gap_codes is not None else _GAP_LABELS.get(gap_code, gap_code)),
             "performing_role": role,
@@ -302,9 +315,11 @@ def choose_evidence_next(
                 for option in offered
             ],
             "instructions": (
-                "只在列出的可执行选项里选下一步，优先处理当前缺口和单位请求的预计新增证据权重。"
+                "在可执行选项中选能最有效区分当前判断的下一步。预计权重和顺序供参考。"
+                "结合原件里已有的标识、各解释的可能性和取得判别材料的机会，比较不同缺口的补查。"
                 "返回 option_ids、evidence_ids、reason、expected_change、stop_if。"
-                "引用依据须来自入选项。预期变化写成有条件的结果，不能宣称已经核实。"
+                "用已提供的原件或事实说明选择理由，背景可用于导航。预期变化写成有条件的结果。"
+                "各说明字段用一至两句完整的话，句末加句号。"
                 "同一原件相关选项可以比较，不得扩展到任意工具或网址。"
             ),
         }
@@ -319,7 +334,7 @@ def choose_evidence_next(
             payload["instructions"] += (
                 "有多份已核原件时，可给 comparison。字段为 option_id、compared_with、claim_ids、"
                 "hypotheses（两个待验证的解释）、discriminator（须回读的原件及字段）、if_present、if_conflicting。"
-                "用已核原件的 claim_id 说明验证依据。改变默认顺序时须有两份独立原件。"
+                "用已核原件的 claim_id 说明验证依据。"
                 "if_present 和 if_conflicting 写实际核对两种结果时如何更新判断。"
                 "空结果或访问失败只保留待核。")
         try:
@@ -329,12 +344,9 @@ def choose_evidence_next(
         except Exception:
             response = None
         shown = {option.option_id: option for option in offered}
-        best_ratio = min(rank(option, weights)[1] for option in offered)
-        highest_priority = rank(ranked[0], weights)[0] if option_gap_codes is None else None
         if (decision := _model_decision(response, shown, capacity, requests_remaining,
-                                        gap_code, role, highest_priority,
-                                        rank if option_gap_codes is not None or best_ratio < 0 else None,
-                                        weights, option_gap_codes, compared_evidence or {})) is not None:
+                                        gap_code, role, option_gap_codes, compared_evidence or {},
+                                        known_evidence_ids)) is not None:
             return decision
 
     selected: list[EvidenceOption] = []
@@ -392,11 +404,10 @@ def _validated_comparison(raw: Any, selected: EvidenceOption, usable: Mapping[st
 
 def _model_decision(
     response: Any, usable: Mapping[str, EvidenceOption], capacity: int, requests: int,
-    gap_code: str, role: str, highest_priority: int | None,
-    rank: Callable[[EvidenceOption, Mapping[str, int]], tuple] | None,
-    weights: Mapping[str, int],
+    gap_code: str, role: str,
     option_gap_codes: Mapping[str, str] | None,
     compared_evidence: Mapping[str, Sequence[Mapping[str, str]]],
+    known_evidence_ids: Sequence[str],
 ) -> EvidenceDecision | None:
     if not isinstance(response, Mapping):
         return None
@@ -406,46 +417,30 @@ def _model_decision(
             or len(set(ids)) != len(ids)):
         return None
     selected = [usable[option_id] for option_id in ids]
-    first_priority = _priority(selected[0], gap_code, role)
-    if (sum(option.request_cost() for option in selected) > requests
-            or (highest_priority == 0 and first_priority != 0)
-            or (highest_priority == 1 and first_priority == 2)):
+    if sum(option.request_cost() for option in selected) > requests:
         return None
     comparison = _validated_comparison(response.get("comparison"), selected[0], usable, compared_evidence)
-    if rank:
-        available = list(usable.values())
-        remaining = dict(weights)
-        for option in selected:
-            best = min((candidate for candidate in available if candidate.request_cost() <= requests),
-                       key=lambda candidate: rank(candidate, remaining))
-            if rank(option, remaining) > rank(best, remaining):
-                codes = option_gap_codes or {}
-                current_gap = codes.get(option.option_id, gap_code)
-                best_gap = codes.get(best.option_id, gap_code)
-                same_question = current_gap == best_gap and (
-                    bool(current_gap) or bool(set(option.target_dimensions) & set(best.target_dimensions)))
-                if (option is not selected[0] or not comparison or comparison["independent_originals"] < 2
-                        or comparison["compared_with"] != best.option_id
-                        or not same_question or _priority(option, current_gap, role) > _priority(best, best_gap, role)):
-                    return None
-            available.remove(option)
-            requests -= option.request_cost()
-            for dim in option.target_dimensions:
-                remaining.pop(dim, None)
     chosen_gap = gap_code if option_gap_codes is None else option_gap_codes.get(selected[0].option_id, "")
     default = _rule_decision(selected, chosen_gap, role)
+    reason = response.get("reason")
+    if not isinstance(reason, str) or not util.public_event_text(reason, limit=len(reason)):
+        return None
+    reason = util.complete_event_summary(reason, limit=len(reason)) or default.reason
+    allowed_refs = set(default.evidence_ids) | set(known_evidence_ids)
+    for key in ids:
+        allowed_refs.update(row["claim_id"] for row in compared_evidence.get(key, ()))
     evidence_ids = response.get("evidence_ids", default.evidence_ids)
     if (not isinstance(evidence_ids, (list, tuple))
-            or any(not isinstance(ref, str) or ref not in default.evidence_ids for ref in evidence_ids)):
+            or any(not isinstance(ref, str) or ref not in allowed_refs for ref in evidence_ids)):
         return None
     summaries = []
-    for key in ("reason", "expected_change", "stop_if"):
+    for key in ("expected_change", "stop_if"):
         value = response.get(key)
         if value is not None and not isinstance(value, str):
             return None
-        summaries.append(util.public_event_text(value, limit=220) or getattr(default, key))
+        summaries.append(util.complete_event_summary(value, limit=220) or getattr(default, key))
     return EvidenceDecision(tuple(ids), tuple(dict.fromkeys(evidence_ids or default.evidence_ids)),
-                            *summaries, "model", comparison)
+                            reason, *summaries, "model", comparison)
 
 
 def _rule_decision(

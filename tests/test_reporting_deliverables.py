@@ -41,7 +41,6 @@ from mca_harness.domain import (  # noqa: E402
     AccessLevel,
     Claim,
     ClaimStatus,
-    Confidence,
     Dimension,
     DimensionScore,
     DocType,
@@ -67,7 +66,7 @@ from mca_harness.reporting.report import _pilot_plan  # noqa: E402
 
 TRACK = "academic"
 OLD_TIERED_COLUMNS = [
-    "路径", "档位", "名次", "对象", "执行单元", "机会 ID", "总分/区间", "置信",
+    "路径", "档位", "名次", "对象", "执行单元", "机会 ID", "总分/区间",
     "窗口", "资格", "风险", "排序键",
 ]
 NEW_TIERED_COLUMNS = ["采购主体", "痛点", "试点配置", "代表机会", "下一步", "岗位", "复核日"]
@@ -188,7 +187,6 @@ def _make_claim(claim_id: str, opportunity: Opportunity, entity: Entity,
         claim_scope="unit",
         applicable_unit=entity.primary_unit or entity.canonical_name,
         fact_class=fact_class or default_class,
-        confidence=Confidence.MEDIUM,
         status=ClaimStatus.ACCEPTED,
         reason_code="OK_ACCEPTED",
         validated_anchor=3,
@@ -217,7 +215,6 @@ def _make_score(opportunity: Opportunity, claim_ids_by_dim: dict[str, tuple[str,
             anchor=3,
             claim_ids=claim_ids,
             fact_classes=(_DIMENSION_KEYS[dimension][1],),
-            confidence=Confidence.MEDIUM,
         )
         total += weights[dimension.value] * 3 / 5
     if formal:
@@ -229,7 +226,6 @@ def _make_score(opportunity: Opportunity, claim_ids_by_dim: dict[str, tuple[str,
             dimensions=dimensions,
             s=total, l=total, u=total,
             coverage=1.0,
-            confidence=Confidence.MEDIUM,
             complete=True,
             tier=tier, rank=rank,
             qualification={"status": "pass", "revenue": {}},
@@ -247,7 +243,6 @@ def _make_score(opportunity: Opportunity, claim_ids_by_dim: dict[str, tuple[str,
         dimensions=dimensions,
         s=None, l=0.0, u=100.0,
         coverage=0.0,
-        confidence=None,
         complete=False,
         tier=tier, rank=None,
         qualification={"status": "pending", "reasons": ("资格待核",)},
@@ -617,7 +612,7 @@ class MatchingDeliverableTests(unittest.TestCase):
         claim.validated_anchor = 1
         score = view["scores"][primary.opportunity_id]
         score.dimensions["pain"] = DimensionScore(
-            Dimension.PAIN, 1, (claim.claim_id,), (claim.fact_class,), Confidence.MEDIUM,
+            Dimension.PAIN, 1, (claim.claim_id,), (claim.fact_class,),
         )
         score.s = score.l = score.u = 50.0
         matching = section(render(view), "### 6.1", "### 6.2")
@@ -767,6 +762,22 @@ class WorkbookDeliverableTests(unittest.TestCase):
                 self.assertEqual(list(spec["columns"]), header)
         finally:
             workbook.close()
+
+    def test_legacy_confidence_columns_do_not_shift_exported_values(self) -> None:
+        view = copy.deepcopy(self.view)
+        for spec in view["config"].report_map["workbook"]["sheets"]:
+            if spec["source"] == "tiered":
+                spec["columns"].insert(spec["columns"].index("窗口"), "置信")
+            if spec["source"] == "claims_documents":
+                spec["columns"].insert(spec["columns"].index("状态"), "置信度")
+        _, workbook = self.export(view, "legacy.xlsx")
+        _, current = self.export(self.view)
+        try:
+            for name in ("名单与排序", "证据台账"):
+                self.assertEqual(list(current[name].values), list(workbook[name].values))
+        finally:
+            workbook.close()
+            current.close()
 
     def test_tiered_sheet_appended_columns_and_values(self) -> None:
         import openpyxl  # noqa: F401  (local import: optional dependency)

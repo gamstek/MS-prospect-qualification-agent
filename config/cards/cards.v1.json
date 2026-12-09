@@ -1,5 +1,5 @@
 {
-  "version": "2.12.0",
+  "version": "2.13.0",
   "cards": [
     {
       "card_id": "Q01",
@@ -79,7 +79,9 @@
       "judgment_keys": [
         "DIR-PARTIAL",
         "DIR-MATERIAL-TASK",
-        "DIR-BATCH-HINT"
+        "DIR-BATCH-HINT",
+        "PAIN-RULE-ONLY",
+        "AUT-MENTION"
       ],
       "stages": [
         "planning",
@@ -131,6 +133,8 @@
       "judgment_keys": [
         "DIR-MATERIAL-TASK",
         "DIR-BATCH-HINT",
+        "PAIN-RULE-ONLY",
+        "AUT-MENTION",
         "PAIN-BOTTLENECK",
         "PAIN-PARTIAL-METRIC"
       ],

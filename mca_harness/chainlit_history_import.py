@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import sqlite3
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 
 from mca_harness import util
@@ -24,6 +25,13 @@ if TYPE_CHECKING:
 REPORT_FILE_LIMIT = 20 * 1024 * 1024
 REPORT_PREVIEW_LIMIT = 256 * 1024
 REPORT_READER = "阅读详细报告正文"
+RADAR_LABEL = "七维 Q 卡核验雷达图"
+_RADAR_FILENAME = r"q-radar-[0-9a-f]{16}\.png"
+_RADAR_MARKDOWN = re.compile(
+    rf"^!\[{RADAR_LABEL}\]\((?:\./)?({_RADAR_FILENAME})\)[ \t]*(\r?\n|$)",
+    re.MULTILINE,
+)
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SHANGHAI_TIME = timezone(timedelta(hours=8))
 BROWSER_REPORT_LINKS = {
     "report.md": "详细版报告",
@@ -42,14 +50,34 @@ class _ArchivedRun:
     created_at: datetime
 
 
-def browser_report_markdown(markdown: str, *, brief: bool = False) -> str:
+def browser_report_markdown(
+    markdown: str, *, brief: bool = False, radar_urls: Mapping[str, str] | None = None,
+) -> str:
+    """Prepare a report preview with its stored chart URLs and browser links."""
     if brief:
         markdown = markdown.removesuffix("\n\n## 详细报告\n\n[查看详细版](report.md)\n")
+
+    def browser_radar(image: re.Match[str]) -> str:
+        url = radar_urls.get(image[1]) if radar_urls else None
+        return f"![{RADAR_LABEL}]({url}){image[2]}" if url else ""
+
+    markdown = _RADAR_MARKDOWN.sub(browser_radar, markdown)
     return re.sub(
         r"\[[^\]\n]+\]\((?:\./)?(report\.md|summary\.md|analysis\.json)\)",
         lambda link: BROWSER_REPORT_LINKS[link[1]],
         markdown,
     )
+
+
+def is_report_radar(name: str) -> bool:
+    """Accept only the filenames reserved for generated report charts."""
+    return re.fullmatch(_RADAR_FILENAME, name) is not None
+
+
+def report_attachment_url(thread_id: str, element_id: str, *, inline: bool = False) -> str:
+    """Build the URL of an attachment in the current conversation."""
+    url = f"/mca-history/file/{quote(thread_id, safe='')}/{quote(element_id, safe='')}"
+    return f"{url}?inline=true" if inline else url
 
 
 def _candidate_ledgers(root: Path, limit: int) -> list[Path]:
@@ -93,12 +121,19 @@ def _report(folder: Path, name: str) -> Path | None:
 
 
 def _read_archive(ledger: Path, known: Collection[str], *, wanted_run_ids: Collection[str] | None = None,
-                  accept_scored_partial: bool = False) -> _ArchivedRun | None:
+                  accept_scored_partial: bool = False,
+                  read_committed: bool = False) -> _ArchivedRun | None:
     try:
-        version = _snapshot(ledger)
+        if read_committed:
+            stat = ledger.stat()
+            version = stat.st_mtime_ns, stat.st_size
+        else:
+            version = _snapshot(ledger)
         if version is None:
             return None
-        with Store(ledger, frozen_read_only=True) as store:
+        with Store(ledger, frozen_read_only=not read_committed, read_only=read_committed) as store:
+            if read_committed:
+                store.conn.execute("BEGIN")
             runs = store.list_runs()
             if len(runs) != 1:
                 return None
@@ -120,7 +155,7 @@ def _read_archive(ledger: Path, known: Collection[str], *, wanted_run_ids: Colle
                 if not observed and not scored_partial and not any(_report(ledger.parent, name)
                                                                    for name in BROWSER_REPORT_LINKS):
                     return None
-        if _snapshot(ledger) != version:
+        if not read_committed and _snapshot(ledger) != version:
             return None
     except (OSError, sqlite3.Error, RuntimeError, TypeError, ValueError, KeyError):
         return None
@@ -145,11 +180,22 @@ def _report_contents(folder: Path, name: str) -> bytes | None:
     return None
 
 
-def _preview(raw: bytes, *, brief: bool = False) -> str:
+def read_report_radars(folder: Path, markdown: str) -> dict[str, bytes]:
+    """Read chart images named by this report from the batch's report directory."""
+    names = dict.fromkeys(image[1] for image in _RADAR_MARKDOWN.finditer(markdown))
+    images = {}
+    for name in names:
+        raw = _report_contents(folder, name)
+        if raw and raw.startswith(_PNG_SIGNATURE):
+            images[name] = raw
+    return images
+
+
+def _preview(raw: bytes) -> str:
     if len(raw) > REPORT_PREVIEW_LIMIT:
         return ""
     try:
-        return browser_report_markdown(raw.decode("utf-8-sig"), brief=brief)
+        return raw.decode("utf-8-sig").replace("\r\n", "\n")
     except UnicodeError:
         return ""
 
@@ -203,9 +249,10 @@ def _conversation(record: _ArchivedRun, user_id: str) -> tuple[str, str, list[di
         return step_id
 
     def attach(key: str, for_id: str, name: str, asset_type: str, display: str,
-               mime: str, content: str | bytes) -> None:
+               mime: str, content: str | bytes) -> str:
+        element_id = str(uuid5(namespace, key))
         elements.append({
-            "id": str(uuid5(namespace, key)),
+            "id": element_id,
             "threadId": thread_id,
             "forId": for_id,
             "name": name,
@@ -214,6 +261,18 @@ def _conversation(record: _ArchivedRun, user_id: str) -> tuple[str, str, list[di
             "mime": mime,
             "content": content,
         })
+        return element_id
+
+    def preview_for_step(raw: bytes, key: str, *, brief: bool = False) -> str:
+        markdown = _preview(raw)
+        step_id = str(uuid5(namespace, key))
+        urls = {}
+        for filename, image in read_report_radars(record.folder, markdown).items():
+            element_id = attach(
+                f"{key}-{filename}", step_id, filename, "file", "inline", "image/png", image,
+            )
+            urls[filename] = report_attachment_url(thread_id, element_id, inline=True)
+        return browser_report_markdown(markdown, brief=brief, radar_urls=urls)
 
     summary, detail, analysis = (
         _report_contents(record.folder, name) for name in ("summary.md", "report.md", "analysis.json")
@@ -232,10 +291,11 @@ def _conversation(record: _ArchivedRun, user_id: str) -> tuple[str, str, list[di
     intro = write("archive-note", "\n\n".join(context))
 
     if summary is not None:
-        sid = write("summary", _preview(summary, brief=True) or "**简洁版报告**")
+        preview = preview_for_step(summary, "summary", brief=True)
+        sid = write("summary", preview or "**简洁版报告**")
         attach("summary-file", sid, "简洁版评估.md", "file", "inline", "text/markdown", summary)
     if detail is not None:
-        preview = _preview(detail)
+        preview = preview_for_step(detail, "detail")
         sid = write("detail", f"**详细版报告**\n\n{REPORT_READER}" if preview else "**详细版报告**")
         if preview:
             attach("detail-reader", sid, REPORT_READER, "text", "page", "text/markdown", preview)

@@ -5,13 +5,18 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Sequence
+from typing import Iterable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .. import util
 from ..config import Config
-from ..domain import AccessLevel, DocType, DocumentVersion, Entity, Opportunity, Track
-from ..tools.connectors.academic_portal import campus_root, institution_mentioned, publisher_matches
+from ..domain import AccessLevel, DocType, DocumentVersion, Entity, ObservationItem, Opportunity, Track
+from ..tools.academic_funding import (
+    INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records,
+)
+from ..tools.connectors.academic_portal import (
+    campus_root, faculty_candidate_campus, institution_mentioned, publisher_matches,
+)
 
 
 _SENTENCE = re.compile(r"[^。！？；]+[。！？；]?")
@@ -33,6 +38,11 @@ _GRANT_PROGRAM = re.compile(
 _NAMED_FUNDING_PROGRAM = re.compile(
     r"(?:国家自然科学基金(?:委)?\s*)?(?:创新研究群体|卓越研究群体|基础科学中心)(?:项目)?"
     r"|国家自然科学基金(?:委)?\s*(?:重大研究计划|联合基金|重大项目|重点项目)"
+)
+_PROFILE_GRANT_AWARD = re.compile(
+    r"(?:\(\d+\)\s*|\d+[.、]\s*)?(?:(?P<year>20\d{2})\s*年\s*)?"
+    r"(?:国家自然科学基金(?:委)?\s*)?(?:国家)?"
+    r"(?P<program>(?:杰出青年|优秀青年)科学基金)(?:项目)?(?:资助)?获得者[。；;.]?"
 )
 _YEAR = re.compile(r"(?<!\d)(20\d{2})\s*年")
 _FIELD_CODE = re.compile(
@@ -69,13 +79,29 @@ _FUNDING_CLAUSE_BOUNDARY = re.compile(r"[)）；;。!?！？]|(?:\r?\n[ \t]*){2,
 _AWARD_LABEL = re.compile(r"(?:grant|award|project|contract|funding)\s*(?:no(?:s\.?|\.)?|number(?:s)?|id)s?\s*[:：.#]?"
                           r"|(?:项目|课题|基金|资助)(?:编号|号|代码)|批准号", re.I)
 _AWARD_TOKEN = re.compile(r"[A-Za-z0-9](?:[-A-Za-z0-9/_.]{2,38})[A-Za-z0-9]")
+_PROFILE_PROJECT_HEADING = re.compile(r"(?:科研项目|研究项目|承担.{0,12}项目|主持.{0,12}项目)(?:\s*[(（][^()（）]*[)）])?\s*[:：]?")
+_PROFILE_PROJECT_NUMBER = re.compile(r"(?<![A-Za-z0-9.-])(?:\d{8,12}|(?:\d{4})?[A-Z]{2,5}-?\d{5,12})(?![A-Za-z0-9.-])")
+_PROFILE_PROJECT_OWNER = re.compile(
+    r"(?:负责人|主持人|牵头人)\s*(?:[:=]|为|是)\s*(?P<labelled>[^,。;:()，；（）]{2,36})"
+    r"|(?:项目(?:共同)?负责人|课题负责人|主持人|牵头人)\s*(?P<adjacent>[\u3400-\u9fff]{2,8})(?=[,。;()]|$)"
+    r"|由\s*(?P<acting>[^,。;:()，；（）]{2,36}?)\s*(?:主持|牵头|负责)(?=[,。;()]|$)"
+)
+_PROFILE_OWNER_TITLE = re.compile(r"(?:副?教授|副?研究员|(?:高级)?工程师|博士|院士|老师)$")
 _INSTRUMENT_TOPICS = (
-    (re.compile(r"electron\s*microscop(?:y|e)|电子显微(?:镜|成像|表征)|电子显微学", re.I), "电子显微镜"),
+    (re.compile(r"electron\s*microscop(?:y|e)|电子显微(?:镜|成像|表征|学)|(?:透射|扫描)电镜", re.I), "电子显微镜"),
     (re.compile(r"x[- ]?ray\s+diffraction|X射线衍射", re.I), "X射线衍射仪"),
     (re.compile(r"raman\s+spectroscop(?:y|e)|拉曼光谱", re.I), "拉曼光谱仪"),
     (re.compile(r"atomic\s+force\s+microscop(?:y|e)|原子力显微", re.I), "原子力显微镜"),
     (re.compile(r"nanoindentation|纳米压痕", re.I), "纳米压痕仪"),
 )
+
+
+def instrument_topic_matches(topic: str, text: str) -> bool:
+    """Recognize a previously identified instrument in a different wording."""
+    normalized = " ".join(text.split())
+    return topic in normalized or any(
+        label == topic and pattern.search(normalized) for pattern, label in _INSTRUMENT_TOPICS
+    )
 
 
 @dataclass(frozen=True)
@@ -103,6 +129,12 @@ class PaperGrantSeed:
     line: int
     issuer_context: str = ""
     recipient_hint: str = ""
+
+
+def funding_program_lookup_query(person: str, unit: str, program: str, year: str = "") -> str:
+    """Build the query from the verified recipient, program and optional award year."""
+    query = f'"{person}" "{unit}" "{program}" 项目'
+    return f"{query} {year} 资助名单 获批" if year else query
 
 
 def project_procurement_query(project: str, person: str, institution: str, stage: str) -> str:
@@ -141,16 +173,45 @@ def procurement_original_leads(observations, tasks, project: str, institution: s
     return tuple(references.items())
 
 
-def academic_funding_programs(document, original: str, *, entity, opportunity, config, cutoff: str):
+def academic_funding_programs(
+    document: DocumentVersion, original: str, *, entity: Entity, opportunity: Opportunity,
+    config: Config, cutoff: str,
+) -> tuple[AcademicWorkSeed, ...]:
     """A named funding program is a lookup anchor even when the project title is still missing."""
+    from ..evidence.academic_originals import (
+        academic_profile_has_subject, academic_snapshot_available, university_original_matches,
+    )
+
     unit, name = (entity.primary_unit if entity else ""), (entity.canonical_name if entity else "")
     if (not unit or not name or not opportunity or opportunity.track is not Track.ACADEMIC
             or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
-            or not document.publish_date or document.publish_date > cutoff
+            or (document.publish_date and document.publish_date > cutoff)
             or not (campus_root(document.url, config.policy)
                     or (util.official_cn_domain_rank(document.url) == 0 and config.policy.domain_allowed(document.url)))):
         return ()
     result = {}
+    if (academic_snapshot_available(document, cutoff)
+            and academic_profile_has_subject(document, original, entity)
+            and university_original_matches(document, original, entity, config)):
+        for line_number, line in enumerate(original.splitlines(), 1):
+            quote = line.strip()
+            label, _, value = util.nfkc(quote).partition(":")
+            fields = re.split(r"[、,]", value) if label == "专家类别" else (util.nfkc(quote),)
+            for field in fields:
+                match = _PROFILE_GRANT_AWARD.fullmatch(field.strip())
+                if not match:
+                    continue
+                program, year = match["program"], match["year"] or ""
+                if year > cutoff[:4]:
+                    continue
+                existing = result.get(program)
+                if existing is None or year > existing.award_year:
+                    result[program] = AcademicWorkSeed(
+                        "named_funding_program", program, quote, line_number, unit, name,
+                        grant_program=program, award_year=year,
+                    )
+    if not document.publish_date:
+        return tuple(result.values())
     for line_number, line in enumerate(original.splitlines(), 1):
         if name not in line or not institution_mentioned(unit, line):
             continue
@@ -196,9 +257,10 @@ def _compact_funding_field(value: str) -> str:
 
 def paper_funding_seeds(document: DocumentVersion, original: str) -> tuple[PaperGrantSeed, ...]:
     """Recover exact literature funding codes without assigning a recipient or PI."""
-    if (document.doc_type is not DocType.PAPER
-            or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)):
+    if document.doc_type is not DocType.PAPER:
         return ()
+    if document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT):
+        return _indexed_paper_funding(document, original)
     seeds: dict[str, PaperGrantSeed] = {}
     for heading in _FUNDING_HEADING.finditer(original):
         start = heading.end()
@@ -235,6 +297,98 @@ def paper_funding_seeds(document: DocumentVersion, original: str) -> tuple[Paper
                 if prior is None or (seed.recipient_hint and not prior.recipient_hint):
                     seeds[code.casefold()] = seed
     return tuple(seeds.values())
+
+
+def _indexed_paper_funding(document: DocumentVersion, original: str) -> tuple[PaperGrantSeed, ...]:
+    provider = {"S03": "OpenAlex", "S04": "Crossref"}.get(document.source_id)
+    if not provider or document.access_level not in {
+        AccessLevel.INDEX, AccessLevel.ABSTRACT, AccessLevel.METADATA,
+    }:
+        return ()
+    fields = (document.identifiers or {}).get(INDEX_FUNDING_RECORDS)
+    if not isinstance(fields, (tuple, list)):
+        return ()
+    lines = {line.strip(): number for number, line in enumerate(original.splitlines(), 1)}
+    records = index_funding_records((entry.get("funder"), entry.get("identifier"))
+                                    for entry in fields if isinstance(entry, Mapping))
+    seeds = {}
+    for record in records:
+        quote = index_funding_line(record)
+        if line := lines.get(quote):
+            reference = record["identifier"]
+            seeds.setdefault(reference.casefold(), PaperGrantSeed(
+                reference, quote, f"{provider} 资助字段 · 第 {line} 行", line, record["funder"],
+            ))
+    return tuple(seeds.values())
+
+
+def profile_funding_seeds(document: DocumentVersion, original: str, *, entity: Entity,
+                          config: Config, cutoff: str) -> tuple[PaperGrantSeed, ...]:
+    """Recover project numbers from the target's own profile section for lookup only."""
+    from ..evidence.academic_originals import academic_profile_has_subject
+
+    if (not entity.primary_unit or document.doc_type not in {DocType.NEWS, DocType.OTHER, DocType.PROJECT_RECORD}
+            or document.access_level not in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            or (document.publish_date and document.publish_date > cutoff)
+            or not campus_root(document.url, config.policy)
+            or not publisher_matches(entity.primary_unit, document.title, original, document.publisher)):
+        return ()
+    names = {util.norm_for_match(name).casefold() for name in (entity.canonical_name, *entity.aliases) if name}
+    lines = original.splitlines()
+    named_profile = (document.doc_type in {DocType.NEWS, DocType.OTHER}
+                     and academic_profile_has_subject(document, original, entity))
+    sections = enumerate(lines[:180] if named_profile else lines[:65], start=1)
+    stop = (r"\s*(?:其他成员|团队成员)\s*[:：]?" if named_profile else
+            r"\s*(?:其他成员|团队成员|通讯地址|联系方式|邮箱|电子邮件)\s*[:：]?")
+    for heading_line, line in sections:
+        if _profile_project_heading(line):
+            break
+        if re.match(stop, line):
+            return ()
+    else:
+        return ()
+    head = lines[:heading_line - 1] if named_profile else lines[:min(6, heading_line - 1)]
+    labels = (*re.split(r"[-—–_|｜·]", document.title), *head)
+    if not names.intersection(util.norm_for_match(label).casefold() for label in labels):
+        return ()
+
+    seeds: dict[str, PaperGrantSeed] = {}
+    for line_number, line in sections:
+        line = line.strip()
+        if not line:
+            continue
+        normalized = util.nfkc(line)
+        if (_profile_project_heading(normalized) or re.match(
+                r"(?:通讯地址|联系方式|邮箱|电子邮件|团队成员|其他成员|代表性(?:论文|成果)|主要(?:论文|成果))",
+                normalized)):
+            break
+        if (len(normalized) > 300 or not re.search(r"基金|专项|计划|项目|课题", normalized)
+                or not re.search(r"主持|负责人|牵头", normalized)
+                or re.search(r"拟申报|拟立项|尚未获批|未获资助", normalized)
+                or not _profile_project_owner_matches(normalized, names)):
+            continue
+        numbers = _PROFILE_PROJECT_NUMBER.findall(normalized)
+        if len(numbers) == 1:
+            number = numbers[0]
+            context = normalized[:normalized.index(number)].strip(" ,:，：")
+            seeds.setdefault(number.casefold(), PaperGrantSeed(
+                number, line, f"项目列表 · 第 {line_number} 行", line_number, context, entity.canonical_name))
+    return tuple(seeds.values())
+
+
+def _profile_project_heading(line: str) -> bool:
+    return bool(len(line) < 45 and _PROFILE_PROJECT_HEADING.search(line)
+                and not _PROFILE_PROJECT_NUMBER.search(line))
+
+
+def _profile_project_owner_matches(line: str, names: set[str]) -> bool:
+    for match in _PROFILE_PROJECT_OWNER.finditer(line):
+        value = next(part for part in match.groups() if part is not None)
+        owners = {util.norm_for_match(_PROFILE_OWNER_TITLE.sub("", part.strip())).casefold()
+                  for part in re.split(r"[、/&]|\s+and\s+", value, flags=re.I)}
+        if "本人" not in owners and not names.intersection(owners):
+            return False
+    return True
 
 
 def grant_lead_priority(seed: PaperGrantSeed, document: DocumentVersion, entity: Entity) -> int:
@@ -377,22 +531,62 @@ def paper_grant_publisher(seed: PaperGrantSeed, config: Config, entity: Entity |
     return next(iter(domains)) if len(domains) == 1 else ""
 
 
-def paper_instrument_topic(document: DocumentVersion, original: str) -> tuple[str, str] | None:
-    """Use a cited paper title or actual methods sentence only to guide platform lookup."""
-    if (document.doc_type is not DocType.PAPER or not document.title or len(document.title) > 300
-            or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)
+def paper_instrument_topic(document: DocumentVersion, original: str, *,
+                           expected_quote: str | None = None) -> tuple[str, str] | None:
+    """Find a method for platform lookup, with a verbatim search anchor.
+
+    Args:
+        document: Metadata of the retained paper original.
+        original: Archived paper text, including its original line breaks.
+        expected_quote: Optional stored citation to recheck when resuming a task.
+
+    Returns:
+        A platform topic and exact quote, or None if they cannot be located.
+    """
+    if (document.doc_type is not DocType.PAPER
+            or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)):
+        return None
+    observed = re.compile(
+        r"(?:performed|conducted|recorded|measured|characteri[sz]ed|acquired|collected)"
+        r"(?:\s+\w+){0,12}\s+(?:using|with|on|by)|(?:使用|采用)[^。]{0,40}(?:检测|测量|表征|实测)",
+        re.I,
+    )
+    nonlocal_method = re.compile(
+        r"\b(?:not|never|could|would|will|planned)\b|\bet\s+al\b|"
+        r"\b(?:previous|prior) (?:study|work)\b|"
+        r"拟|计划|尚未|未(?:采用|使用|进行)|既有研究|前人研究", re.I,
+    )
+    split_sentence = re.compile(
+        r"(?<=[.!?])(?<!\bet al\.)\s+|(?<=[。！？])|\n\s*\n|^【[^\n]+】[ \t]*\n", re.I | re.M,
+    )
+    references = re.compile(r"(?im)^\s*(?:【正文节：)?(?:references|bibliography|参考文献)】?\s*$")
+    sections = (document.identifiers or {}).get("paper_sections") or ()
+    methods = [original[part["start"]:part["end"]] for part in sections
+               if isinstance(part, Mapping) and part.get("role") in {"methods", "measurement"}
+               and type(part.get("start")) is int and type(part.get("end")) is int
+               and 0 <= part["start"] < part["end"] <= len(original)]
+    for body in methods or (original,):
+        if bibliography := references.search(body):
+            body = body[:bibliography.start()]
+        for sentence in split_sentence.split(body):
+            # Match across PDF soft wraps, and keep the exact source span for verification.
+            citation = sentence.strip()
+            if expected_quote is not None:
+                if expected_quote != citation and all(
+                        expected_quote != line.strip() for line in citation.splitlines()):
+                    continue
+                citation = expected_quote
+            normalized = " ".join(citation.split())
+            if (not 20 <= len(normalized) <= 380 or not observed.search(normalized)
+                    or nonlocal_method.search(normalized)):
+                continue
+            for pattern, topic in _INSTRUMENT_TOPICS:
+                if pattern.search(normalized):
+                    return topic, citation
+    if (not document.title or len(document.title) > 300
+            or (expected_quote is not None and expected_quote != document.title)
             or not util.find_quote(document.title, original[:2500]).found):
         return None
-    observed = re.compile(r"(?:performed|conducted|recorded|measured|characterized)(?:\s+\w+){0,12}\s+(?:using|with|on|by)|"
-                          r"(?:使用|采用)[^。]{0,40}(?:检测|测量|表征|实测)", re.I)
-    prospective = re.compile(r"\b(?:not|never|could|would|will|planned)\b|拟|计划|尚未|未(?:采用|使用|进行)", re.I)
-    for sentence in re.split(r"(?<=\.)[ \t]+|(?<=[。！？])|\n+", original):
-        sentence = sentence.strip()
-        if not 20 <= len(sentence) <= 380 or not observed.search(sentence) or prospective.search(sentence):
-            continue
-        if focused := next(((topic, sentence) for pattern, topic in _INSTRUMENT_TOPICS
-                            if pattern.search(sentence)), None):
-            return focused
     return next(((topic, document.title) for pattern, topic in _INSTRUMENT_TOPICS
                  if pattern.search(document.title)), None)
 
@@ -429,6 +623,8 @@ def funded_research_owner(document: DocumentVersion, original: str, reference: s
 def verified_faculty_campuses(observations, documents, read_text, *, entity: Entity,
                               config: Config, cutoff: str) -> dict[str, str]:
     """Carry a campus proof across documents only after its faculty original was read."""
+    from ..evidence.academic_originals import academic_profile_has_subject, university_original_matches
+
     unit, person = entity.primary_unit, util.norm_for_match(entity.canonical_name)
     if not unit or not person:
         return {}
@@ -445,14 +641,9 @@ def verified_faculty_campuses(observations, documents, read_text, *, entity: Ent
                 or not (root := campus_root(doc.url, config.policy))):
             continue
         from_directory = doc.source_id == "S33" and util.url_key(doc.url) in directory_hits
-        if not from_directory and not re.search(r"/(?:faculty|people|staff|szdw|szll|jcrc|jzyg)(?:/|\.)",
-                                                  urlsplit(doc.url).path, re.I):
-            continue
         original = read_text(doc_id) or ""
-        if (not from_directory and not publisher_matches(unit, doc.title, original, doc.publisher)):
-            continue
-        headings = (doc.title, *original.splitlines()[:18])
-        if any(util.norm_for_match(heading) == person for heading in headings):
+        if (academic_profile_has_subject(doc, original, entity)
+                and (from_directory or university_original_matches(doc, original, entity, config))):
             roots.setdefault(root, doc_id)
     return roots
 
@@ -467,6 +658,45 @@ def grant_campus_entry_url(url: str, policy) -> str:
     except ValueError:
         return ""
     return url if campus_root(url, policy) else ""
+
+
+def faculty_candidate_roots(items: Iterable[ObservationItem], entity: Entity, config: Config) -> set[str]:
+    """Identify official campus entry points from publisher labels, not a person's name."""
+    policy = config.policy
+    roots = {root for item in items if item.source_id in {"S29", "S33"}
+             and (root := faculty_candidate_campus(
+                 entity.primary_unit or "", grant_campus_entry_url(item.url, policy), item.title,
+                 item.publisher, policy, directory_verified=item.source_id == "S33"))}
+    profile_url = str((entity.attrs or {}).get("profile_url") or "")
+    if supplied := campus_root(grant_campus_entry_url(profile_url, policy), policy):
+        roots.add(supplied)
+    return roots
+
+
+def unrelated_faculty_candidate(item: ObservationItem, entity: Entity, config: Config, roots: set[str],
+                                *, identity_excerpts: Sequence[str] = ()) -> bool:
+    """Skip a same-name personal page when its publisher cannot connect it to the target institution."""
+    title = util.norm_for_match(item.title)
+    unit = entity.primary_unit or ""
+    name = util.norm_for_match(entity.canonical_name)
+    if not roots or not unit or not name or name not in title or item.source_id not in {"S29", "S33"}:
+        return False
+    url = grant_campus_entry_url(item.url, config.policy)
+    root = campus_root(url, config.policy)
+    personal = re.search(r"教师主页|个人主页|中文主页|英文主页|faculty\s+profile", item.title, re.I)
+    if (not root or root in roots or not personal
+            or institution_mentioned(unit, f"{item.title}\n{item.publisher}\n{item.snippet}")):
+        return False
+    labels = [item.publisher, *re.split(r"[-–—_|｜·:：\s]+", item.title)]
+    for label in labels:
+        school = re.match(r"[\u3400-\u9fff]{2,24}?(?:大学|学院|研究院|研究所)", label)
+        if not school:
+            continue
+        appointment = re.compile(rf"{re.escape(school[0])}[^,，。；;:：]{{0,45}}(?:教授|研究员|主任|院长|所长)")
+        if any(appointment.search(quote) and entity.canonical_name in quote
+               and institution_mentioned(unit, quote) for quote in identity_excerpts):
+            return False
+    return True
 
 
 def verified_grant_campuses(observations, documents, read_text, *, entity: Entity,

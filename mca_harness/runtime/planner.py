@@ -39,6 +39,8 @@ from .async_runtime import AsyncRuntime, CancellationToken, ModelBudgetExceeded,
 from .context import PlanningContext, ReadingContext
 from .context_budget import ContextBudget, pack_planning_context, pack_reading_context
 from .llm_stream import ChatCompletionStream
+from .planning_output import parse_planned_action
+from .scheduling import DispatchDeadlineReached, RequestScope, dispatch_request
 from ..tools.async_http import AsyncHttpClient, AsyncHttpError
 
 #: minimum characters of a quote the reading role may propose
@@ -605,6 +607,8 @@ _SYSTEM_ACTIONS = """你是材料客户发掘研究流程中的规划角色。�
 比较两个会产生不同结论的解释，选择能区分它们的原件。target_gap 对应当前判断，expected_evidence 写清所需文种和字段，
 decision_summary 只记录可公开核对的选路依据。失败换入口时保留已核实的对象和标识。
 有 comparison_followups 时，先检查返回的相关事实是否真的包含判别字段，再调整判断或下一条检索。
+unresolved_document_fields 记录原件未能回答的字段，可按其中的 DOI、标题和 verify_next 选择最能补证的文种。
+论文方法、贡献声明、资助登记分别核实际制样与测试、执行分工、负责人及项目用途。保留同一工作或项目的标识。
 中文网页发现：Q05/Q06/Q26 可搭配来源 S29，由你自行写出 params.query；
 优先 site:官方域名、机构全称、项目编号、负责人；从公告摘要提取项目编号/负责人/承担/参与单位，
 生成下一轮精确查询。搜索结果只是线索，不能当成已核事实。"""
@@ -613,7 +617,9 @@ _SYSTEM_CLAIMS = """你是材料客户发掘研究流程中的阅读角色。只
 {"claims":[{"judgment_key":"","dimension":"","fact":"","quote":"","locator":"",
 "document_id":"","support":"support|rebuttal|background","proposed_anchor":null,
 "applicable_unit":"","claim_scope":"unit|group|institution","fact_class":""}]}
-约束：quote 必须逐字来自给定原文；一条事实只表达一个可核判断；无法确认时输出 {"claims":[]}。"""
+约束：quote 必须逐字来自给定原文，一条事实只表达一个可核判断。
+论文的样品制备、测试结果、论文署名和执行人分开陈述。若只核到方向或方法，保留原文直接支持的档位。
+无法确认任何事实时输出 {"claims":[]}。"""
 
 
 class _LlmOutputLimit(ConfigError):
@@ -636,6 +642,14 @@ class LlmPlanner:
         self._async_runtime: AsyncRuntime | None = None
         self._http_client: AsyncHttpClient | None = None
         self._model_call_hook = None
+        self._request_scope: RequestScope | None = None
+
+    def fork_for_opportunity(self) -> LlmPlanner:
+        """Give the opportunity its own model hooks and async runtime."""
+        return LlmPlanner(self.config, self.llm, self.fallback, cancel_token=self.cancel_token)
+
+    def set_request_scope(self, scope: RequestScope) -> None:
+        self._request_scope = scope
 
     @property
     def last_error(self) -> str:
@@ -678,15 +692,18 @@ class LlmPlanner:
         return self._async_runtime, self._http_client
 
     # -- transport -------------------------------------------------------- #
-    def _chat(self, system: str, user: str, *, max_tokens: int | None = None,
-              timeout: float | None = None) -> dict:
+    def _chat(
+        self, system: str, user: str, *, max_tokens: int | None = None,
+        timeout: float | None = None, proposal_tool: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        use_stream = self.llm.stream and proposal_tool is None
         call_timeout = float(timeout if timeout is not None else self.llm.timeout)
         call_max_tokens = int(max_tokens if max_tokens is not None else self.llm.max_tokens)
         payload = {
             "model": self.llm.model,
             "temperature": self.llm.temperature,
             "max_tokens": call_max_tokens,
-            "stream": self.llm.stream,
+            "stream": use_stream,
             "messages": [
                 {"role": "system", "content": system},
                 {"role": "user", "content": user},
@@ -695,32 +712,46 @@ class LlmPlanner:
         if self.llm.top_p is not None:
             payload["top_p"] = self.llm.top_p
         payload.update(self.llm.structured_options())
+        if proposal_tool is not None:
+            payload.pop("response_format", None)
+            payload["tools"] = [{"type": "function", "function": proposal_tool}]
+            payload["tool_choice"] = "auto"
         headers = {"Content-Type": "application/json"}
-        if self.llm.stream:
+        if use_stream:
             headers["Accept"] = "text/event-stream"
         if self.llm.api_key:
             headers["Authorization"] = f"Bearer {self.llm.api_key}"
         url = self.llm.base_url.rstrip("/") + "/chat/completions"
         runtime, client = self._ensure_async()
         for attempt in range(2):
-            if self._model_call_hook is not None:
-                self._model_call_hook()
             stream = (ChatCompletionStream(getattr(self._proposal_state, "stream_hook", None))
-                      if self.llm.stream else None)
+                      if use_stream else None)
             stream_args = {"on_chunk": stream.feed} if stream is not None else {}
-            try:
-                response = runtime.run(
-                    client.post_json(url, payload, headers=headers, timeout=call_timeout,
+
+            def send(remaining: float | None) -> Any:
+                allowed = call_timeout if remaining is None else min(call_timeout, remaining)
+                return runtime.run(
+                    client.post_json(url, payload, headers=headers, timeout=allowed,
                                      token=self.cancel_token, **stream_args),
-                    timeout=call_timeout + 1.0, token=self.cancel_token)
+                    timeout=allowed + 1.0, token=self.cancel_token,
+                )
+
+            try:
+                response = dispatch_request(
+                    self._request_scope, urlsplit(url).hostname or "model", send,
+                    resource="model", before_send=self._model_call_hook,
+                )
                 break
+            except DispatchDeadlineReached as exc:
+                raise ConfigError("研究批次已到截止时间") from exc
             except TimeoutError as exc:
                 raise ConfigError("LLM request timeout") from exc
             except (ConnectionError, ssl.SSLEOFError) as exc:
                 if attempt:
                     raise ConfigError(f"LLM connection failed: {type(exc).__name__}") from exc
             except AsyncHttpError as exc:
-                raise ConfigError(f"LLM HTTP/协议错误（HTTP {exc.status or '—'}）") from exc
+                raise ConfigError(f"LLM HTTP/协议错误（HTTP {exc.status or '—'}）",
+                                  detail={"http_status": exc.status}) from exc
         if stream is not None and (stream.has_events
                                    or "text/event-stream" in response.headers.get("content-type", "")):
             content = stream.finish()
@@ -728,18 +759,22 @@ class LlmPlanner:
         else:
             try:
                 choice = response.json()["choices"][0]
-                content = choice["message"].get("content")
+                message = choice["message"]
+                content = message.get("content")
                 finish_reason = choice.get("finish_reason")
             except (UnicodeError, ValueError) as exc:
-                raise ConfigError("LLM response body is not JSON") from exc
+                raise ConfigError("LLM response body is not JSON", detail={"llm_output_format": True}) from exc
             except (KeyError, IndexError, TypeError, AttributeError) as exc:
-                raise ConfigError("LLM response missing choices") from exc
+                raise ConfigError("LLM response missing choices", detail={"llm_output_format": True}) from exc
+            if proposal_tool is not None:
+                return _extract_proposal_call(message, proposal_tool["name"], finish_reason)
         try:
             return _extract_json(content)
         except (ConfigError, ValueError) as exc:
             if finish_reason == "length":
-                raise _LlmOutputLimit("LLM output token limit reached before valid JSON") from exc
-            raise ConfigError("LLM message contains no valid JSON object") from exc
+                raise _LlmOutputLimit("LLM output token limit reached before valid JSON",
+                                      detail={"llm_output_format": True}) from exc
+            raise ConfigError("LLM message contains no valid JSON object", detail={"llm_output_format": True}) from exc
 
     def _chat_claims(self, system: str, user: str) -> dict:
         """Call ``_chat`` with reading limits when the transport supports them.
@@ -756,10 +791,14 @@ class LlmPlanner:
             kwargs["timeout"] = self.llm.reading_timeout
         try:
             return self._chat(system, user, **kwargs)
-        except _LlmOutputLimit:
-            if kwargs.get("max_tokens", self.llm.max_tokens) >= self.llm.max_tokens:
+        except ConfigError as error:
+            if not error.detail.get("llm_output_format"):
                 raise
-            return self._chat(system, user, **{**kwargs, "max_tokens": self.llm.max_tokens})
+            if "max_tokens" in kwargs and kwargs["max_tokens"] < self.llm.max_tokens:
+                kwargs["max_tokens"] = self.llm.max_tokens
+            repair = ("\n上次输出未形成完整的 JSON。先保留有原句的关键事实与完整的分析说明，"
+                      "精简次要候选，返回一个闭合的 JSON 对象。")
+            return self._chat(system + repair, user, **kwargs)
 
     def _reading_payload(self, ctx: ReadingContext, budget: ContextBudget, *, question: str = "",
                          diversify_passages: bool = True) -> dict:
@@ -801,9 +840,8 @@ class LlmPlanner:
             data = self._chat(_SYSTEM_ACTIONS, user)
             proposals: list[ActionProposal] = []
             for raw in (data.get("actions") or [])[:3]:
-                try:
-                    proposal = ActionProposal.from_dict(raw)
-                except (KeyError, TypeError, ValueError):
+                proposal = parse_planned_action(raw)
+                if proposal is None:
                     continue
                 self._apply_action_defaults(proposal, ctx)
                 proposals.append(proposal)
@@ -820,7 +858,8 @@ class LlmPlanner:
     def propose_claims(self, ctx: ReadingContext) -> list[ClaimProposal]:
         self.last_error = ""
         try:
-            payload = self._reading_payload(ctx, ContextBudget.from_config(self.config))
+            payload = self._reading_payload(ctx, ContextBudget.from_config(self.config),
+                                            question=ctx.question if ctx.rule_verified_facts else "")
             user = json.dumps(payload, ensure_ascii=False)
             data = self._chat_claims(_SYSTEM_CLAIMS, user)
             proposals: list[ClaimProposal] = []
@@ -836,6 +875,29 @@ class LlmPlanner:
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
             return self.fallback.propose_claims(ctx)
+
+
+def _extract_proposal_call(
+    message: dict[str, Any], expected_name: str, finish_reason: str | None,
+) -> dict[str, Any]:
+    if finish_reason == "length":
+        raise _LlmOutputLimit(
+            "LLM output token limit reached before tool arguments",
+            detail={"llm_output_format": True},
+        )
+    try:
+        call, = message["tool_calls"]
+        function = call["function"]
+        if call.get("type") == "function" and function.get("name") == expected_name:
+            arguments = json.loads(function["arguments"])
+            if isinstance(arguments, dict):
+                return arguments
+    except (AttributeError, KeyError, TypeError, ValueError):
+        pass
+    raise ConfigError(
+        "LLM response must contain one valid proposal function call",
+        detail={"llm_output_format": True},
+    )
 
 
 def _extract_json(content: Any) -> dict:

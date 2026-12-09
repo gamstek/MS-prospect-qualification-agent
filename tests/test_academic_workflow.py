@@ -6,8 +6,9 @@ from dataclasses import replace
 from pathlib import Path
 
 from mca_harness import app
+from mca_harness.academic_papers import COOPERATIVE_PAPER_TASK_REASON
 from mca_harness.decision import scoring, tiers
-from mca_harness.domain import AccessLevel, ClaimStatus, Confidence, Support, Tier, Track, WindowStatus
+from mca_harness.domain import AccessLevel, ClaimStatus, Support, Tier, Track, WindowStatus
 from mca_harness.evidence.gap import build_gaps
 from mca_harness.reporting.workbook import _rows_tiered
 from mca_harness.store import open_store
@@ -50,7 +51,7 @@ class AcademicWorkflowTests(unittest.TestCase):
         self.assertEqual(score.academic_workflow.intent.status, "pending")
         self.assertEqual(score.academic_workflow.need.status, "waiting")
         self.assertIsNone(score.academic_workflow.pilot)
-        score = replace(score, s=90.0, confidence=Confidence.MEDIUM, complete=True)
+        score = replace(score, s=90.0, complete=True)
         self.assertEqual(tiers.tier_for(score, self.opp, [self.task], CFG), Tier.VERIFY)
         self.assertEqual(build_gaps(self.opp, score, [self.task], CFG, run_id=self.opp.run_id)[0].reason_code,
                          "G_ACADEMIC_INTENT")
@@ -67,6 +68,19 @@ class AcademicWorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.pilot.stage, "单机")
         self.assertEqual(type(score).from_dict(score.to_dict()).academic_workflow, workflow)
         self.assertEqual(workflow, self.score([self.task, self.intent, *self.need]).academic_workflow)
+
+    def test_cooperative_paper_scores_direction_without_binding_lab_execution(self) -> None:
+        paper_task = replace(self.task, reasons=(COOPERATIVE_PAPER_TASK_REASON,))
+        claims = [paper_task, self.intent, *self.need]
+        score = self.score(claims)
+        self.assertEqual(score.dimensions["direction"].anchor, 3)
+        self.assertEqual(score.academic_workflow.association.status, "pending")
+        self.assertIsNone(score.academic_workflow.pilot)
+        self.assertIn("Q03", next(gap.suggested_cards for gap in
+            build_gaps(self.opp, score, claims, CFG, run_id=self.opp.run_id)
+            if gap.reason_code == "G_ACADEMIC_ASSOCIATION"))
+        self.assertFalse(tiers._hard_gate_evidence(self.opp, claims, CFG))
+        self.assertTrue(tiers._hard_gate_evidence(self.opp, [*claims, self.task], CFG))
 
     def test_unbound_identity_and_institution_only_intent_do_not_promote(self) -> None:
         for claim_scope in ("institution", "unit"):
@@ -135,14 +149,16 @@ class AcademicWorkflowTests(unittest.TestCase):
         self.assertEqual(workflow.need.reason, "已核瓶颈与建设标的的对应关系待核")
 
     def test_workbook_uses_the_frozen_gate(self) -> None:
+        columns = next(sheet["columns"] for sheet in CFG.report_map["workbook"]["sheets"] if sheet["source"] == "tiered")
+        pilot_column = columns.index("试点配置")
         claims = [self.task, *self.need]
         score = self.score(claims)
         row = _rows_tiered([score], [self.entity], [self.opp], CFG, claims)[0]
-        self.assertTrue(row[14].startswith("需求方案待放行"))
+        self.assertTrue(row[pilot_column].startswith("需求方案待放行"))
         claims.append(self.intent)
         score = self.score(claims)
         row = _rows_tiered([score], [self.entity], [self.opp], CFG, claims)[0]
-        self.assertTrue(row[14].startswith("单机｜"))
+        self.assertTrue(row[pilot_column].startswith("单机｜"))
 
     def test_normal_batch_persists_decisions_and_explains_the_block_in_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

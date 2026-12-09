@@ -27,11 +27,12 @@ MAX_BODY_BYTES = 8 * 1024 * 1024
 
 class AsyncHttpError(RuntimeError):
     def __init__(self, message: str, *, url: str = "", status: int | None = None,
-                 body: bytes = b"") -> None:
+                 body: bytes = b"", headers: Mapping[str, str] | None = None) -> None:
         super().__init__(message)
         self.url = url
         self.status = status
         self.body = body
+        self.headers = headers or {}
 
 
 @dataclass
@@ -219,7 +220,7 @@ class AsyncHttpClient:
         if response.status < 200 or response.status >= 300:
             raise AsyncHttpError(
                 f"HTTP {response.status} from {url}",
-                url=url, status=response.status, body=response.body)
+                url=url, status=response.status, body=response.body, headers=response.headers)
         return response
 
     async def get(

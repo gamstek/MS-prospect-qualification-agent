@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
+from ..academic_funding import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
 from ..academic_identity import author_metadata_lines
 from ..reader import strip_markup
 from .base import (
@@ -177,6 +178,15 @@ class CrossrefConnector(BaseConnector):
                                  request=request.to_dict())
         info = _work_info(work)
         abstract = info["abstract"]
+        funders = work.get("funder") or ()
+        funding = index_funding_records(
+            (funder.get("name"), award)
+            for funder in funders if isinstance(funder, Mapping)
+            and isinstance(funder.get("award"), (tuple, list))
+            for award in funder["award"]
+        ) if isinstance(funders, (tuple, list)) else []
+        if funding:
+            info["identifiers"][INDEX_FUNDING_RECORDS] = funding
         text = "\n".join(
             part for part in (
                 f"标题：{info['title']}" if info.get("title") else "",
@@ -184,6 +194,7 @@ class CrossrefConnector(BaseConnector):
                 f"出版日：{info['publish_date']}" if info.get("publish_date") else "",
                 f"出版者：{info['publisher']}" if info.get("publisher") else "",
                 *author_metadata_lines(info["raw"]["authorships"]),
+                *(index_funding_line(record) for record in funding),
                 f"摘要：{abstract}" if abstract else "",
             ) if part
         ) or abstract

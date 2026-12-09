@@ -15,7 +15,7 @@ The script does **not** fabricate evidence.  For every record it stores:
 The China Government Procurement award page returned HTTP 403 on the capture
 date, so that fixture is a *manual transcription* of the facts recorded in the
 V2 design (project number, second tender, amount, award date); it is marked
-``manual_transcription`` and capped at medium confidence by the verifier.
+``manual_transcription`` and subject to the verifier's anchor cap of four.
 
 Claims annotations live in ``claims.json`` files written by
 ``scripts/annotate_public_records.py`` after a human/agent review of the

@@ -94,7 +94,6 @@ _TIER_CN: dict[str, str] = {
     "verify": "待验证名单",
     "excluded": "排除/不建议名单",
 }
-_CONFIDENCE_CN: dict[str, str] = {"high": "高", "medium": "中", "low": "低"}
 _TRACK_CN: dict[str, str] = {"academic": "学术", "industry": "产业"}
 _TRACK_TITLE_FALLBACK: dict[str, str] = {
     "academic": "学术客户",
@@ -136,7 +135,6 @@ _CONCLUSION_KEYS: tuple[str, ...] = (
     "text",
     "status",
     "evidence_ids",
-    "confidence",
     "tier",
     "coverage",
     "gaps",
@@ -151,7 +149,6 @@ _OPPORTUNITY_KEYS: tuple[str, ...] = (
     "l",
     "u",
     "coverage",
-    "confidence",
     "complete",
     "evidence_ids",
 )
@@ -166,7 +163,6 @@ _EVIDENCE_KEYS: tuple[str, ...] = (
     "document_id",
     "source_id",
     "status",
-    "confidence",
     "fact_class",
 )
 _GAP_KEYS: tuple[str, ...] = (
@@ -288,10 +284,6 @@ def _claim_status(claim: Any) -> str:
     return _enum_str(_attr(claim, "status", ""))
 
 
-def _claim_confidence(claim: Any) -> str:
-    return _enum_str(_attr(claim, "confidence", ""))
-
-
 def _track_of(obj: Any) -> str:
     return _enum_str(_attr(obj, "track", ""))
 
@@ -302,10 +294,6 @@ def _track_rank(track: str) -> int:
 
 def _tier_value(score: Any) -> str:
     return _enum_str(_attr(score, "tier", None))
-
-
-def _confidence_value(score: Any) -> str:
-    return _enum_str(_attr(score, "confidence", None))
 
 
 def _dimension_cn(value: Any) -> str:
@@ -359,7 +347,6 @@ def _claim_record(claim: Any) -> dict[str, Any]:
         "document_id": _raw_text(_attr(claim, "document_id", "")),
         "source_id": _raw_text(_attr(claim, "source_id", "")),
         "status": _claim_status(claim),
-        "confidence": _claim_confidence(claim),
         "fact_class": _raw_text(_attr(claim, "fact_class", "")),
     }
 
@@ -508,7 +495,6 @@ def _make_conclusion(*, run_id: str, opportunity_id: str, entity_id: str, track:
     """Build one conclusion strictly from accepted evidence + frozen score."""
     ids = sorted(set(_str_list(evidence_ids)))
     tier = _tier_value(score) if score is not None else ""
-    confidence = _confidence_value(score) if score is not None else ""
     coverage = _num(_attr(score, "coverage", None)) if score is not None else None
 
     if score is None:
@@ -522,10 +508,9 @@ def _make_conclusion(*, run_id: str, opportunity_id: str, entity_id: str, track:
         status = "supported"
         total_text = _fmt_num(_attr(score, "s", None), default=_MARKER)
         tier_text = _TIER_CN.get(tier, tier or _MARKER)
-        confidence_text = _CONFIDENCE_CN.get(confidence, confidence or _MARKER)
         coverage_text = _fmt_num(coverage, default=_MARKER)
         text = (
-            f"已形成正式总分 S={total_text}（档位：{tier_text}；机会置信：{confidence_text}；"
+            f"已形成正式总分 S={total_text}（档位：{tier_text}；"
             f"覆盖率：{coverage_text}）：结论仅基于冻结评分与 {len(ids)} 条已接纳证据，"
             "不作超出证据的业务判断。"
         )
@@ -561,7 +546,6 @@ def _make_conclusion(*, run_id: str, opportunity_id: str, entity_id: str, track:
         "text": text,
         "status": status,
         "evidence_ids": ids,
-        "confidence": confidence or None,
         "tier": tier or None,
         "coverage": coverage,
         "gaps": sorted(set(_str_list(gap_codes))),
@@ -594,7 +578,6 @@ def _build_opportunities(*, score_map: Mapping[str, Any], opp_map: Mapping[str, 
             "l": _num(_attr(score, "l", None)),
             "u": _num(_attr(score, "u", None)),
             "coverage": _num(_attr(score, "coverage", None)),
-            "confidence": _confidence_value(score) or None,
             "complete": bool(_attr(score, "complete", False)),
             "evidence_ids": _bound_accepted_claim_ids(score, opportunity_id, claim_map),
         }
@@ -973,8 +956,6 @@ def validate_analysis(analysis: dict, *, claims: Any, documents: Any, scores: An
         for key in ("s", "l", "u", "coverage"):
             if not _num_equal(record.get(key), _attr(score, key, None)):
                 errors.append(f"机会 {opportunity_id} 的 {key} 与冻结评分不一致")
-        if _norm_opt(record.get("confidence")) != _confidence_value(score):
-            errors.append(f"机会 {opportunity_id} 的置信度与冻结评分不一致")
         if _norm_opt(record.get("tier")) != _tier_value(score):
             errors.append(f"机会 {opportunity_id} 的档位与冻结评分不一致")
         if bool(record.get("complete")) != bool(_attr(score, "complete", False)):
@@ -1065,8 +1046,6 @@ def validate_analysis(analysis: dict, *, claims: Any, documents: Any, scores: An
                         f"结论 {conclusion_id} 的证据不在冻结评分绑定的已接纳证据中")
                 if _num_equal(record.get("coverage"), _attr(score, "coverage", None)) is False:
                     errors.append(f"结论 {conclusion_id} 的 coverage 与冻结评分不一致")
-                if _norm_opt(record.get("confidence")) != _confidence_value(score):
-                    errors.append(f"结论 {conclusion_id} 的置信度与冻结评分不一致")
                 if _norm_opt(record.get("tier")) != _tier_value(score):
                     errors.append(f"结论 {conclusion_id} 的档位与冻结评分不一致")
             if opportunity_index and opportunity_id not in opportunity_index:
@@ -1342,7 +1321,6 @@ def _render_conclusions_section(meta: Mapping[str, Any],
         for conclusion in track_conclusions:
             status = _enum_str(conclusion.get("status"))
             status_text = _STATUS_CN.get(status, status or _MARKER)
-            confidence = _enum_str(conclusion.get("confidence"))
             tier = _enum_str(conclusion.get("tier"))
             gaps = _str_list(conclusion.get("gaps"))
             evidence_ids = _str_list(conclusion.get("evidence_ids"))
@@ -1352,8 +1330,7 @@ def _render_conclusions_section(meta: Mapping[str, Any],
                 f"对象 {_display(conclusion.get('entity'))}；状态：{status_text}）")
             lines.append(f"  - 结论：{_plain_text(_display(conclusion.get('text')), limit=600)}")
             lines.append(
-                f"  - 置信：{_CONFIDENCE_CN.get(confidence, confidence or _MARKER)}；"
-                f"档位：{_TIER_CN.get(tier, tier or _MARKER)}；"
+                f"  - 档位：{_TIER_CN.get(tier, tier or _MARKER)}；"
                 f"覆盖率：{_display(conclusion.get('coverage'))}")
             lines.append(
                 f"  - 证据 ID：{'、'.join(evidence_ids) if evidence_ids else _MARKER}")
@@ -1374,7 +1351,6 @@ def _render_opportunities_section(
     for record in opportunities:
         track = _enum_str(record.get("track"))
         tier = _enum_str(record.get("tier"))
-        confidence = _enum_str(record.get("confidence"))
         evidence_ids = _str_list(record.get("evidence_ids"))
         rows.append((
             _display(record.get("opportunity_id")),
@@ -1386,13 +1362,12 @@ def _render_opportunities_section(
             _display(record.get("l")),
             _display(record.get("u")),
             _display(record.get("coverage")),
-            _CONFIDENCE_CN.get(confidence, confidence or _MARKER),
             _display(record.get("complete")),
             "、".join(evidence_ids) if evidence_ids else _MARKER,
         ))
     lines.extend(_table(
         ["机会 ID", "对象", "执行单元", "路径", "档位", "S", "L", "U",
-         "覆盖率", "置信", "完整", "证据 ID"],
+         "覆盖率", "完整", "证据 ID"],
         rows))
     lines.append("")
     lines.append("- 无正式总分的行 S 记为“无／不适用”，L–U 为冻结区间；"

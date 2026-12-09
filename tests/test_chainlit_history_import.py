@@ -107,6 +107,42 @@ class HistoryImportTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("样本股份有限公司（产业轨迹）", intro)
         self.assertIn("2026-12-02 01:41:22（北京时间）", intro)
 
+    async def test_restores_radar_at_the_same_position_in_each_report_preview(self):
+        report_dir = self.make_ledger("archive/charted", "charted") / "reports"
+        report_dir.mkdir()
+        chart = "q-radar-0123456789abcdef.png"
+        missing = "q-radar-0000000000000000.png"
+        invalid = "q-radar-ffffffffffffffff.png"
+        chart_data = b"\x89PNG\r\n\x1a\nfixture"
+        (report_dir / chart).write_bytes(chart_data)
+        (report_dir / invalid).write_bytes(b"not PNG")
+        markdown = (
+            f"# 评估\n\n![七维 Q 卡核验雷达图]({chart})\n\n"
+            f"![七维 Q 卡核验雷达图]({missing})\n\n"
+            f"![七维 Q 卡核验雷达图]({invalid})\n\n## 评估结论\n"
+        )
+        for name in ("summary.md", "report.md"):
+            (report_dir / name).write_text(markdown, encoding="utf-8")
+
+        self.assertEqual(await import_run_history(self.layer, self.root, "local"), 1)
+        record = self.layer.saved["local", "charted"]
+        _, summary_step, detail_step = record["steps"]
+        reader, = (item for item in record["elements"] if item["type"] == "text")
+        images = {item["forId"]: item for item in record["elements"] if item["mime"] == "image/png"}
+        self.assertEqual(set(images), {summary_step["id"], detail_step["id"]})
+        contents = (summary_step["output"], reader["content"])
+        for step, content in zip((summary_step, detail_step), contents):
+            image = images[step["id"]]
+            url = f"/mca-history/file/{record['thread_id']}/{image['id']}?inline=true"
+            self.assertEqual(image["content"], chart_data)
+            self.assertTrue(content.startswith(f"# 评估\n\n![七维 Q 卡核验雷达图]({url})"))
+            self.assertNotIn(missing, content)
+            self.assertNotIn(invalid, content)
+        markdown_file, = (
+            item for item in record["elements"] if item["name"] == "详细评估.md"
+        )
+        self.assertEqual(markdown_file["content"], (report_dir / "report.md").read_bytes())
+
     async def test_skips_active_multiobject_corrupt_and_uncheckpointed_ledgers(self):
         self.make_ledger("working", "working", status=RunStatus.RUNNING)
         self.make_ledger("archive/batch", "batch", entities=2)

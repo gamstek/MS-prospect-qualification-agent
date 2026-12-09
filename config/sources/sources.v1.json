@@ -1,5 +1,5 @@
 {
-  "version": "2.14.2",
+  "version": "2.14.3",
   "sources": [
     {
       "source_id": "S01",
@@ -1134,7 +1134,7 @@
     },
     {
       "source_id": "S39",
-      "name": "Europe PMC 开放论文方法与结果原件",
+      "name": "开放论文方法、结果与补充材料",
       "url": "https://www.ebi.ac.uk/europepmc/webservices/rest",
       "connector": "open_paper_methods",
       "access": "public_web",
@@ -1151,7 +1151,8 @@
           "title",
           "url",
           "methods",
-          "results"
+          "results",
+          "supplementary_materials"
         ],
         "per_source_limit": 1
       },
@@ -1159,7 +1160,7 @@
         "paper"
       ],
       "enabled_by_default": true,
-      "notes": "按已发现的 DOI 或 PMCID 查询公开开放 XML。核对标识和原始发表日，保存可定位的方法与结果；无开放正文时保留缺口。"
+      "notes": "按 DOI 或 PMCID 定位开放方法与结果。档案无全文时可按原论文 DOI 核验并读取 Figshare 公开 PDF 补充材料。"
     },
     {
       "source_id": "S40",

@@ -10,7 +10,7 @@ from ... import util
 from ...academic_papers import without_reference_tooltips
 from ...domain import AccessLevel, DocType, ObsStatus
 from ..base import HttpRequest, TransportError, build_document, classify_http_status, html_headers
-from ..reader import decode_body, extract_document_text, looks_like_challenge
+from ..reader import decode_body, extract_document_text, html_to_text, looks_like_challenge
 
 
 _LANDINGS = {
@@ -25,6 +25,8 @@ _LANDINGS = {
 _MDPI = {"w": "water", "app": "applsci", "en": "energies", "ma": "materials", "fractalfract": "fractalfract"}
 _CROSSREF = "https://api.crossref.org/works/"
 _SPRINGER_ARTICLES = "https://link.springer.com/article/"
+_ELSEVIER_DOI = "10.1016/"
+_SCIENCEDIRECT_ARTICLES = "https://www.sciencedirect.com/science/article/pii/"
 _PUBLIC_ARTICLE_READER = "https://r.jina.ai/"
 _BODY_LIMIT = 16 * 1024 * 1024
 _MDPI_PDF_LIMIT = 64 * 1024 * 1024
@@ -48,6 +50,8 @@ def publisher_route(doi: str) -> str:
             return base + doi
     if doi.startswith("10.1007/"):
         return _SPRINGER_ARTICLES + doi
+    if doi.startswith(_ELSEVIER_DOI):
+        return _CROSSREF + doi
     if re.fullmatch(r"10\.3390/([a-z]+)[0-9]+", doi) and re.match(r"10\.3390/([a-z]+)", doi)[1] in _MDPI:
         return _CROSSREF + doi
     return ""
@@ -239,12 +243,14 @@ def _mdpi_pdf(work, doi):
 
 
 _EXPERIMENT_SECTION = re.compile(r"^(?:experimental(?: section| methods?)?|materials and methods|methods)$", re.I)
-_ARTICLE_SECTIONS = {"abstract": "body", "acknowledgements": "attribution", "acknowledgments": "attribution",
+_ARTICLE_SECTIONS = {"abstract": "body", "acknowledgement": "attribution", "acknowledgment": "attribution",
+                     "acknowledgements": "attribution", "acknowledgments": "attribution",
                      "funding": "attribution", "contributions": "attribution", "author contributions": "attribution",
+                     "credit authorship contribution statement": "attribution", "data availability": "attribution",
                      "results": "results", "results and discussion": "results"}
 
 
-def _springer_sections(body):
+def _publisher_sections(body):
     role, heading, lines = "", "", []
     for line in body.splitlines():
         if match := re.match(r"^#{1,6}\s+(.+?)\s*$", line):
@@ -254,7 +260,8 @@ def _springer_sections(body):
             key = heading.casefold()
             role = ("methods" if _EXPERIMENT_SECTION.fullmatch(heading) else _ARTICLE_SECTIONS.get(key, "")
                     if line.startswith("## ") or key in _ARTICLE_SECTIONS else role)
-            if re.match(r"^(?:similar content|author information|ethics|rights and permissions|references)", key):
+            if re.match(r"^(?:similar content|author information|ethics|rights and permissions|references|"
+                        r"declaration of competing interest|competing interests|appendix)", key):
                 role = ""
             lines = []
         elif role and not line.lstrip().startswith(("![", "[![")) and (text := util.norm_text(line)):
@@ -263,22 +270,28 @@ def _springer_sections(body):
         yield role, heading, lines
 
 
-def _springer_document(request, ctx, doi, rendered, work):
+def _rendered_article(rendered, url, title):
     header, marker, body = rendered.partition("Markdown Content:")
     identity = re.search(r"^URL Source:\s*(\S+)\s*$", header, flags=re.M)
-    if not marker or not identity or identity[1] != request.url:
-        return None
-    title = next(iter(work.get("title") or ()), "")
+    if not marker or not identity or identity[1] != url:
+        return ""
     rendered_title = re.search(r"^Title:\s*(.+)$", header, flags=re.M)
     canonical_title = util.norm_for_match(title).casefold()
     if not rendered_title or len(canonical_title) < 16 or canonical_title not in util.norm_for_match(rendered_title[1]).casefold():
+        return ""
+    return body
+
+
+def _registered_article_document(request, ctx, doi, url, body, work, *, backend):
+    title = next(iter(work.get("title") or ()), "")
+    if not body or not title:
         return None
     authors = [{"name": " ".join(filter(None, (row.get("given"), row.get("family")))),
                 "institutions": [aff["name"] for aff in row.get("affiliation", ()) if aff.get("name")]}
                for row in work.get("author", ()) if row.get("family")]
     text = f"题名：{title}\nDOI：{doi}\n作者：" + "、".join(row["name"] for row in authors)
-    ranked = sorted(_springer_sections(without_reference_tooltips(body)), key=lambda section:
-                    {"methods": 0, "attribution": 1, "results": 2, "body": 3}[section[0]])
+    ranked = sorted(_publisher_sections(without_reference_tooltips(body)), key=lambda section:
+                    {"attribution": 0, "methods": 1, "results": 2, "body": 3}[section[0]])
     visible = []
     for role, heading, lines in ranked:
         prefix = f"\n\n【正文节：{heading}】\n"
@@ -290,10 +303,48 @@ def _springer_document(request, ctx, doi, rendered, work):
     if not any(section["role"] == "methods" for section in visible):
         return None
     journal = next(iter(work.get("container-title") or ()), "")
-    return _document(request, ctx, request.url, text, title, journal, _crossref_publication(work), doi,
+    return _document(request, ctx, url, text, title, journal, _crossref_publication(work), doi,
                      AccessLevel.ARTICLE_TEXT, authors, (), sections=visible,
-                     extra_identifiers={"public_render_backend": "jina_reader", "registered_license": "Creative Commons"},
-                     notes="出版方 URL、Crossref DOI 和开放许可均已核对，通过公开阅读服务留存原文段落")
+                     extra_identifiers={"public_render_backend": backend,
+                                        **({"registered_license": "Creative Commons"} if backend == "jina_reader" else {})},
+                     notes="已核对出版方入口与登记 DOI，留存方法、作者贡献及致谢等可见原文")
+
+
+def _open_license(work):
+    return any(urlsplit(row.get("URL", "")).hostname == "creativecommons.org"
+               and urlsplit(row.get("URL", "")).path.startswith(("/licenses/", "/publicdomain/"))
+               for row in work.get("license", ()))
+
+
+def _sciencedirect_landing(work):
+    primary = (work.get("resource") or {}).get("primary") or {}
+    url = str(primary.get("URL") or "")
+    match = re.fullmatch(r"https?://(?:linkinghub\.elsevier\.com/retrieve/pii/|"
+                         r"www\.sciencedirect\.com/science/article/pii/)([A-Z0-9]{17})", url, re.I)
+    return _SCIENCEDIRECT_ARTICLES + match[1].upper() if match else ""
+
+
+def _read_sciencedirect(request, ctx, doi, work, fetch):
+    url = _sciencedirect_landing(work)
+    if not url:
+        return None
+    response = fetch(url, "text/html")
+    if response is not None and response.status == 200:
+        source = decode_body(response.body, response.content_type)
+        metadata = _Citations()
+        metadata.feed(source)
+        if metadata.first("doi").casefold() == doi and not looks_like_challenge(source[:1800]):
+            marked = re.sub(r"(?i)<h([1-6])\b[^>]*>", lambda match: match[0] + "#" * int(match[1]) + " ", source)
+            text, _ = html_to_text(marked)
+            if document := _registered_article_document(request, ctx, doi, url, text, work, backend="publisher_html"):
+                return document
+    if ctx.policy and ctx.policy.get("academic_open_article_renderer", False) and _open_license(work):
+        rendered = fetch(_PUBLIC_ARTICLE_READER + url, "text/plain")
+        if rendered is not None and rendered.status == 200:
+            title = next(iter(work.get("title") or ()), "")
+            body = _rendered_article(decode_body(rendered.body, rendered.content_type), url, title)
+            return _registered_article_document(request, ctx, doi, url, body, work, backend="jina_reader")
+    return None
 
 
 def read_publisher_paper(request, ctx, *, transport, timeout, doi):
@@ -305,10 +356,11 @@ def read_publisher_paper(request, ctx, *, transport, timeout, doi):
     def fetch(url, accept, *, limit=_BODY_LIMIT):
         nonlocal count
         parts = urlsplit(url)
-        licensed_renderer = (url == _PUBLIC_ARTICLE_READER + request.url
-                             and request.url.startswith(_SPRINGER_ARTICLES)
-                             and ctx.policy and ctx.policy.get("academic_open_article_renderer", False)
-                             and ctx.policy.domain_allowed(request.url))
+        render_target = url.removeprefix(_PUBLIC_ARTICLE_READER) if url.startswith(_PUBLIC_ARTICLE_READER) else ""
+        licensed_renderer = (render_target and ctx.policy and ctx.policy.get("academic_open_article_renderer", False)
+                             and ctx.policy.domain_allowed(render_target)
+                             and ((render_target == request.url and request.url.startswith(_SPRINGER_ARTICLES))
+                                  or (doi.startswith(_ELSEVIER_DOI) and render_target.startswith(_SCIENCEDIRECT_ARTICLES))))
         if (parts.scheme != "https" or parts.netloc != parts.hostname or parts.fragment
                 or (ctx.policy and not ctx.policy.domain_allowed(url) and not licensed_renderer)):
             return None
@@ -327,13 +379,12 @@ def read_publisher_paper(request, ctx, *, transport, timeout, doi):
             registration = fetch(_CROSSREF + doi, "application/json")
             if registration is not None and registration.status == 200:
                 work = registration.json()["message"]
-                licensed = any(urlsplit(row.get("URL", "")).hostname == "creativecommons.org"
-                               and urlsplit(row.get("URL", "")).path.startswith(("/licenses/", "/publicdomain/"))
-                               for row in work.get("license", ()))
-                if str(work.get("DOI") or "").casefold() == doi and licensed:
+                if str(work.get("DOI") or "").casefold() == doi and _open_license(work):
                     result = fetch(_PUBLIC_ARTICLE_READER + request.url, "text/plain")
                     if result is not None and result.status == 200:
-                        doc = _springer_document(request, ctx, doi, decode_body(result.body, result.content_type), work)
+                        title = next(iter(work.get("title") or ()), "")
+                        body = _rendered_article(decode_body(result.body, result.content_type), request.url, title)
+                        doc = _registered_article_document(request, ctx, doi, request.url, body, work, backend="jina_reader")
                         if doc:
                             return ObsStatus.OK, "", count, doc
         is_crossref = request.url.startswith(_CROSSREF)
@@ -347,6 +398,10 @@ def read_publisher_paper(request, ctx, *, transport, timeout, doi):
             work = response.json()["message"]
             if str(work.get("DOI") or "").lower() != doi:
                 return ObsStatus.BLOCKED, "注册记录 DOI 与请求不一致", count, None
+            if doi.startswith(_ELSEVIER_DOI):
+                document = _read_sciencedirect(request, ctx, doi, work, fetch)
+                status = ObsStatus.OK if document else ObsStatus.UNKNOWN_EMPTY
+                return status, "" if document else "未取得登记 DOI 的公开方法正文", count, document
             pdf_url = _mdpi_pdf(work, doi)
             title = next(iter(work.get("title") or ()), "")
             journal = next(iter(work.get("container-title") or ()), "")

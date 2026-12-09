@@ -25,6 +25,8 @@ from typing import Any, Mapping, Sequence
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
 from ...errors import ToolError
+from ...runtime.async_runtime import RunCancelled
+from ...runtime.scheduling import DispatchDeadlineReached, dispatch_external
 from ..mcp_client import McpStdioClient, McpTransportError
 from .base import (
     BaseConnector,
@@ -209,14 +211,27 @@ class PaperMcpConnector(BaseConnector):
                     raise ToolError(f"MCP_TOOL_MISSING: 服务端未声明 {tool}")
                 if scholar and isinstance(client, McpStdioClient):
                     timeout = min(self._timeout, SCHOLAR_TIMEOUT_SECONDS)
-                    raw_result = client.call_tool(tool, arguments, timeout=timeout)
-                else:
-                    raw_result = client.call_tool(tool, arguments)
+
+                def send(remaining: float | None) -> Any:
+                    allowed = timeout
+                    if remaining is not None and isinstance(client, McpStdioClient):
+                        allowed = min(allowed or self._timeout, remaining)
+                    if allowed is not None:
+                        return client.call_tool(tool, arguments, timeout=allowed)
+                    return client.call_tool(tool, arguments)
+
+                upstreams = {"S03": "api.openalex.org", "S04": "api.crossref.org",
+                             "S31": "scholar.google.com", "S32": "export.arxiv.org"}
+                origin = (upstreams.get(sources[0], "paper-mcp")
+                          if len(sources) == 1 else "paper-mcp")
+                raw_result = dispatch_external(origin, send)
                 if (self._owns_client and isinstance(client, McpStdioClient)
                         and getattr(raw_result, "error_layer", "") == "transport"):
                     # A real transport failure can kill the stdio process. The
                     # next source must get a new session instead of a dead pipe.
                     self.close()
+        except (DispatchDeadlineReached, RunCancelled):
+            raise
         except McpTransportError as exc:
             return self._failed(request, sources, "degraded", str(exc), "MCP_TRANSPORT")
         except ToolError as exc:

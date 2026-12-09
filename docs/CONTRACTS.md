@@ -30,9 +30,9 @@
 | `DocumentVersion` | `document_id, source_id, url, publisher, title, doc_type, source_family, publish_date, event_date, fiscal_year, fetched_at, content_fingerprint, access_level, locator_kind, snapshot_path, text_chars, parent_document_id, related_document_ids, identifiers, raw` | `document_id = make_id("D", run_id, content_fingerprint or url_key)`（内容定址）；`identifiers/raw` 保留上游 DOI/作者机构等溯源信息 |
 | `ObservationItem` | `item_id, title, url, publisher, source_id, source_family, publish_date, event_date, doc_type, access_level, snippet, rank, identifiers, raw` | `raw["claims"]` 可携带回放夹具的候选事实 |
 | `ClaimProposal` | `judgment_key, dimension, fact, quote, locator, document_id, source_id, support, proposed_anchor, applicable_unit, claim_scope(unit/group/institution), fact_class, device_row, device_version` | 一条只表达一个可核判断 |
-| `Claim` | `claim_id, opportunity_id, judgment_key, dimension, fact, quote, locator, document_id, support, claim_scope, applicable_unit, fact_class, confidence, status, reason_code, reasons, proposed_anchor, validated_anchor, device_row, device_version, proposer` | 证据 ID 就是 claim_id；`validated_anchor` 为证据贡献的档位 |
-| `DimensionScore` | `dimension, anchor(0..5\|None), claim_ids, fact_classes, confidence, notes` | 维度分只有绑定同机会同维度证据才成立 |
-| `OpportunityScore` | `dimensions, s, l, u, coverage, confidence, complete, tier, rank, reasons, risk, qualification, window_status, evidence_digest, ordering` | 七维齐全才有正式 `s`；缺项给 `l/u`，`s=None` |
+| `Claim` | `claim_id, opportunity_id, judgment_key, dimension, fact, quote, locator, document_id, support, claim_scope, applicable_unit, fact_class, status, reason_code, reasons, proposed_anchor, validated_anchor, device_row, device_version, proposer` | `claim_id` 是证据 ID，`validated_anchor` 是证据支持的档位 |
+| `DimensionScore` | `dimension, anchor(0..5\|None), claim_ids, fact_classes, notes` | 维度分只有绑定同机会同维度证据才成立 |
+| `OpportunityScore` | `dimensions, s, l, u, coverage, complete, tier, rank, reasons, risk, qualification, window_status, evidence_digest, ordering` | 七维齐全才有正式 `s`。缺项时给区间 `l/u`，`s=None` |
 | `Conflict` / `Gap` / `Snapshot` / `Checkpoint` / `AuditEvent` | 见 domain.py；`Conflict` 增加 `reviewer/resolution_reason` | 冲突并列原文并支持人工裁决；缺口含建议卡号与优先序 |
 
 `RC` 是理由码常量（`R_*` 驳回/待核、`P_*` 策略、`S_*` 停止）；`REASON_LABELS` 给中文标签。
@@ -329,9 +329,8 @@ def source_family_key(doc: DocumentVersion) -> str
 def same_event(a: DocumentVersion, b: DocumentVersion) -> bool
 def independent_source_count(claims, documents) -> int
 ```
-规则：同 `source_family`、同 `content_fingerprint`、或标题+发布者高度一致（转载/镜像）视为同一原始事件；
-同一论文的预印本、索引与单位新闻不增加独立来源数；`access_level == manual_transcription`
-不计入高置信所需的两类独立来源（可计入中置信的唯一可靠来源）。
+匹配 `source_family`、`content_fingerprint` 或转载和镜像的标题及发布者可识别同一原始事件。
+同一论文的预印本、索引与单位新闻归到同一原件。人工转录保留原事件的出处，独立来源数按原件统计。
 
 ### 5.2 核验器（`evidence/verifier.py`）
 
@@ -347,14 +346,13 @@ def claim_id_for(store, run_id, opportunity_id) -> str          # next_seq -> C-
 def verify_claim(proposal: ClaimProposal, ctx: VerifyContext, *, now: str | None = None) -> ClaimDecision
 def verify_batch(proposals, ctx, *, now=None) -> list[ClaimDecision]
 def detect_conflicts(opportunity_id, claims, documents, *, run_id, now=None) -> list[Conflict]
-def claim_confidence(claim, documents, config) -> Confidence
 def qualification(opportunity, entity, claims, config) -> dict
 ```
 四步核验（技术设计 §4.2）：
 1. **原文可定位**：文档存在、正文已保存、`quote` 非空且长度 ≥ `thresholds.report.min_quote_chars`、
    规范空白后可在正文中精确命中、`locator` 非空。读取层级按 `thresholds.access_levels.anchor_caps`
    限制可支持的档位（index/metadata≤2、abstract≤3、article_text/full_text≤5、manual_transcription≤4），
-   超出时 `R_ACCESS_LEVEL_INSUFFICIENT`；`manual_transcription` 的置信上限为中（`confidence_caps`）。
+   超出时给出 `R_ACCESS_LEVEL_INSUFFICIENT`。
 2. **主体/单元/任务对应**：`applicable_unit` 与机会执行单元或主体单位一致；`claim_scope=="group"`
    且 `support!="background"` 时只允许用于 `purchase.group_revenue` 等资格信息，其他维度一律
    `R_GROUP_SCOPE_NOT_ALLOWED`；**集团口径的背景事实（`support=="background"`）可登记、不参与计分**，
@@ -388,13 +386,13 @@ def evaluate_run(opportunities, claims_by_opp, documents, config, *, now=None,
 def qualification_gate(opportunity, entity, claims, config) -> dict   # {"status": "pass|fail|pending", "reasons": [...], "revenue": ...}
 ```
 算法（必须与 V2 §4 一致）：
-- 只使用 `status==accepted`、同机会、同维度的 claim；`conflict` 维度不可评，置信降为低。
+- 使用 `status==accepted` 且属于同机会、同维度的 claim。`conflict` 维度待裁决后再评分。
 - 维度锚点从 5→0 依次判断，锚点 `a` 成立需：`a>=1` 时 `fact_classes` 全部有证据，
   `any_of` 至少一个（若有），去重后 claim 数 ≥ `min_claims`；`a==0` 需 `requires_rebuttal` 且存在反证；
   `device_table_level` 门槛按 5.2。最高成立锚点即维度分；没有任何锚点成立 → `None`（缺证）。
 - 计分：`contribution = weight * anchor / 5`；七维齐全 `s=Σ`，`coverage=1.0`，`complete=True`；
   否则 `l=Σ已证贡献`，`u=l+Σ缺项权重`，`coverage=1-(u-l)/100`，`s=None`。
-- 机会置信：已评维度置信的最小值；存在缺项时上限为中；有冲突/禁项时低。
+- 旧账本里的 `confidence` 只用于校验其原始证据摘要。当前证据、维度与机会记录以已核事实、锚点和具体缺口表达证据边界。
 - 资格：学术看 `identity_status` 或 `DIR-IDENTITY` 证据；产业看 `entity.attrs` 的营收（含
   `revenue_cny_100m/revenue_currency/fiscal_year/revenue_scope`）或 `purchase.group_revenue` 证据，
   门槛取 `thresholds.qualification`；不足以判断 → `pending`。
@@ -407,11 +405,10 @@ def tier_for(score, opportunity, claims, config, *, cutoff=None) -> Tier
 def rank_scores(scores, opportunities, config, *, cutoff=None) -> list[OpportunityScore]
 def ordering_keys(score, config, *, opportunity=None, cutoff=None) -> tuple
 ```
-顺序：先处理禁联/硬排除（`compliance.rebuttal_blocked`、`policy` 禁项、窗口 `awarded/terminated/
-accepted/operational` → 排除本机会）；资格 fail → 排除；`s is None` → 待验证；
-其余 `s>=70 且置信高/中 且无未决重大风险` → 优先；`40<=s<70` → 待验证；`s<40 且证据充分` → 排除。
+先处理禁联、硬排除、终结窗口和资格失败。缺正式总分、存在未决冲突或窗口待核的机会进待验证。
+正式总分 `s>=70` 且资格、窗口和轨道条件具备时进优先档。`40<=s<70` 进待验证档。`s<40` 且评分完整、资格成立时进排除档。
 采购窗口已过期、处于截止当日或截止待结果时列待验证，硬排除优先适用。
-顺序依次为总分、置信、最近有效证据发布日、痛点分、合规风险。优先档前五项相同才比较临近截止日，最后用机会 ID 稳定显示顺序。
+顺序依次为总分、最近有效证据发布日、痛点分、合规风险。优先档前四项相同时比较临近截止日，最后用机会 ID 稳定显示顺序。
 无正式分者排本档末尾，`rank=None`。
 
 ### 5.5 缺口（`evidence/gap.py`）
@@ -422,8 +419,8 @@ def build_gaps(opportunity, score, claims, config, *, run_id) -> list[Gap]
 def suggested_cards(gap, config, track) -> list[str]
 def priority_for(gap, config) -> float
 ```
-缺口来源：缺维度（按权重降序）、低置信、资格未决、窗口未核、未解决冲突、设备表缺失（集成 ≥4 时）、
-人工复核项。`priority` 建议 `weight * 10 + 固定维度顺序` 的确定性数值；`suggested_cards` 从
+缺维度、资格未决、窗口未核、未解决冲突、设备表缺失（集成 ≥4 时）和人工复核事项进入补证队列。
+`priority` 建议取 `weight * 10 + 固定维度顺序`，`suggested_cards` 从
 playbook/targeted_rounds 与卡的 `judgment_keys` 里取，最多 2 张。
 
 ## 6. 导入与报告（任务 D 拥有：`mca_harness/ingest.py`、`reporting/**`）
@@ -461,10 +458,13 @@ def detect_track(path) -> str | None   # 学术表 / 企业表 / 混合
   `attrs` 保留主方向、细分方向、代表产品、关联方向、所在地、证券代码、
   `revenue_cny_100m`、`revenue_currency`、`fiscal_year`、`revenue_scope`（“合并”=group，“单体”=entity）、
   规模依据、材料进展依据。
-- 去重：学术按（规范姓名+单位）完全相同合并；产业按规范企业全称合并；
+- 去重：学术在规范姓名和单位相同的行中按核验状态、主页及资料完整度选代表行。产业按规范企业全称合并。
   去重行写入 `duplicate_rows`（记录原行号）。
-- 同名不同单位且无消歧字段 → `clarify_rows`（不进有效对象，不建机会）；
-  含“供应商/合作客户/对标”等字样的工作表 → `unsupported_rows`。
+- 同名不同单位时，出生年齐全且各不相同的学者分别受理，符合原有条件的多单位记录合并。
+  其余候选按已给单位、核验状态、主页及资料完整度排序，字段相同时按名单顺序取首位。
+  其余行记录于 `duplicate_rows`，附选择原因与选中行号。
+- 缺姓名或名单标注“存疑”的行进入 `clarify_rows`。
+  含“供应商/合作客户/对标”等字样的工作表进入 `unsupported_rows`。
 - 回执闭合：`raw_rows == valid_entities + len(duplicate_rows) + len(clarify_rows) + len(unsupported_rows)`
   （`receipt["closure_ok"]`）。`raw_rows` 只数数据行（跳过标题/说明行）。
 - 抽样：有效对象 > `threshold` 时按 `track × 主方向` 分层、固定种子与对象 ID 排序抽取 `first_check` 个，
@@ -478,6 +478,8 @@ def detect_track(path) -> str | None   # 学术表 / 企业表 / 混合
 
 默认发布两份 Markdown。`summary.md` 说明评估意见、主要依据、业务含义与后续推进条件。`report.md` 展开评估范围、
 执行归属、建设与采购条件、实验室需求及试点可行性。两版均以业务语言说明证据适用范围，审批和实证条件随判断列出。
+报告标题下的雷达图按机会生成，Markdown 通过相对路径引用同目录 PNG。每轴统计实际关联到本机会且通过原件追溯的支持性 Q 卡。
+同卡在同一轴只计一次，图片作为 `q_radar_N` 工件登记。详细报告生成失败时，已校验的简洁版可随图件一同发布。
 相关原文由正文链接访问，已定位的 PDF 可跳至对应页。
 发布前通过 `traceability_check` 与归档原文校验核对结论及原件，完整引文和评分依据可从 `analysis.json`、工作簿及账本回查。
 重出旧批次时，原分轨 Markdown 和 `analysis.md` 转入批次的 `.mca-report-history/`。
@@ -562,7 +564,7 @@ def export_csv_dir(dir_path, ...) -> list[str]
 - **预算**：`thresholds.budgets` 定为每机会 24 次请求、批次 1200 次；预算预检在执行与占用幂等键之前，
   不足时返回 `blocked` + `P_BUDGET_EXHAUSTED`，不产生部分请求。
 - **读取层级上限**：`thresholds.access_levels.anchor_caps`（index/metadata≤2、abstract≤3、
-  article_text/full_text≤5、manual_transcription≤4）与 `confidence_caps` 已由 verifier 执行。
+  article_text/full_text≤5、manual_transcription≤4）由 verifier 执行。
 - **缺口权重**：`build_gaps` 按机会所在轨道的七维权重排序补证，同权重按维度表顺序。
 - **报告**：§3.4 增加“支持/反证/背景”列；§6 按材料方向关键词映射 SC17–SC23；空节统一“无／不适用”。
 - **测试**：全仓 `python -m unittest discover -s tests -t .`，验收映射见

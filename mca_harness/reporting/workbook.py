@@ -1,8 +1,8 @@
 """Workbook / CSV export of the frozen batch view.
 
-Implements ``docs/CONTRACTS.md`` §6.3.  The sheet names, order and columns come
-verbatim from ``config/report_map.v1.json`` → ``workbook.sheets`` so the exported
-workbook and the Markdown report always describe the same ledger fields.
+Implements ``docs/CONTRACTS.md`` §6.3. The sheet layout comes from
+``config/report_map.v1.json`` → ``workbook.sheets``. A historical layout may
+list retired columns, which are omitted when it is rendered again.
 
 Guarantees:
 
@@ -181,7 +181,10 @@ def _sheet_specs(config: Any) -> list[Mapping[str, Any]]:
     for sheet in sheets:
         if not sheet.get("name") or not sheet.get("source") or not sheet.get("columns"):
             raise ConfigError(f"report_map.workbook.sheets 条目不完整：{sheet!r}")
-    return sheets
+    # Retrying a report may load a frozen layout from before these columns were retired.
+    retired_columns = {"置信", "置信度", "维度置信"}
+    return [{**sheet, "columns": [column for column in sheet["columns"] if column not in retired_columns]}
+            for sheet in sheets]
 
 
 # --------------------------------------------------------------------------- #
@@ -275,7 +278,6 @@ def _rows_claims_documents(claims: Any, documents: Any) -> list[list[Any]]:
             _iso(getattr(document, "publish_date", None)) if document is not None else None,
             _enum_cn(getattr(document, "access_level", None)) if document is not None else "",
             _enum_cn(getattr(claim, "support", None)),
-            _enum_cn(getattr(claim, "confidence", None)),
             _enum_cn(getattr(claim, "status", None)),
             str(getattr(claim, "reason_code", "") or ""),
             str(getattr(claim, "applicable_unit", "") or ""),
@@ -368,12 +370,10 @@ def _rows_scores(scores: Any, config: Any, claims: Any = None) -> list[list[Any]
                 _num(weight),
                 _num(contribution),
                 ",".join(claim_ids),
-                _enum_cn(getattr(dim_score, "confidence", None)) if dim_score is not None else "",
                 _num(getattr(score, "s", None)),
                 _num(getattr(score, "l", None)),
                 _num(getattr(score, "u", None)),
                 _num(getattr(score, "coverage", None)),
-                _enum_cn(getattr(score, "confidence", None)),
                 gate,
             ])
     return rows
@@ -480,7 +480,6 @@ def _rows_tiered(scores: Any, entities: Any, opportunities: Any,
             str(getattr(opportunity, "execution_unit", "") or "") if opportunity is not None else "",
             opp_id,
             total_text,
-            _enum_cn(getattr(score, "confidence", None)),
             _enum_cn(getattr(opportunity, "window_status", None)) if opportunity is not None else "",
             qualification_text,
             risk,

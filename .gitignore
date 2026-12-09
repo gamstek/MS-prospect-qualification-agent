@@ -8,8 +8,15 @@ __pycache__/
 !.chainlit/translations/zh-CN.json
 .acl-recovery/
 runs/
+/run/
+/chainlit.md
 .pytest_cache/
 .DS_Store
 .env
 .env.local
 .env.*.local
+/.tmp-test/
+/dataset/
+/.aris/verify-papers/
+/docs/「国仪量子」产品全册20260424.pdf
+/「国仪量子」产品全册20260424.pdf

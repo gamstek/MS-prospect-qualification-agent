@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Sequence
 
 from . import util
-from .domain import AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, Track
+from .config import Config
+from .domain import (
+    AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, DocumentVersion,
+    Entity, Opportunity, ToolObservation, Track,
+)
 
 
 _SAMPLE = re.compile(r"薄膜|单晶|样品|试样|制备|外延|\b(?:thin films?|single crystals?|specimens?|samples?|"
@@ -27,6 +32,36 @@ _TEST_SITE = re.compile(r"(?:在.{2,60}(?:测量|表征)|协助.*(?:测试|表�
 _ROLE = re.compile(r"负责|指导|完成|\b(?:responsible for|carried out|conducted the|guided and managed)\b", re.I)
 _REFERENCE_TOOLTIP = re.compile(r'\[(\d+)\]\(https?://[^\s)]+#ref-[^\s)]+\s+"[\s\S]*?"\)')
 _AFM_TEXT = re.compile(r"atomic force microscop|\bAFM\b|原子力显微", re.I)
+_ABSTRACT_HEADING = re.compile(r"(?im)^\s*(?:摘要|abstract)\s*[:：]\s*")
+PAPER_NEED_LEAD = "paper_need"
+COOPERATIVE_PAPER_TASK_REASON = "PAPER_COOPERATIVE_TASK"
+
+
+def is_indexed_paper(document) -> bool:
+    return (document.doc_type == DocType.PAPER
+            and document.access_level in {AccessLevel.INDEX, AccessLevel.METADATA, AccessLevel.ABSTRACT})
+
+
+def is_literature_review(item) -> bool:
+    return str((item.identifiers or {}).get("type") or "").casefold() == "review"
+
+
+def topic_only_abstract(document) -> bool:
+    return bool((getattr(document, "identifiers", None) or {}).get("academic_need_topic"))
+
+
+def paper_need_quote(document, text: str, quote: str, value: str) -> bool:
+    """Check a reproducible need signal from the saved paper or its abstract."""
+    if (document.doc_type != DocType.PAPER
+            or document.access_level not in {AccessLevel.ABSTRACT, AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            or not isinstance(quote, str) or not isinstance(value, str)
+            or not 10 <= len(quote) <= 450 or not 2 <= len(value) <= 90
+            or value not in quote or util.contains_pii(quote)):
+        return False
+    if document.access_level != AccessLevel.ABSTRACT:
+        return quote in text
+    heading = _ABSTRACT_HEADING.search(text)
+    return heading is not None and quote in text[heading.end():]
 
 
 def paper_abstract(item) -> str:
@@ -35,7 +70,7 @@ def paper_abstract(item) -> str:
 
 def paper_task_signals(item) -> tuple[str, ...]:
     """Return retrieval hints, never evidence of a lab asset or an actual role."""
-    if item.doc_type != DocType.PAPER:
+    if item.doc_type != DocType.PAPER or is_literature_review(item):
         return ()
     corpus = f"{item.title}\n{paper_abstract(item)}"
     experimental_lead = bool(_EXP_LEAD.search(corpus)
@@ -256,6 +291,74 @@ def _indexed_author_names(document, unit_keys, names, observations, config):
                 institution_aliases.update(util.norm_for_match(name).casefold()
                                            for name in ids.get("matched_institution_names", ()) if isinstance(name, str))
     return names_found, institution_aliases
+
+
+def indexed_author_affiliation_matches(document, citations, entity, opportunity, observations, config):
+    """Match the named author and their own affiliation on a retained index row."""
+    from .tools.academic_identity import author_name_keys, discovery_pinyin_name
+
+    if entity is None:
+        return False
+    names = set().union(*(author_name_keys(name) for name in (
+        entity.canonical_name, *entity.aliases, discovery_pinyin_name(entity.canonical_name) or "")))
+    unit_keys = {util.norm_for_match(unit).casefold() for unit in (
+        entity.primary_unit, opportunity.execution_unit, *opportunity.unit_aliases) if unit}
+    _, indexed_units = _indexed_author_names(document, unit_keys, names, observations, config)
+    for citation in citations:
+        for line in util.nfkc(citation.quote).splitlines():
+            if not (row := re.fullmatch(r"\s*署名\s*:\s*([^|]+)\|\s*作者单位\s*:\s*(.+?)\s*", line)):
+                continue
+            affiliations = {util.norm_for_match(unit).casefold() for unit in row[2].split("、") if unit.strip()}
+            if author_name_keys(row[1]) & names and affiliations & (unit_keys | indexed_units):
+                return True
+    return False
+
+
+def cited_paper_affiliation_matches(
+    document: DocumentVersion, citations: Sequence[CitationExcerpt], entity: Entity,
+    opportunity: Opportunity, observations: Sequence[ToolObservation], config: Config,
+) -> bool:
+    """Require a cited author-affiliation row and corroborate aliases by exact paper identity."""
+    from .tools.academic_identity import author_name_keys, discovery_pinyin_name
+
+    direct_names = set().union(*(author_name_keys(name) for name in (
+        entity.canonical_name, *entity.aliases,
+    )))
+    lookup_names = direct_names | author_name_keys(discovery_pinyin_name(entity.canonical_name) or "")
+    unit_keys = {util.norm_for_match(unit).casefold() for unit in (
+        entity.primary_unit, opportunity.execution_unit, *opportunity.unit_aliases,
+    ) if unit}
+    indexed_names, indexed_units = _indexed_author_names(
+        document, unit_keys, lookup_names, observations, config,
+    )
+    for citation in citations:
+        for line in util.nfkc(citation.quote).splitlines():
+            row = re.fullmatch(r"\s*(?:署名机构|署名)\s*:\s*([^|]+)\|\s*(?:作者单位\s*:\s*)?(.+?)\s*", line)
+            if row is None or not author_name_keys(row[1]) & (direct_names | indexed_names):
+                continue
+            affiliation = util.norm_for_match(row[2]).casefold()
+            if any(key in affiliation for key in unit_keys | indexed_units if key):
+                return True
+    return False
+
+
+def paper_study_attributed(
+    document: DocumentVersion, citations: Sequence[CitationExcerpt], entity: Entity,
+    opportunity: Opportunity, observations: Sequence[ToolObservation], config: Config,
+) -> bool:
+    """Bind a study to the assessment without inferring who performed a procedure."""
+    from .tools.academic_identity import author_name_keys, discovery_pinyin_name
+
+    if cited_paper_affiliation_matches(document, citations, entity, opportunity, observations, config):
+        return True
+    names = set().union(*(author_name_keys(name) for name in (
+        entity.canonical_name, *entity.aliases, discovery_pinyin_name(entity.canonical_name) or "",
+    )))
+    units = {util.norm_for_match(unit).casefold() for unit in (
+        entity.primary_unit, opportunity.execution_unit, *opportunity.unit_aliases,
+    ) if unit}
+    matched, _ = _indexed_author_names(document, units, names, observations, config)
+    return bool(matched)
 
 
 def joint_paper_evidence(document, text, entity, opportunity, config, *, observations=()):

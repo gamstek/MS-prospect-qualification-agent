@@ -548,7 +548,7 @@ def _details(event_type: EventType, payload: Mapping[str, Any]) -> str:
     if event_type is EventType.CONFLICT:
         return " ".join(pick("judgment_key", "claim_ids"))
     if event_type is EventType.SCORE:
-        parts = pick("s", "tier", "coverage", "confidence", "complete",
+        parts = pick("s", "tier", "coverage", "complete",
                      "rounds", "requests_used", "model_calls_used")
         if reason := _reason(payload.get("stop_reason")):
             parts.append(f"本轮结束 · {reason}")
