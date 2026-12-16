@@ -68,6 +68,7 @@ from . import independence
 from .financial_tables import (
     ISSUER_RD_EXPENSE_WEAK_REASON, annual_revenue_cells, cited_annual_issuer_rd_expense, cited_annual_revenue,
 )
+from .lab_capacity import PAIN_PRODUCTION_CAPACITY, lab_capacity_evidence
 from .procurement import academic_procurement_role
 
 #: facts that exist only as qualification evidence (never a score anchor)
@@ -1185,6 +1186,13 @@ _PAPER_MANUAL_LOAD = re.compile(
     re.IGNORECASE,
 )
 _PAPER_WEAK_WORKFLOW = re.compile(r"论文|文中|本文|该研究|本研究|合作研究|该工作")
+_INDUSTRIAL_AUTOMATION_SIGNAL = re.compile(
+    r"自动(?:化|控制|进样|配料|采集|检测|测量|取样|制样|传输|分拣|放行)|"
+    r"数字化|闭环控制|机器视觉|工业机器人|电子(?:记录|签核|台账|工单|追溯)|"
+    r"(?<![a-z0-9])(?:PLC|DCS|SCADA|MES|LIMS|ELN)(?![a-z0-9])|"
+    r"\b(?:automation|automated|robotics|closed[- ]loop control)\b",
+    re.IGNORECASE,
+)
 
 
 def _paper_workflow_signal(
@@ -1642,7 +1650,8 @@ def verify_claim(
         return _review(proposal, ctx, dim, code, (issue,), now, doc)
     if code:
         return _reject(proposal, ctx, dim, code, (issue,), now, doc)
-    passages = tuple(util.norm_text(util.redact_pii(c.quote)) for c in proposal.citations)
+    cited_texts = tuple(util.redact_pii(c.quote) for c in proposal.citations)
+    passages = tuple(util.norm_text(part) for part in cited_texts)
     quote_norm = "。\n".join(passages)
     fact = util.norm_text(str(_attr(proposal, "fact", "") or ""))
     if dim is Dimension.DIRECTION and support == Support.SUPPORT.value and is_scored_fact:
@@ -2010,6 +2019,18 @@ def verify_claim(
         proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
         support = Support.BACKGROUND.value
 
+    if dim is Dimension.PAIN and is_scored_fact and support != Support.BACKGROUND.value:
+        lab_quote = lab_capacity_evidence(text, cited_texts, fact, level=int(fc.level_hint))
+        if lab_quote == "":
+            return _review(
+                proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                (PAIN_PRODUCTION_CAPACITY,
+                 "生产、产销和产线利用率不能证明实验负担或余量，需另引实验运行记录。"),
+                now, doc,
+            )
+        if lab_quote is not None:
+            quote_norm = lab_quote
+
     if lab_operation and is_scored_fact and support != Support.BACKGROUND.value and dim is Dimension.PAIN:
         observed = _UNREPORTED_OBSERVATION.sub("", quote_norm)
         has_observation = _OBSERVED_PAIN.search(observed) or _LAB_USAGE_OBSERVED.search(observed)
@@ -2183,6 +2204,12 @@ def verify_claim(
     if index_background:
         proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
         support = Support.BACKGROUND.value
+    if (judgment_key == "AUT-MENTION" and ctx.opportunity.track is Track.INDUSTRY
+            and support == Support.SUPPORT.value and is_scored_fact
+            and not any(_INDUSTRIAL_AUTOMATION_SIGNAL.search(quote) for quote in passages)):
+        return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                       ("自动化弱档需在引文中定位自动操作、控制或数字化系统。工艺和产能描述只能作背景。",),
+                       now, doc)
     if support == Support.BACKGROUND.value:
         validated_anchor: int | None = None
     elif support == Support.REBUTTAL.value:

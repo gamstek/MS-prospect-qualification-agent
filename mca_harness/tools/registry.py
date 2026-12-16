@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Callable
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
@@ -30,20 +31,26 @@ from ..domain import (
     ClaimStatus,
     DocType,
     DocumentVersion,
+    Entity,
     ObsStatus,
     ObservationItem,
+    Opportunity,
     QueryTask,
     RC,
     Support,
     ToolObservation,
     to_jsonable,
 )
-from ..errors import BlockedSource, ContractError, PolicyDenied, ToolError
+from ..errors import BlockedSource, ContractError, PolicyDenied, StoreError, ToolError
 from ..events import Event, EventType
 from ..experiment_review import PROBE_CARD, find_experiment_focus
 from ..runtime.async_runtime import RunCancelled
+from ..runtime.policy import full_q_coverage
 from ..runtime.q_coverage import coverage_revisit_sources
-from ..runtime.scheduling import DispatchDeadlineReached, Scheduling, request_scope, unsent_request
+from ..runtime.scheduling import (
+    DispatchDeadlineReached, Scheduling, release_unsent_request, request_scope, request_source,
+    reserve_external_request, unsent_request,
+)
 from .connectors.bocha import academic_work_matches, academic_work_source, official_grant_source
 from .connectors.procurement import (
     institution_procurement_anchor, institution_procurement_candidate,
@@ -80,8 +87,10 @@ IDEMPOTENCY_KIND = "tool_call"
 _DEFAULT_REQUESTS_PER_OPPORTUNITY = 12
 _DEFAULT_REQUESTS_PER_RUN = 600
 _RETRY_DELAY_SECONDS = 1.0
-_BOCHA_FAILURES = frozenset({"SEARCH_QUOTA_EXHAUSTED", "SEARCH_AUTH_REQUIRED",
-                             "SEARCH_RATE_LIMITED", "SEARCH_UNAVAILABLE", "SEARCH_ERROR"})
+_BOCHA_FAILURES = frozenset({
+    "SEARCH_QUOTA_EXHAUSTED", "SEARCH_AUTH_REQUIRED", "SEARCH_ADMISSION_DENIED",
+    "SEARCH_RATE_LIMITED", "SEARCH_UNAVAILABLE", "SEARCH_ERROR",
+})
 _WEB_SEARCH_ALTERNATIVES = {
     ("academic", "Q01"): ("S33",),
     ("academic", "Q05"): ("S33",),
@@ -104,12 +113,13 @@ class ToolRegistry:
 
     def __init__(self, config, policy, store, connectors: Mapping[str, Any], *,
                  offline_only: bool = False, sleep=time.sleep, paper_archive=None,
-                 scheduling: Scheduling | None = None) -> None:
+                 scheduling: Scheduling | None = None, transport_accounting: bool = False) -> None:
         self.config = config
         self.policy = policy if policy is not None else getattr(config, "policy", None)
         self.store = store
         self.connectors: dict[str, Any] = dict(connectors or {})
         self.offline_only = bool(offline_only)
+        self.transport_accounting = transport_accounting and not self.offline_only
         self.paper_archive = paper_archive
         config_get = getattr(getattr(config, "thresholds", None), "get", None)
         self.scheduling = scheduling or Scheduling.load(
@@ -323,6 +333,23 @@ class ToolRegistry:
     def _plan_search(self, task: QueryTask, opportunity, entity) -> "_Plan":
         card = self._card(task)
         params = dict(task.params or {})
+        gap_source_followup = params.get("gap_source_followup")
+        q_first_source = params.get("q_first_source")
+        if q_first_source and (
+            tuple(task.sources) != (q_first_source,) or q_first_source not in card.source_ids
+            or opportunity is None or not full_q_coverage(self.config, opportunity)
+        ):
+            raise PolicyDenied("首查换入口须对应本次全卡核验中该卡的登记来源",
+                               detail={"reason_code": RC.P_ACTION_INVALID})
+        if gap_source_followup and (
+            len(task.sources) != 1 or task.sources[0] not in card.source_ids
+            or not self.store or not any(
+                gap.gap_id == gap_source_followup and card.card_id in gap.suggested_cards
+                for gap in self.store.list_gaps(task.opportunity_id, task.run_id, status="open")
+            )
+        ):
+            raise PolicyDenied("补查来源需对应仍待核的问题和该卡已登记来源",
+                               detail={"reason_code": RC.P_DEPENDENCY_UNMET})
         single_revisit = bool(params.get("q_coverage_revisit"))
         if single_revisit and (len(task.sources) != 1
                                or task.sources[0] not in coverage_revisit_sources(self.config, card)):
@@ -387,23 +414,7 @@ class ToolRegistry:
                 raise PolicyDenied("资助类别追查须绑定本机会的官方原件", detail={"reason_code": RC.P_DEPENDENCY_UNMET})
         industry_route = {}
         if kind == "industry_original":
-            from .industry_originals import environmental_decision_route, issuer_original_routes
-
-            issuer = str(getattr(entity, "canonical_name", "") or "")
-            original = self._linked_original(task, followup.get("origin_document_id"))
-            if original and str(getattr(opportunity, "track", "")) == "industry" and issuer == followup.get("identifier"):
-                text = self.store.get_document_text(original.document_id) or ""
-                routes = issuer_original_routes(original, text, issuer, self.policy)
-                if routes and followup.get("stage") == "environmental_decision":
-                    observations = self.store.list_observations(task.run_id, task.opportunity_id)
-                    cutoff = self.store.get_run(task.run_id).cutoff_date
-                    industry_route = environmental_decision_route(observations, issuer, self.policy, cutoff) or {}
-                else:
-                    industry_route = routes.get(followup.get("stage")) or {}
-            if (not industry_route or industry_route["card"] != card.card_id
-                    or tuple(task.sources) != (industry_route["source"],)):
-                raise PolicyDenied("产业档案回查须绑定本机会已回读的发布方原件",
-                                   detail={"reason_code": RC.P_DEPENDENCY_UNMET})
+            industry_route = self._verified_industry_route(task, followup, opportunity, entity)
         discovery = params.get("academic_discovery") or {}
         if not isinstance(discovery, Mapping) or str(getattr(opportunity, "track", "")) != "academic":
             discovery = {}
@@ -463,7 +474,8 @@ class ToolRegistry:
                                    detail={"reason_code": RC.P_DEPENDENCY_UNMET})
         sources = ("S29",) if institution_scope else tuple(task.sources or card.source_ids or ())
         automatic_source_routing = not (
-            self.offline_only or exact_evidence_followup or single_revisit)
+            self.offline_only or exact_evidence_followup or single_revisit or gap_source_followup
+            or q_first_source)
         if (automatic_source_routing and card.card_id == "Q14"
                 and str(getattr(opportunity, "track", "")) == "academic" and "S29" in card.source_ids
                 and sources and set(sources) <= {"S34", "S35", "S37"}):
@@ -497,7 +509,7 @@ class ToolRegistry:
         historical_search = (sources == ("S37",) and card.card_id == "Q14"
                              and bool((params.get("filters") or {}).get("project_origin_date")))
         exact_publisher_followup = sources == ("S37",) and card.card_id == "Q15" and procurement is not None
-        if (not (self.offline_only or single_revisit or historical_search
+        if (not (self.offline_only or single_revisit or historical_search or q_first_source
                  or exact_publisher_followup or lot_scope)
                 and card.card_id in {"Q14", "Q15"}
                 and str(getattr(opportunity, "track", "")) == "industry"):
@@ -509,7 +521,8 @@ class ToolRegistry:
                 detail={"reason_code": RC.P_ACTION_INVALID})
         if ("S33" in (card.source_ids or ()) and task.tool == TOOL_SEARCH_RECORDS
                 and not (regional_project or exact_evidence_followup or single_revisit
-                         or discovery_kind == "profile")):
+                         or discovery_kind in {"profile", "team_profile", "team_campus"}
+                         or gap_source_followup)):
             from .connectors.institution_directory import InstitutionDirectoryConnector
 
             directory_source = self._source_decl("S33")
@@ -644,7 +657,8 @@ class ToolRegistry:
         for key in ("academic_named_grants", "verified_profile_recovery_host", "academic_reference_title",
                     "academic_material_topic", "academic_need_topic", "verified_academic_construction",
                     "verified_academic_funding_program",
-                    "verified_profile_campus_entries", "funding_annual_queries",
+                    "verified_profile_campus_entries", "academic_team_recovery",
+                    "verified_campus_team", "funding_annual_queries",
                     "academic_regional_grant_discovery", "verified_grant_discovery_hosts"):
             request.filters.pop(key, None)
         if named_grants:
@@ -663,7 +677,7 @@ class ToolRegistry:
                 if roots:
                     request.filters["verified_grant_discovery_hosts"] = tuple(roots)[:2]
         if discovery_kind:
-            self._bind_academic_discovery(task, card.card_id, request, discovery)
+            self._bind_academic_discovery(task, card.card_id, request, discovery, entity=entity)
         if exact_evidence_followup:
             request.filters["verified_evidence_followup"] = True
         if single_revisit:
@@ -719,7 +733,9 @@ class ToolRegistry:
             request.filters["procurement_notice_date"] = procurement.publish_date
         if "S37" in sources and self.store is not None:
             request.filters["cutoff_date"] = self.store.get_run(task.run_id).cutoff_date
-        if "S36" in (card.source_ids or ()) and not single_revisit:
+        if "S36" in (card.source_ids or ()) and not (
+            single_revisit or gap_source_followup or q_first_source
+        ):
             companies = self._connector_for_source("S36")
             other_sources = tuple(sid for sid in sources if sid != "S36")
             if (not self.offline_only and companies is not None and
@@ -781,7 +797,7 @@ class ToolRegistry:
         return notice_anchor(document, self.store.get_document_text(document.document_id) or "",
                              entity=entity, opportunity=opportunity)
 
-    def _bind_academic_discovery(self, task, card_id, request, discovery):
+    def _bind_academic_discovery(self, task, card_id, request, discovery, *, entity=None):
         kind = discovery["kind"]
         identifier = str(discovery.get("identifier") or "")
         if kind == "material" and card_id == "Q02":
@@ -803,6 +819,44 @@ class ToolRegistry:
             request.filters["academic_reference_title"] = identifier
             if not request.filters.get("doi"):
                 request.filters["paper_title"] = identifier
+        elif kind == "team_profile" and card_id == "Q01":
+            from ..runtime.academic_seeds import academic_team_profile_query
+            from .academic_institution import recorded_institution_campus
+
+            unit = str(request.entity.get("primary_unit") or "")
+            origin = discovery.get("origin_task_id")
+            tasks = self.store.list_tasks(task.opportunity_id, task.run_id) if self.store else ()
+            observations = (
+                self.store.list_observations(task.run_id, task.opportunity_id) if tasks else ()
+            )
+            if (request.track != "academic" or not unit or request.sources != ("S33",)
+                    or not any(t.task_id == origin and t.card_id == "Q01" for t in tasks)
+                    or not any(o.task_id == origin and o.request_count > 0 for o in observations)):
+                raise PolicyDenied("团队补查需绑定本机会的身份首查", detail={"reason_code": RC.P_DEPENDENCY_UNMET})
+            request.query = academic_team_profile_query(
+                str(request.entity.get("canonical_name") or ""), unit,
+                str(request.entity.get("material_direction") or ""),
+            )
+            request.filters["academic_team_recovery"] = True
+            if root := recorded_institution_campus(observations, unit, self.policy):
+                request.filters["verified_profile_recovery_host"] = root
+        elif kind == "team_campus" and card_id == "Q01":
+            from .academic_institution import campus_team_basis, indexed_team_affiliations
+
+            unit = str(request.entity.get("primary_unit") or "")
+            tasks = self.store.list_tasks(task.opportunity_id, task.run_id) if self.store else ()
+            observations = (
+                self.store.list_observations(task.run_id, task.opportunity_id) if tasks else ()
+            )
+            basis = campus_team_basis(tasks, observations, unit, self.policy)
+            if (request.track != "academic" or request.sources != ("S33",) or not basis
+                    or basis != (identifier, discovery.get("origin_task_id"))):
+                raise PolicyDenied("校内团队补查需绑定本机会的机构解析和身份首查",
+                                   detail={"reason_code": RC.P_DEPENDENCY_UNMET})
+            request.filters["verified_campus_team"] = {
+                "root": basis[0],
+                "affiliations": indexed_team_affiliations(observations, entity) if entity else (),
+            }
         elif kind == "profile" and card_id == "Q01":
             from ..runtime.academic_seeds import grant_campus_entry_url
             from .connectors.academic_portal import faculty_candidate_campus
@@ -1064,6 +1118,96 @@ class ToolRegistry:
             scope["evidence_topic"] = params["project_evidence_topic"]
         return scope
 
+    def _verified_industry_route(
+        self,
+        task: QueryTask,
+        followup: Mapping[str, Any],
+        opportunity: Opportunity,
+        entity: Entity,
+    ) -> dict[str, Any]:
+        """Reconstruct the issuer route on both search and read from the linked original."""
+        from .industry_originals import environmental_decision_route, issuer_original_routes
+
+        original = self._linked_original(task, followup.get("origin_document_id"))
+        route = {}
+        if (
+            original
+            and opportunity
+            and entity
+            and str(opportunity.track) == "industry"
+            and opportunity.run_id == entity.run_id == task.run_id
+            and opportunity.opportunity_id == task.opportunity_id
+            and opportunity.entity_id == entity.entity_id
+            and entity.canonical_name == followup.get("identifier")
+        ):
+            issuer = entity.canonical_name
+            try:
+                text = self.store.get_verified_document_text(original.document_id)
+            except StoreError:
+                text = ""
+            routes = issuer_original_routes(original, text, issuer, self.policy) if text else {}
+            if routes and followup.get("stage") == "environmental_decision":
+                observations = self.store.list_observations(task.run_id, task.opportunity_id)
+                cutoff = self.store.get_run(task.run_id).cutoff_date
+                route = (
+                    environmental_decision_route(observations, issuer, self.policy, cutoff) or {}
+                )
+            else:
+                route = routes.get(followup.get("stage")) or {}
+        if (
+            not route
+            or task.tool != TOOL_SEARCH_RECORDS
+            or route["card"] != task.card_id
+            or tuple(task.sources) != (route["source"],)
+        ):
+            raise PolicyDenied(
+                "产业档案回查须绑定本机会已回读的发布方原件",
+                detail={"reason_code": RC.P_DEPENDENCY_UNMET},
+            )
+        return route
+
+    def _industry_read(
+        self, task: QueryTask, opportunity: Opportunity, entity: Entity, source: str, url: str
+    ) -> bool:
+        """Match a follow-up hit to its exact search before the academic grant checks."""
+        params = task.params
+        origin = params.get("evidence_followup_search_task_id")
+        key = origin or params.get("search_task_id")
+        if not key or not self.store or str(getattr(opportunity, "track", "")) != "industry":
+            return False
+        try:
+            search = self.store.get_task(key, task.run_id)
+        except StoreError:
+            if not origin:
+                return False
+            raise PolicyDenied(
+                "产业回读缺少对应补查任务", detail={"reason_code": RC.P_DEPENDENCY_UNMET}
+            ) from None
+        proof = search.params.get("evidence_followup")
+        if not isinstance(proof, Mapping) or proof.get("kind") != "industry_original":
+            return False
+        route = self._verified_industry_route(search, proof, opportunity, entity)
+        if not (
+            task.opportunity_id == search.opportunity_id
+            and source == route["source"]
+            and tuple(task.sources) == (source,)
+            and params.get("search_task_id", key) == key
+            and url
+            and not params.get("document_ref")
+            and not params.get("fixture_id")
+            and any(
+                hit.url == url and hit.source_id == source
+                for obs in self.store.list_observations(task.run_id, task.opportunity_id)
+                if obs.task_id == key and obs.tool == TOOL_SEARCH_RECORDS and obs.status.usable
+                for hit in obs.items
+            )
+        ):
+            raise PolicyDenied(
+                "产业原件回读须匹配本机会同源检索命中的链接",
+                detail={"reason_code": RC.P_DEPENDENCY_UNMET},
+            )
+        return True
+
     def _academic_evidence_read_scope(self, task: QueryTask, search_id: str, url: str, opportunity, entity) -> dict:
         search = next((candidate for candidate in self.store.list_tasks(task.opportunity_id, task.run_id)
                        if candidate.task_id == search_id and candidate.card_id in {"Q03", "Q05", "Q14", "Q27"}
@@ -1254,6 +1398,9 @@ class ToolRegistry:
                                    detail={"reason_code": RC.P_DEPENDENCY_UNMET})
             read_project_scope["search_task_id"] = institution_search_id
             read_project_scope["project_id"] = read_project_scope["project_ref"]
+        elif self._industry_read(task, opportunity, entity, source_id, url):
+            # A public issuer original has no academic funding or procurement scope.
+            read_project_scope = {}
         elif evidence_search_id and source_id in {"S29", "S33"} and self.store:
             search = next((item for item in self.store.list_tasks(task.opportunity_id, task.run_id)
                            if item.task_id == evidence_search_id), None)
@@ -1606,10 +1753,10 @@ class ToolRegistry:
         needed = len(getattr(plan, "calls", ()) or ())
         if needed <= 0 or self.store is None:
             return False
-        if (self.scheduling and self.scheduling.reserve_first_probes
-                and "q_coverage_rank" in task.params):
+        if "q_coverage_rank" in task.params:
             needed = 1
-            if not self.store.has_first_request(task):
+            if (self.scheduling and self.scheduling.reserve_first_probes
+                    and not self.store.has_first_request(task)):
                 return True
         tokens = getattr(plan, "budget_tokens", None) or {}
         run_id = str(tokens.get("run_id") or "")
@@ -1663,8 +1810,12 @@ class ToolRegistry:
         self, task: QueryTask, *, reserve: int = 0, first_card: str = "",
         paper_index_step: bool = False,
     ) -> tuple[bool, str | None]:
-        """每次实际请求前检查并计入预算；返回 (allow, reason_code)。"""
+        """Reserve budget for the next dispatch and release any unused prior reservation."""
         scope = request_scope.get()
+        if scope is not None and self.transport_accounting:
+            release_unsent_request("connector_moved_on_before_send")
+            if scope.counts["external_sends"]:
+                first_card = ""
         if scope is not None:
             scope.check()
         store = self.store
@@ -1682,9 +1833,13 @@ class ToolRegistry:
         ):
             return False, RC.P_BUDGET_EXHAUSTED
         if scope is not None and not self.offline_only:
-            unsent_request.set(
-                lambda: store.refund_unsent_tool_request(task, first_card=ticket_card),
-            )
+            def refund() -> None:
+                store.refund_unsent_tool_request(task, first_card=ticket_card)
+
+            if self.transport_accounting:
+                reserve_external_request(scope, refund)
+            else:
+                unsent_request.set(refund)
         return True, None
 
     def _budget_limits(self, run_id: str) -> dict[str, int | None]:
@@ -1737,10 +1892,17 @@ class ToolRegistry:
         optional_reserve = int(task.params.get("q_coverage_optional_reserve", 0))
         reserve = max(optional_reserve, int(task.params.get("q_coverage_reserve", 0)))
         index_step = False
+        scope = request_scope.get() if self.transport_accounting else None
+        first_card = task.card_id if "q_coverage_rank" in task.params else ""
 
         def reserve_request() -> bool:
             nonlocal index_step
-            allowed, _ = self._charge_request(task, reserve=reserve, paper_index_step=index_step)
+            first_unsent = scope is not None and not scope.counts["external_sends"]
+            own_first = first_card if first_unsent else ""
+            allowed, _ = self._charge_request(
+                task, reserve=optional_reserve if own_first else reserve,
+                paper_index_step=index_step, first_card=own_first,
+            )
             if allowed:
                 index_step = False
             return allowed
@@ -1751,7 +1913,6 @@ class ToolRegistry:
         completed: dict[str, ToolResult] = {}
         retry_count = 0
         budget_blocked = False
-        first_card = task.card_id if "q_coverage_rank" in task.params else ""
         # These searches apply their scope to the combined results below.
         show_source_hits = not any(plan.request.filters.get(key) for key in (
             "verified_institution_procurement_scope", "verified_academic_work",
@@ -1776,7 +1937,7 @@ class ToolRegistry:
                 continue
             try:
                 allowed, reason = self._charge_request(
-                    task, reserve=reserve if source_index else optional_reserve,
+                    task, reserve=optional_reserve if first_card else reserve,
                     first_card=first_card,
                 )
             except (DispatchDeadlineReached, RunCancelled):
@@ -1793,7 +1954,7 @@ class ToolRegistry:
                     error="请求预算耗尽", stop_reason=reason or RC.P_BUDGET_EXHAUSTED,
                 ))
                 continue
-            first_card = ""
+            refund = unsent_request.get()
             per_source_request = plan.request.for_source(
                 source_id, max_results=self._source_limit(source_id, plan.request.max_results))
             if query := plan.source_queries.get(source_id):
@@ -1811,9 +1972,15 @@ class ToolRegistry:
                 break
             finally:
                 index_step = False
+            if result.request_count > 0 or (
+                scope is None and not self._refund_zero_search(task, result, first_card, refund)
+            ):
+                first_card = ""
             result, retried, retry_budget_blocked = self._maybe_retry(
                 connector, per_source_request, ctx, result,
-                search=True, task=task, reserve=reserve)
+                search=True, task=task, reserve=reserve, first_card=first_card)
+            if result.request_count > 0:
+                first_card = ""
             if retried:
                 retry_count += 1
             if retry_budget_blocked:
@@ -1825,7 +1992,8 @@ class ToolRegistry:
                 self._publish_hits(task, result.items, tuple(doc.document for doc in result.documents))
 
         fallbacks = {}
-        if not (self.offline_only or task.params.get("q_coverage_revisit")):
+        if not (self.offline_only or task.params.get("q_coverage_revisit")
+                or task.params.get("q_first_source")):
             for source_id, result in tuple(completed.items()):
                 alternatives = self._search_alternatives(plan.request, source_id, result)
                 if not alternatives:
@@ -1844,6 +2012,10 @@ class ToolRegistry:
                         self._publish_hits(task, extra.items, tuple(doc.document for doc in extra.documents))
                 budget_blocked |= audit["status"] == RC.P_BUDGET_EXHAUSTED
         merged_request = plan.request.to_dict()
+        merged_request["source_receipts"] = {
+            source_id: {"requests": result.request_count, "stop_reason": result.stop_reason}
+            for source_id, result in completed.items()
+        }
         if plan.source_queries:
             merged_request["source_queries"] = plan.source_queries
         # Preserve per-source discovery diagnostics (e.g. Bocha relevance
@@ -1961,24 +2133,40 @@ class ToolRegistry:
 
     def _safe_call_search(self, connector: Any, request: SearchRequest,
                           ctx: ConnectorContext) -> ToolResult:
+        return self._call_connector(connector.search, request, ctx, request.sources)
+
+    def _call_connector(
+        self, call: Callable[[Any, ConnectorContext], ToolResult], request: Any,
+        ctx: ConnectorContext, sources: Sequence[str], *, tool: str = "",
+    ) -> ToolResult:
+        """Normalize connector diagnostics to the sends recorded during its call."""
         started = time.perf_counter()
+        scope = request_scope.get() if self.transport_accounting else None
+        before = scope.counts["external_sends"] if scope is not None else 0
+        binding = request_source.set(sources[0] if len(sources) == 1 else "")
+        result = None
         try:
-            result = connector.search(request, ctx)
+            result = self._ensure_tool_result(sources, call(request, ctx), started, tool=tool)
         except (DispatchDeadlineReached, RunCancelled):
             raise
         except PolicyDenied as exc:
-            return self._connector_error_result(request.sources, exc, "blocked",
+            result = self._connector_error_result(sources, exc, "blocked",
                                                 RC.P_POLICY_DENIED, started)
         except BlockedSource as exc:
-            return self._connector_error_result(request.sources, exc, "blocked",
+            result = self._connector_error_result(sources, exc, "blocked",
                                                 "ACCESS_DENIED", started)
-        except ToolError as exc:
-            return self._connector_error_result(request.sources, exc, "degraded",
+        except Exception as exc:
+            result = self._connector_error_result(sources, exc, "degraded",
                                                 RC.S_TOOL_FAILED, started)
-        except Exception as exc:  # 任何连接器异常 → degraded，绝不折叠成 empty
-            return self._connector_error_result(request.sources, exc, "degraded",
-                                                RC.S_TOOL_FAILED, started)
-        return self._ensure_tool_result(request.sources, result, started)
+        finally:
+            try:
+                if scope is not None:
+                    release_unsent_request((result.stop_reason if result else "") or "not_sent")
+            finally:
+                request_source.reset(binding)
+        if scope is not None:
+            result.request_count = scope.counts["external_sends"] - before
+        return result
 
     def _ensure_tool_result(self, sources: Sequence[str], result: Any, started: float, *,
                             tool: str = "") -> ToolResult:
@@ -2017,14 +2205,32 @@ class ToolRegistry:
             error=error, request_count=1, stop_reason=stop_reason,
         )
 
+    def _refund_zero_search(
+        self, task: QueryTask, result: ToolResult, first_card: str,
+        refund: Callable[[], None] | None,
+    ) -> bool:
+        """Keep the first allowance when the connector returns before sending."""
+        if not first_card or result.request_count or self.store is None:
+            return False
+        if refund is not None and unsent_request.get() is refund:
+            unsent_request.set(None)
+            refund()
+            return True
+        if request_scope.get() is None or self.offline_only:
+            durable = self.scheduling and self.scheduling.reserve_first_probes
+            self.store.refund_unsent_tool_request(task, first_card=first_card if durable else "")
+            return True
+        return False
+
     def _maybe_retry(self, connector: Any, request: Any, ctx: ConnectorContext,
                      result: ToolResult, *, search: bool, task: QueryTask,
-                     reserve: int = 0) -> tuple[ToolResult, bool, bool]:
+                     reserve: int = 0, first_card: str = "") -> tuple[ToolResult, bool, bool]:
         """degraded 有界重试一次；返回 (结果, 是否重试, 是否因预算放弃重试)。"""
         if not retryable(result):
             return result, False, False
         try:
-            allowed, _reason = self._charge_request(task, reserve=reserve)
+            allowed, _reason = self._charge_request(task, reserve=0 if first_card else reserve,
+                                                    first_card=first_card)
         except (DispatchDeadlineReached, RunCancelled):
             return result, False, False
         if not allowed:
@@ -2035,14 +2241,16 @@ class ToolRegistry:
             pass
         try:
             if search:
+                refund = unsent_request.get()
                 retry_result = self._safe_call_search(connector, request, ctx)
+                if not self.transport_accounting or request_scope.get() is None:
+                    self._refund_zero_search(task, retry_result, first_card, refund)
             else:
                 retry_result = self._safe_call_read(
                     connector, request, ctx, source_id=(request.source_id or "read_document"))
         except (DispatchDeadlineReached, RunCancelled):
             return result, False, False
-        retry_result.request_count = int(result.request_count or 1) + int(
-            retry_result.request_count or 1)
+        retry_result.request_count += result.request_count
         retry_result.latency_ms = int(result.latency_ms or 0) + int(
             retry_result.latency_ms or 0)
         if not retry_result.documents:
@@ -2208,24 +2416,8 @@ class ToolRegistry:
 
     def _safe_call_read(self, connector: Any, request: ReadRequest,
                         ctx: ConnectorContext, *, source_id: str) -> ToolResult:
-        started = time.perf_counter()
-        try:
-            result = connector.read(request, ctx)
-        except (DispatchDeadlineReached, RunCancelled):
-            raise
-        except PolicyDenied as exc:
-            return self._connector_error_result([source_id], exc, "blocked",
-                                                RC.P_POLICY_DENIED, started)
-        except BlockedSource as exc:
-            return self._connector_error_result([source_id], exc, "blocked",
-                                                "ACCESS_DENIED", started)
-        except ToolError as exc:
-            return self._connector_error_result([source_id], exc, "degraded",
-                                                RC.S_TOOL_FAILED, started)
-        except Exception as exc:
-            return self._connector_error_result([source_id], exc, "degraded",
-                                                RC.S_TOOL_FAILED, started)
-        return self._ensure_tool_result([source_id], result, started, tool="read_document")
+        return self._call_connector(connector.read, request, ctx, (source_id,),
+                                    tool="read_document")
 
     # ================================================================== #
     # observation assembly
@@ -2280,9 +2472,12 @@ class ToolRegistry:
             stop_reason = stop_reason_for(status)
         actual_params = plan.request.to_dict() if hasattr(plan.request, "to_dict") else {}
         if isinstance(result.request, Mapping):
-            for key in ("discovery_routes", "relevance_filtered", "relevance_rejected", "source_queries", "historical_original"):
+            for key in ("discovery_routes", "relevance_filtered", "relevance_rejected",
+                        "source_queries", "source_receipts", "historical_original"):
                 if key in result.request:
                     actual_params[key] = result.request[key]
+        if self.offline_only and result.request_count > 0:
+            actual_params["fixture_requests"] = result.request_count
         observation = ToolObservation(
             observation_id=self._observation_id(task),
             run_id=run_id,

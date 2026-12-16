@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 from ..tools.academic_identity import author_name_keys, discovery_pinyin_name
-
+from .table_context import table_passages
 
 _HEADING = re.compile(
     r"^[ \t]*(?:【正文节[:：]([^\n】]+)】|"
@@ -213,6 +213,36 @@ def rank_passages(passages: list[Passage], text: str, question: str) -> list[Pas
 
 def select_passages(ranked: list[Passage], text: str, question: str, limit: int, *,
                     required_prefix: int = 1) -> list[Passage]:
+    """Keep the required prefix and pair an annual-table row with its source header."""
+    prior = _select_by_fields(ranked, text, question, limit, required_prefix=required_prefix)
+    if not question or len(prior) <= required_prefix or len(prior) == len(ranked):
+        return prior
+    group = table_passages(ranked, text, question, prior)
+    if not group or all(span in prior for span in group):
+        return prior
+
+    chosen = list(dict.fromkeys([*prior[:required_prefix], *group]))
+    remaining = limit - sum(span.end - span.start for span in chosen)
+    if remaining < 0 or len(chosen) > len(prior):
+        return prior
+    for span in prior:
+        if len(chosen) == len(prior):
+            break
+        if span not in chosen and span.end - span.start <= remaining:
+            chosen.append(span)
+            remaining -= span.end - span.start
+
+    # Preserve direct evidence for other fields covered by the original selection.
+    for query, _, content in _EVIDENCE_FIELDS:
+        if query.search(question) and any(
+            span not in chosen and content.search(text[span.start:span.end]) for span in prior
+        ) and not any(content.search(text[span.start:span.end]) for span in chosen):
+            return prior
+    return chosen
+
+
+def _select_by_fields(ranked: list[Passage], text: str, question: str, limit: int, *,
+                      required_prefix: int) -> list[Passage]:
     """Prefer spans that cover more requested fields within the baseline reading budget."""
     baseline = []
     remaining = limit
@@ -374,9 +404,9 @@ def select_paper_passages(ranked: list[Passage], text: str, question: str, limit
                        if _PAPER_OPERATION_HEADING["role"].search(span.section)
                        and (span.end - span.start <= remaining)), None))
     if not selected:
-        return select_passages(ranked, text, question, limit, required_prefix=required_prefix)
+        return _select_by_fields(ranked, text, question, limit, required_prefix=required_prefix)
     tail = [span for span in ranked if span not in selected]
-    return [*selected, *select_passages(tail, text, question, remaining, required_prefix=0)]
+    return [*selected, *_select_by_fields(tail, text, question, remaining, required_prefix=0)]
 
 
 def execution_reread_passages(unread, text_for, gaps) -> tuple[str, ...]:

@@ -122,7 +122,7 @@ def issuer_report_proposals(
     document: DocumentVersion, text: str, entity: Entity, opportunity: Opportunity, config: Config,
 ) -> list[ClaimProposal]:
     """Extract the fields already covered by issuer annual-report rules."""
-    proposals = annual_revenue_proposals(document, text, entity, opportunity)
+    proposals = annual_revenue_proposals(document, text, entity, opportunity, prefer_group=True)
     if rd_expense := annual_issuer_rd_expense_proposal(document, text, entity, opportunity, config):
         proposals.append(rd_expense)
     proposals.extend(issuer_profile_proposals(document, text, entity, opportunity))

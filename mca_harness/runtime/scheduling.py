@@ -9,7 +9,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING, Any, TypeVar
@@ -95,6 +95,7 @@ class RequestScope:
     limits: Scheduling
     cancellation: CancellationToken
     time_remaining: Callable[[], float | None]
+    counts: Counter[str] = field(default_factory=Counter, compare=False, repr=False)
 
     def check(self) -> None:
         self.cancellation.check()
@@ -116,10 +117,45 @@ class RequestScope:
 
 
 request_scope: ContextVar[RequestScope | None] = ContextVar("mca_request_scope", default=None)
+request_source: ContextVar[str] = ContextVar("mca_request_source", default="")
 unsent_request: ContextVar[Callable[[], None] | None] = ContextVar(
     "mca_unsent_request",
     default=None,
 )
+
+
+@dataclass(frozen=True)
+class RequestReservation:
+    scope: RequestScope
+    reservation_id: str
+    refund: Callable[[], None]
+
+    def __call__(self) -> None:
+        self.release("not_sent")
+
+    def release(self, reason: str) -> None:
+        self.refund()
+        self.scope.log("tool_request_released", {
+            "reservation_id": self.reservation_id, "reason": reason,
+            "source_id": request_source.get(),
+        })
+
+
+def reserve_external_request(scope: RequestScope, refund: Callable[[], None]) -> None:
+    """Associate a budget debit with the next transport start on this task."""
+    ticket = RequestReservation(scope, uuid4().hex, refund)
+    unsent_request.set(ticket)
+    scope.log("tool_request_reserved", {"reservation_id": ticket.reservation_id})
+
+
+def release_unsent_request(reason: str) -> None:
+    """Return a debit if the connector has not handed it to the transport gate."""
+    refund = unsent_request.get()
+    unsent_request.set(None)
+    if isinstance(refund, RequestReservation):
+        refund.release(reason)
+    elif refund is not None:
+        refund()
 
 
 @dataclass(eq=False, frozen=True)
@@ -219,6 +255,8 @@ def dispatch_request(
     resource: str,
     before_send: Callable[[], None] | None = None,
     on_unsent: Callable[[], None] | None = None,
+    search_provider: str = "",
+    reservation_id: str = "",
 ) -> _T:
     """Wait for capacity, charge and send, then release immediately on return or failure.
 
@@ -234,18 +272,24 @@ def dispatch_request(
     total = limits.model_in_flight if resource == "model" else limits.external_in_flight
     per_origin = total if resource == "model" else limits.per_origin_in_flight
     fields = {"request_id": uuid4().hex, "resource": resource, "origin": origin}
+    if resource == "external":
+        fields.update(source_id=request_source.get(), search_provider=search_provider,
+                      reservation_id=reservation_id)
     queued = time.perf_counter()
     scope.log("upstream_request_queued", fields)
     started = None
     status = None
+    responded = False
     error = ""
     try:
         with gate.slot(_Waiter(origin, total, per_origin), scope):
             scope.check()
             if before_send is not None:
                 before_send()
-            started = time.perf_counter()
             scope.log("upstream_request_started", fields)
+            started = time.perf_counter()
+            if resource == "external":
+                scope.counts["external_sends"] += 1
             try:
                 response = send(scope.time_remaining())
             except Exception as exc:
@@ -254,6 +298,7 @@ def dispatch_request(
                     gate.cool(origin, _retry_after(getattr(exc, "headers", {}) or {}))
                 raise
             status = getattr(response, "status", None)
+            responded = status is not None
             if status == 429:
                 gate.cool(origin, _retry_after(getattr(response, "headers", {}) or {}))
             return response
@@ -270,6 +315,7 @@ def dispatch_request(
                 **fields,
                 "sent": started is not None,
                 "status": status,
+                "responded": responded,
                 "error_type": error,
                 "queue_ms": round(((started or finished) - queued) * 1000),
                 "duration_ms": round((finished - started) * 1000) if started is not None else 0,
@@ -277,7 +323,9 @@ def dispatch_request(
         )
 
 
-def dispatch_external(origin: str, send: Callable[[float | None], _T]) -> _T:
+def dispatch_external(
+    origin: str, send: Callable[[float | None], _T], *, search_provider: str = "",
+) -> _T:
     """Link the latest connector charge to its transport admission, when available."""
     refund = unsent_request.get()
     unsent_request.set(None)
@@ -287,4 +335,6 @@ def dispatch_external(origin: str, send: Callable[[float | None], _T]) -> _T:
         send,
         resource="external",
         on_unsent=refund,
+        search_provider=search_provider,
+        reservation_id=refund.reservation_id if isinstance(refund, RequestReservation) else "",
     )

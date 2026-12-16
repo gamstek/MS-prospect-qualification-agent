@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Literal, TypedDict
 
 from ..config import Card, Config
@@ -14,6 +14,9 @@ from ..domain import (
 
 
 CoverageStatus = Literal["verified", "no_support", "unavailable", "pending", "not_applicable"]
+FirstProbeStatus = Literal[
+    "sent", "fixture", "pending", "prerequisite", "no_source", "not_applicable",
+]
 
 
 class CardCoverage(TypedDict):
@@ -24,12 +27,17 @@ class CardCoverage(TypedDict):
     supporting_claims: int
     support_dimensions: list[str]
     observations: int
+    requests: int
+    fixture_requests: int
+    first_probe_status: FirstProbeStatus
+    first_probe_reason: str
 
 
 class CoverageReceipt(TypedDict):
     cards: list[CardCoverage]
     total: int
     attempted: int
+    fixture_attempted: int
 
 
 _READ_PARENT_FIELDS = (
@@ -130,7 +138,20 @@ def _cross_border_clue(entity: Entity) -> bool:
     return bool(country and country not in {"cn", "chn", "china", "pr china", "中国", "未知", "待核"})
 
 
-def _card_lineage(tasks: Sequence[QueryTask]) -> dict[str, str]:
+def task_question_card(task: QueryTask) -> str:
+    """Find the card set directly on a task or on its host-owned read route."""
+    if task.card_id.startswith("Q"):
+        return task.card_id
+    if task.tool == "read_document":
+        for field in ("evidence_followup", "retrieval_depth"):
+            route = task.params.get(field)
+            card = route.get("card_id") if isinstance(route, dict) else None
+            if isinstance(card, str) and card.startswith("Q") and card[1:].isdigit():
+                return card
+    return ""
+
+
+def card_lineage(tasks: Sequence[QueryTask]) -> dict[str, str]:
     """Map an observation task to its explicit search/card, including linked original reads."""
     by_task = {task.task_id: task for task in tasks}
     lineage: dict[str, str] = {}
@@ -138,8 +159,8 @@ def _card_lineage(tasks: Sequence[QueryTask]) -> dict[str, str]:
         current = task
         visited = set()
         while current is not None and current.task_id not in visited:
-            if current.card_id.startswith("Q"):
-                lineage[task.task_id] = current.card_id
+            if card := task_question_card(current):
+                lineage[task.task_id] = card
                 break
             visited.add(current.task_id)
             parent = next((current.params.get(key) for key in _READ_PARENT_FIELDS
@@ -152,17 +173,19 @@ def _card_lineage(tasks: Sequence[QueryTask]) -> dict[str, str]:
 def _outcome(
     observations: Sequence[ToolObservation], tasks: Sequence[QueryTask], supporting: int,
     blocker: tuple[CoverageStatus, str] | None, stop_reason: str,
+    request_counts: Mapping[str, int],
 ) -> tuple[CoverageStatus, str]:
     if supporting:
         return "verified", "有与此卡判断对应的原件证据通过核验。"
     reached_original = any(obs.document_ids and obs.status.usable for obs in observations)
-    clear_empty = any(obs.status is ObsStatus.EMPTY and obs.stop_reason != RC.P_DUPLICATE_TASK
+    clear_empty = any(obs.status is ObsStatus.EMPTY and request_counts.get(obs.task_id, 0) > 0
                       for obs in observations)
     if reached_original or clear_empty:
         return "no_support", "已检索或回读，当前未取得支持此卡的可入账证据。"
     if observations and all(_budget_preflight(obs) for obs in observations):
         return "pending", "任务已登记，剩余请求预算不足，尚未调用来源。"
-    if observations and all(obs.stop_reason == RC.P_DUPLICATE_TASK and not obs.request_count
+    if observations and all(obs.stop_reason == RC.P_DUPLICATE_TASK
+                            and not request_counts.get(obs.task_id, 0)
                             for obs in observations):
         return "pending", "只保存了去重记录，无法确认来源请求或结果。"
     unreachable = next((obs for obs in reversed(observations)
@@ -171,7 +194,9 @@ def _outcome(
                         or obs.stop_reason in _UNAVAILABLE_REASONS), None)
     if unreachable is not None:
         label = REASON_LABELS.get(unreachable.stop_reason or "", unreachable.status.value_cn)
-        return "unavailable", f"已尝试来源，{label}。"
+        sent = any(request_counts.get(task.task_id, 0) > 0 for task in tasks)
+        action = "已执行来源请求" if sent else "尚未发出请求"
+        return "unavailable", f"{action}，{label}。"
     if any(task.status in {TaskStatus.BLOCKED, TaskStatus.FAILED}
            or task.stop_reason in _UNAVAILABLE_REASONS for task in tasks):
         return "unavailable", "任务受限或执行失败，仍需其他入口或人工复核。"
@@ -193,15 +218,22 @@ def _budget_preflight(observation: ToolObservation) -> bool:
 def coverage_receipt(
     config: Config, opportunity: Opportunity, entity: Entity, *, tasks: Sequence[QueryTask],
     observations: Sequence[ToolObservation], claims: Sequence[Claim], stop_reason: str = "",
+    unavailable_first_sources: Mapping[str, str] | None = None,
+    sent_by_task: Mapping[str, int] | None = None,
+    fixture_by_task: Mapping[str, int] | None = None,
 ) -> CoverageReceipt:
     """Summarize card execution independently of seven-dimension scoring.
 
     Evidence must come from this opportunity's original documents or from a focused
     local review of those same documents. Local reviews leave search coverage unchanged.
+    Executed requests come from the transport audit. Fixture executions stay separate.
     """
+    sent_by_task = sent_by_task or {}
+    fixture_by_task = fixture_by_task or {}
+    request_counts = {**fixture_by_task, **sent_by_task}
     scoped_tasks = [task for task in tasks if (task.run_id, task.opportunity_id)
                     == (opportunity.run_id, opportunity.opportunity_id)]
-    lineage = _card_lineage(scoped_tasks)
+    lineage = card_lineage(scoped_tasks)
     task_by_card: dict[str, list[QueryTask]] = defaultdict(list)
     observations_by_card: dict[str, list[ToolObservation]] = defaultdict(list)
     retained_documents = set()
@@ -225,6 +257,7 @@ def coverage_receipt(
 
     cards: list[CardCoverage] = []
     attempted = 0
+    fixture_attempted = 0
     for card in coverage_cards(config, opportunity.track):
         card_tasks = task_by_card[card.card_id]
         card_observations = observations_by_card[card.card_id]
@@ -241,20 +274,57 @@ def coverage_receipt(
         }
         only_local = not matched and bool(locally_verified)
         matched.update(locally_verified)
-        if any(obs.request_count > 0 for obs in card_observations):
-            attempted += 1
+        requests = sum(sent_by_task.get(task.task_id, 0) for task in card_tasks)
+        fixture_requests = sum(fixture_by_task.get(task.task_id, 0) for task in card_tasks)
         blocker = coverage_blocker(card, entity, opportunity, config, claims=claims)
         status, reason = _outcome(
-            card_observations, card_tasks, len(matched), blocker, stop_reason,
+            card_observations, card_tasks, len(matched), blocker, stop_reason, request_counts,
         )
         if only_local:
             reason = "本卡通过复核本机会的已读原件取得支持证据。"
+        first_probe_status, first_probe_reason = first_probe_outcome(
+            requests, blocker, (unavailable_first_sources or {}).get(card.card_id, ""),
+            stop_reason, had_task=bool(card_tasks), fixture_requests=fixture_requests,
+        )
+        if first_probe_status == "pending" and any(
+            _budget_preflight(obs) for obs in card_observations
+        ):
+            first_probe_reason = "尚未发出请求，本卡本次未获得首查额度。"
+        attempted += first_probe_status == "sent"
+        fixture_attempted += first_probe_status == "fixture"
         cards.append({
             "card_id": card.card_id, "task": card.task, "status": status, "reason": reason,
             "supporting_claims": len(matched), "observations": len(card_observations),
+            "requests": requests, "first_probe_status": first_probe_status,
+            "fixture_requests": fixture_requests,
+            "first_probe_reason": first_probe_reason,
             "support_dimensions": sorted({
                 claim.dimension.value for claim in matched.values()
                 if claim.support is Support.SUPPORT
             }),
         })
-    return {"cards": cards, "total": len(cards), "attempted": attempted}
+    return {"cards": cards, "total": len(cards), "attempted": attempted,
+            "fixture_attempted": fixture_attempted}
+
+
+def first_probe_outcome(
+    requests: int, blocker: tuple[CoverageStatus, str] | None, unavailable: str,
+    stop_reason: str, *, had_task: bool, fixture_requests: int = 0,
+) -> tuple[FirstProbeStatus, str]:
+    """Describe the first external request independently of any retained local evidence."""
+    if requests:
+        return "sent", ""
+    if fixture_requests:
+        return "fixture", "已按冻结夹具模拟检索。"
+    if blocker is not None:
+        status, reason = blocker
+        if status == "not_applicable":
+            return "not_applicable", reason
+        return ("no_source" if status == "unavailable" else "prerequisite"), reason
+    if unavailable:
+        return "no_source", unavailable
+    if stop_reason == RC.S_BUDGET:
+        return "pending", "尚未发出请求，运行已到预算上限。"
+    if had_task:
+        return "pending", "任务已登记，实际请求为零，仍待首查。"
+    return "pending", "尚未发出首查请求。"

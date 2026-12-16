@@ -441,6 +441,7 @@ class RC:
     S_REVIEW_REQUESTED = "S_REVIEW_REQUESTED"
     S_CUTOFF_REACHED = "S_CUTOFF_REACHED"
     S_MAX_ROUNDS = "S_MAX_ROUNDS"
+    S_NO_VIABLE_EVIDENCE_ROUTE = "S_NO_VIABLE_EVIDENCE_ROUTE"
     S_TOOL_FAILED = "S_TOOL_FAILED"
     S_BAN_STOP = "S_BAN_STOP"
     S_WINDOW_CLOSED = "S_WINDOW_CLOSED"
@@ -515,6 +516,7 @@ REASON_LABELS: dict[str, str] = {
     RC.S_REVIEW_REQUESTED: "已转人工复核",
     RC.S_CUTOFF_REACHED: "到达研究截止",
     RC.S_MAX_ROUNDS: "达到补查轮次上限",
+    RC.S_NO_VIABLE_EVIDENCE_ROUTE: "尚有缺口，当前可核补查入口已查尽",
     RC.S_TOOL_FAILED: "工具失败且不可重试",
     RC.S_BAN_STOP: "已核禁联，立即停止该机会",
     RC.S_WINDOW_CLOSED: "该机会窗口已关闭，停止原新购研究",

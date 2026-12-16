@@ -33,6 +33,7 @@ from ..web_search import (
     SearchUnavailableError,
     WebSearchProvider,
     is_public_result,
+    search_access_reason,
 )
 from .base import (
     BaseConnector,
@@ -462,19 +463,41 @@ class BochaSearchConnector(BaseConnector):
         return " ".join((f'"{buyer}"', *terms, stage))
 
     @staticmethod
-    def _securities_alias(request: SearchRequest, ctx: ConnectorContext, source_id: str) -> SecuritiesAlias | None:
+    def _issuer_scope(request: SearchRequest) -> bool:
         scope = request.opportunity or {}
         entity = request.entity or {}
         legal_name = util.norm_for_match(str(entity.get("canonical_name") or ""))
         buyer = util.norm_for_match(str(scope.get("buyer") or ""))
+        return bool(
+            legal_name and scope.get("opportunity_type") == "research_task"
+            and not any(scope.get(key) for key in (
+                "parent_opportunity_id", "project_ref", "site", "lot_ref",
+                "project_id", "project_no", "package_no",
+            ))
+            and buyer in {"", legal_name}
+            and util.norm_for_match(str(scope.get("execution_unit") or "")) == legal_name
+        )
+
+    @classmethod
+    def _securities_alias(
+        cls, request: SearchRequest, ctx: ConnectorContext, source_id: str,
+    ) -> SecuritiesAlias | None:
+        scope = request.opportunity or {}
+        entity = request.entity or {}
+        route = request.filters.get("verified_industry_original") or {}
+        use_alias = (
+            route.get("kind") == "investment_archive" and request.card_id == "Q27"
+            or route.get("kind") == "official_profile" and request.card_id == "Q08"
+            and route.get("domain") != "gov.cn"
+        )
         if (source_id != "S29" or request.track != "industry" or request.card_id in {"Q14", "Q15"}
-                or scope.get("opportunity_type") != "research_task" or scope.get("parent_opportunity_id")
-                or scope.get("project_ref") or buyer not in {"", legal_name}
+                or not cls._issuer_scope(request)
+                or ((route or request.filters.get("verified_evidence_followup")) and not use_alias)
                 or not scope.get("opportunity_id") or not ctx.run_id
                 or any(request.filters.get(key) for key in (
-                    "verified_lot_scope", "verified_institution_procurement_scope", "verified_academic_work",
-                    "verified_evidence_followup", "verified_q_coverage_revisit", "preserve_q30_query"))
-                or util.norm_for_match(str(scope.get("execution_unit") or "")) != legal_name):
+                    "verified_lot_scope", "verified_institution_procurement_scope",
+                    "verified_academic_work",
+                    "verified_q_coverage_revisit", "preserve_q30_query"))):
             return None
         finder = getattr(ctx.store, "list_observations", None)
         if not callable(finder):
@@ -581,6 +604,12 @@ class BochaSearchConnector(BaseConnector):
             allow_hosts = (profile_host,)
             mode = "academic_profile_recovery"
         elif industry_route:
+            if request.track != "industry" or not self._issuer_scope(request):
+                return self.blocked(
+                    "发行人原件追查仅适用于同一法人主机会",
+                    stop_reason=RC.P_DEPENDENCY_UNMET,
+                    request=payload,
+                )
             mode = f"industry_{industry_route['kind']}"
             domain = search_domain = industry_route["domain"]
             allow_hosts = (domain,) if domain else ()
@@ -628,8 +657,14 @@ class BochaSearchConnector(BaseConnector):
             query = self._apply_hints(source_id, query)
         elif not request.filters.get("verified_evidence_followup"):
             query = self._source_query(source_id, request)
-        alias = None if industry_route else self._securities_alias(request, ctx, source_id)
-        if alias:
+        alias = self._securities_alias(request, ctx, source_id)
+        if alias and industry_route:
+            # Use the site's own naming style and keep the ticker for exchange filings.
+            name = str(request.entity["canonical_name"])
+            query = query.replace(f'"{name}"', f'"{alias.short_name}"', 1)
+            if industry_route["kind"] == "investment_archive":
+                query = f"{alias.stock_code} {query}"
+        elif alias:
             name = str(request.entity["canonical_name"])
             alias_query = query.replace(name, alias.short_name, 1)
             if alias.short_name not in alias_query:
@@ -650,8 +685,7 @@ class BochaSearchConnector(BaseConnector):
             hits = self.provider.search(query, count=max(1, int(request.max_results or 10)),
                                         domain=search_domain)
         except (SearchAuthError, SearchQuotaExhaustedError) as exc:
-            reason = ("SEARCH_QUOTA_EXHAUSTED" if isinstance(exc, SearchQuotaExhaustedError)
-                      else "SEARCH_AUTH_REQUIRED")
+            reason = search_access_reason(exc)
             result = blocked_result(
                 self.name, str(exc), stop_reason=reason,
                 per_source=per_source_statuses(sources, ObsStatus.BLOCKED,
@@ -726,9 +760,17 @@ class BochaSearchConnector(BaseConnector):
             elif industry_route:
                 from ..industry_originals import industry_official_hit
 
-                score = (industry_official_hit(industry_route["kind"], hit.url, hit.title, text,
-                                              named=self._target_name_in(text, request), policy=ctx.policy)
-                         if not domain or host_match else None)
+                issuer = util.norm_for_match(self._target_context(request)[0])
+                if industry_route["kind"] == "official_profile" and domain != "gov.cn":
+                    expected_site = domain.removeprefix("www.")
+                    host_match = host_match and util.domain_of(hit.url) == expected_site
+                named = (self._target_name_in(text, request)
+                         if industry_route["kind"] == "patent_method"
+                         else bool(issuer and issuer in util.norm_for_match(text)))
+                score = industry_official_hit(
+                    industry_route["kind"], hit.url, hit.title, text,
+                    named=named, issuer=issuer, alias=alias, policy=ctx.policy,
+                ) if not domain or host_match else None
                 reason = "" if score is not None else "industry_official_original_unconfirmed"
             elif paper_title:
                 from .open_paper_methods import scholarly_title_key

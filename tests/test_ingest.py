@@ -1,9 +1,7 @@
 """Unit tests for mca_harness.ingest.
 
-Uses the real dataset workbooks (receipt closure, deterministic stratified
-sampling, de-duplication, opportunity ids, pasted text) plus small synthetic
-workbooks for clarification / unsupported / mixed-track edge cases.  Every test
-is offline and deterministic; the interpreter is the repository runtime.
+Fixed workbooks cover row-level decisions, including the legacy 100/20/4
+configuration. Available local workbooks exercise invariants with current rules.
 """
 
 from __future__ import annotations
@@ -18,6 +16,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from mca_harness import app
 from mca_harness.config import Thresholds, load_config  # noqa: E402  (core layer, read-only)
 from mca_harness.domain import Opportunity, Track  # noqa: E402
 from mca_harness.errors import InputError  # noqa: E402
@@ -36,7 +35,7 @@ ROSTER_UPDATED = DATASET / "materials_talent_roster_更新版.xlsx"
 ACADEMIC_TEAM_LIST = DATASET / "中国材料科学院士团队列表.xlsx"
 ENTERPRISE = DATASET / "材料领域主要企业名单.xlsx"
 
-DEFAULT_SAMPLING = SamplingConfig()  # 100 / 20 / 4 / seed 20261125
+LEGACY_SAMPLING = SamplingConfig(threshold=100)
 
 
 def _config_stub(batch: dict | None = None) -> object:
@@ -73,9 +72,11 @@ def _run(run_id: str = "R-ING-0001"):
     )
 
 
-def _require(path: Path) -> None:
-    if not path.exists():
-        raise unittest.SkipTest(f"dataset missing: {path}")
+def _available(paths: tuple[Path, ...]) -> list[Path]:
+    present = [path for path in paths if path.is_file()]
+    if not present:
+        raise unittest.SkipTest("未提供该类本地名单")
+    return present
 
 
 def _make_workbook(path: Path, sheets: list[tuple[str, list[list[object]]]]) -> Path:
@@ -102,13 +103,12 @@ def _entity_by_name(result: IngestResult, name: str):
 # --------------------------------------------------------------------------- #
 class DetectTrackTests(unittest.TestCase):
     def test_real_academic_rosters(self) -> None:
-        for path in (ROSTER, ROSTER_UPDATED, ACADEMIC_TEAM_LIST):
-            _require(path)
+        for path in _available((ROSTER, ROSTER_UPDATED, ACADEMIC_TEAM_LIST)):
             self.assertEqual("academic", detect_track(path), msg=str(path))
 
     def test_real_enterprise_roster(self) -> None:
-        _require(ENTERPRISE)
-        self.assertEqual("industry", detect_track(ENTERPRISE))
+        for path in _available((ENTERPRISE,)):
+            self.assertEqual("industry", detect_track(path))
 
     def test_missing_file_raises(self) -> None:
         with self.assertRaises(InputError):
@@ -133,16 +133,43 @@ class DetectTrackTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# academic roster (real data)
+# Synthetic workbooks preserve the original edge cases without storing private rows.
 # --------------------------------------------------------------------------- #
+def _sample_file(cls: type[unittest.TestCase]) -> Path:
+    directory = tempfile.TemporaryDirectory()
+    cls.addClassCleanup(directory.cleanup)
+    return Path(directory.name) / "sample.xlsx"
+
+
+def _academic_sample(path: Path) -> Path:
+    """Build four sheets with 49 duplicates, six affiliations and four ambiguous names."""
+    header = [
+        "姓名", "单位", "研究领域", "称号", "出生年", "入选年", "单位口径", "主来源", "补充来源",
+    ]
+    rows = [
+        [f"样例学者{i}", "示例大学", f"方向{i}", "院士", 1970, 2025, "履历任职",
+         "两院官方简介", "补充资料" if i >= 8 else ""]
+        for i in range(382)
+    ]
+    rows[0][2] = "先进金属材料"
+    extra = [[row[0], "示例研究院", row[2], "", 1970 if i <= 6 else ""]
+             for i, row in enumerate(rows[1:11], 1)]
+    return _make_workbook(path, [
+        ("材料领域院士", [header, *rows[:100]]),
+        ("大杰青", [header, *rows[100:200], *rows[:49]]),
+        ("大长江", [header, *rows[200:300], *extra[:6]]),
+        ("大千人", [header, *rows[300:], *extra[6:]]),
+    ])
+
+
 class AcademicIngestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        _require(ROSTER)
+        cls.path = _academic_sample(_sample_file(cls))
         cls.config = _config_stub()
         cls.batch_run = _run("R-ING-ACADEMIC")
-        cls.result = ingest_workbook(ROSTER, run=cls.batch_run, config=cls.config,
-                                     track="academic", sampling=DEFAULT_SAMPLING)
+        cls.result = ingest_workbook(cls.path, run=cls.batch_run, config=cls.config,
+                                     track="academic", sampling=LEGACY_SAMPLING)
         cls.receipt = cls.result.receipt
 
     def test_receipt_closure_and_counts(self) -> None:
@@ -181,8 +208,8 @@ class AcademicIngestTests(unittest.TestCase):
         self.assertEqual(382, len(self.result.entities))
         first = self.result.entities[0]
         self.assertEqual("E-ACA-00001", first.entity_id)
-        self.assertEqual("吕昭平", first.canonical_name)
-        self.assertEqual("北京科技大学", first.primary_unit)
+        self.assertEqual("样例学者0", first.canonical_name)
+        self.assertEqual("示例大学", first.primary_unit)
         self.assertEqual(Track.ACADEMIC, first.track)
         self.assertEqual("pending", first.identity_status)
         attrs = first.attrs
@@ -196,18 +223,18 @@ class AcademicIngestTests(unittest.TestCase):
                          sorted(entity.entity_id for entity in self.result.entities))
 
     def test_merged_multi_affiliation_entity(self) -> None:
-        entity = _entity_by_name(self.result, "施剑林")
-        self.assertEqual("中国科学院上海硅酸盐研究所", entity.primary_unit)
-        self.assertEqual(["中国科学院上海硅酸盐研究所", "华东理工大学"],
+        entity = _entity_by_name(self.result, "样例学者1")
+        self.assertEqual("示例大学", entity.primary_unit)
+        self.assertEqual(["示例大学", "示例研究院"],
                          entity.attrs["affiliations"])
         merged_rows = [row for row in self.result.duplicate_rows
                        if "同名同出生年" in row["reason"]]
         self.assertEqual(6, len(merged_rows))
-        self.assertIn("施剑林", {row["name"] for row in merged_rows})
+        self.assertIn("样例学者1", {row["name"] for row in merged_rows})
 
     def test_same_name_candidates_select_one_record_each(self) -> None:
         discarded = [row for row in self.result.duplicate_rows if row["reason"].startswith("同名候选")]
-        self.assertEqual({"付红兵", "李峰", "殷福星", "黄辉"}, {row["name"] for row in discarded})
+        self.assertEqual({row["name"] for row in discarded}, {f"样例学者{i}" for i in range(7, 11)})
         self.assertEqual(len(discarded), 4)
         for row in discarded:
             selected = [entity for entity in self.result.entities if entity.canonical_name == row["name"]]
@@ -224,8 +251,8 @@ class AcademicIngestTests(unittest.TestCase):
         self.assertEqual(100, receipt["sampling"]["threshold"])
         self.assertEqual(20261125, receipt["sampling"]["seed"])
 
-        again = ingest_workbook(ROSTER, run=self.batch_run, config=self.config,
-                                track="academic", sampling=DEFAULT_SAMPLING)
+        again = ingest_workbook(self.path, run=self.batch_run, config=self.config,
+                                track="academic", sampling=LEGACY_SAMPLING)
         self.assertEqual(
             [(entity.entity_id, entity.canonical_name) for entity in self.result.entities],
             [(entity.entity_id, entity.canonical_name) for entity in again.entities])
@@ -277,13 +304,13 @@ class AcademicIngestTests(unittest.TestCase):
                 self.assertIn("not_sampled_reason", entity.attrs)
 
     def test_sampling_seed_changes_selection(self) -> None:
-        other = ingest_workbook(ROSTER, run=self.batch_run, config=self.config, track="academic",
+        other = ingest_workbook(self.path, run=self.batch_run, config=self.config, track="academic",
                                 sampling=SamplingConfig(seed=7))
         self.assertNotEqual(self.result.not_sampled, other.not_sampled)
         self.assertEqual(20, len(other.opportunities))
 
     def test_sampling_disabled_researches_everyone(self) -> None:
-        disabled = ingest_workbook(ROSTER, run=self.batch_run, config=self.config,
+        disabled = ingest_workbook(self.path, run=self.batch_run, config=self.config,
                                    track="academic",
                                    sampling=SamplingConfig(enabled=False))
         self.assertEqual(0, len(disabled.not_sampled))
@@ -292,7 +319,7 @@ class AcademicIngestTests(unittest.TestCase):
 
     def test_threshold_not_exceeded_skips_sampling(self) -> None:
         big_threshold = SamplingConfig(threshold=10000)
-        result = ingest_workbook(ROSTER, run=self.batch_run, config=self.config,
+        result = ingest_workbook(self.path, run=self.batch_run, config=self.config,
                                  track="academic", sampling=big_threshold)
         self.assertEqual([], result.not_sampled)
         self.assertEqual(len(result.entities), len(result.opportunities))
@@ -304,7 +331,7 @@ class AcademicIngestTests(unittest.TestCase):
             "low_publicity_quota": 1,
             "sampling_seed": 99,
         })
-        result = ingest_workbook(ROSTER, run=self.batch_run, config=config, track="academic")
+        result = ingest_workbook(self.path, run=self.batch_run, config=config, track="academic")
         sampling = result.receipt["sampling"]
         self.assertEqual(5, sampling["threshold"])
         self.assertEqual(2, sampling["first_check"])
@@ -335,11 +362,18 @@ class AcademicIngestTests(unittest.TestCase):
 class UpdatedRosterTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        _require(ROSTER_UPDATED)
+        rows = [["姓名", "单位", "研究方向", "核验状态"]]
+        rows.extend([f"样例学者{i}", "示例大学", "陶瓷", "已核实"] for i in range(101))
+        rows.extend([
+            ["样例学者0", "其他大学", "陶瓷", "待复核"],
+            ["待核样例", "示例大学", "陶瓷", "待复核"],
+            ["争议样例", "示例大学", "陶瓷", "存疑"],
+        ])
+        path = _make_workbook(_sample_file(cls), [("更新名单", rows)])
         cls.config = _config_stub()
         cls.batch_run = _run("R-ING-UPDATED")
-        cls.result = ingest_workbook(ROSTER_UPDATED, run=cls.batch_run, config=cls.config,
-                                     track="academic", sampling=DEFAULT_SAMPLING)
+        cls.result = ingest_workbook(path, run=cls.batch_run, config=cls.config,
+                                     track="academic", sampling=LEGACY_SAMPLING)
 
     def test_closure_and_counts(self) -> None:
         receipt = self.result.receipt
@@ -360,7 +394,7 @@ class UpdatedRosterTests(unittest.TestCase):
                              if entity.identity_status == "verified"]
         self.assertGreater(len(verified_entities), 100)
         disputed = [row for row in self.result.clarify_rows if "存疑" in row["reason"]]
-        self.assertEqual(["赵跃民"], [row["name"] for row in disputed])
+        self.assertEqual(["争议样例"], [row["name"] for row in disputed])
         statuses = {entity.attrs.get("verification_status") for entity in self.result.entities}
         self.assertIn("已核实", statuses)
         self.assertIn("待复核", statuses)
@@ -373,16 +407,25 @@ class UpdatedRosterTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# enterprise roster (real data)
+# enterprise roster under the legacy sampling configuration
 # --------------------------------------------------------------------------- #
 class IndustryIngestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        _require(ENTERPRISE)
+        directions = ["半导体与电子材料", "光伏硅材料", *[f"方向{i}" for i in range(10)]]
+        rows = [
+            ["企业全称", "主材料方向", "细分方向", "企业所在地", "证券代码",
+             "2025合并营收（亿元）", "规模口径", "年报或规模依据"],
+            ["样例企业甲", "高分子与工程塑料", "聚合物", "示例市", "600001",
+             "12.35", "上市企业 ≥10亿元", "2025年报摘要"],
+        ]
+        rows.extend([f"样例企业{i}", directions[i % 12], "", "", "", None if i < 8 else 12,
+                     "", "规模依据"] for i in range(138))
+        cls.path = _make_workbook(_sample_file(cls), [("企业名录", rows)])
         cls.config = _config_stub()
         cls.batch_run = _run("R-ING-INDUSTRY")
-        cls.result = ingest_workbook(ENTERPRISE, run=cls.batch_run, config=cls.config,
-                                     track="industry", sampling=DEFAULT_SAMPLING)
+        cls.result = ingest_workbook(cls.path, run=cls.batch_run, config=cls.config,
+                                     track="industry", sampling=LEGACY_SAMPLING)
         cls.receipt = cls.result.receipt
 
     def test_closure_and_sampling(self) -> None:
@@ -399,15 +442,15 @@ class IndustryIngestTests(unittest.TestCase):
         self.assertEqual("group", receipt["revenue_scope"])
 
     def test_enterprise_attrs_support_qualification(self) -> None:
-        entity = _entity_by_name(self.result, "万华化学集团股份有限公司")
+        entity = _entity_by_name(self.result, "样例企业甲")
         attrs = entity.attrs
         self.assertEqual(Track.INDUSTRY, entity.track)
         self.assertEqual("E-IND-00001", self.result.entities[0].entity_id)
         self.assertEqual("高分子与工程塑料", attrs["main_direction"])
-        self.assertEqual("聚氨酯及高性能聚合物", attrs["sub_direction"])
-        self.assertEqual("山东省烟台市", attrs["location"])
-        self.assertEqual("600309", attrs["stock_code"])
-        self.assertAlmostEqual(2032.35, attrs["revenue_cny_100m"])
+        self.assertEqual("聚合物", attrs["sub_direction"])
+        self.assertEqual("示例市", attrs["location"])
+        self.assertEqual("600001", attrs["stock_code"])
+        self.assertAlmostEqual(12.35, attrs["revenue_cny_100m"])
         self.assertEqual("CNY", attrs["revenue_currency"])
         self.assertEqual("2025", attrs["fiscal_year"])
         self.assertEqual("group", attrs["revenue_scope"])
@@ -416,7 +459,7 @@ class IndustryIngestTests(unittest.TestCase):
         self.assertEqual("verified", entity.identity_status)
 
     def test_disclosed_revenue_missing_is_low_publicity(self) -> None:
-        entity = _entity_by_name(self.result, "北京天科合达半导体股份有限公司")
+        entity = _entity_by_name(self.result, "样例企业0")
         self.assertIsNone(entity.attrs["revenue_cny_100m"])
         self.assertTrue(entity.attrs["low_publicity"])
         self.assertEqual("pending", entity.identity_status)
@@ -446,17 +489,19 @@ class IndustryIngestTests(unittest.TestCase):
 
     def test_wrong_track_raises(self) -> None:
         with self.assertRaises(InputError):
-            ingest_workbook(ENTERPRISE, run=self.batch_run, config=self.config, track="academic")
+            ingest_workbook(self.path, run=self.batch_run, config=self.config, track="academic")
 
 
 class TeamListIngestTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        _require(ACADEMIC_TEAM_LIST)
+        rows = [["姓名", "单位", "研究方向"]]
+        rows.extend([f"样例成员{i}", "示例研究院", "航空材料（钛合金）"] for i in range(65))
+        path = _make_workbook(_sample_file(cls), [("团队列表", rows)])
         cls.config = _config_stub()
         cls.batch_run = _run("R-ING-TEAMLIST")
-        cls.result = ingest_workbook(ACADEMIC_TEAM_LIST, run=cls.batch_run, config=cls.config,
-                                     track="academic", sampling=DEFAULT_SAMPLING)
+        cls.result = ingest_workbook(path, run=cls.batch_run, config=cls.config,
+                                     track="academic", sampling=LEGACY_SAMPLING)
 
     def test_single_table_is_accepted_and_fully_researched(self) -> None:
         receipt = self.result.receipt
@@ -468,9 +513,9 @@ class TeamListIngestTests(unittest.TestCase):
         self.assertEqual(65, receipt["sampling"]["low_publicity_available"])
 
     def test_minimal_columns_are_kept(self) -> None:
-        entity = _entity_by_name(self.result, "戴圣龙")
-        self.assertEqual("中国航发北京航空材料研究院", entity.primary_unit)
-        self.assertEqual("航空材料（高性能钛合金、高温合金研发）", entity.material_direction)
+        entity = _entity_by_name(self.result, "样例成员0")
+        self.assertEqual("示例研究院", entity.primary_unit)
+        self.assertEqual("航空材料（钛合金）", entity.material_direction)
         self.assertTrue(entity.attrs["low_publicity"])
         self.assertEqual("E-ACA-00001", self.result.entities[0].entity_id)
 
@@ -735,35 +780,46 @@ class TextIngestTests(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------- #
-# real-dataset receipt summary (printed evidence for the delivery report)
+# Real workbooks may change independently of the software.
 # --------------------------------------------------------------------------- #
 class RealDatasetSummaryTests(unittest.TestCase):
-    def test_print_real_receipts(self) -> None:
-        config = _config_stub()
-        run = _run("R-ING-SUMMARY")
-        cases = [
-            (ROSTER, "academic"),
-            (ROSTER_UPDATED, "academic"),
-            (ACADEMIC_TEAM_LIST, "academic"),
-            (ENTERPRISE, "industry"),
-        ]
-        lines = ["[真实 dataset 导入回执摘要]"]
-        for path, track in cases:
-            _require(path)
-            result = ingest_workbook(path, run=run, config=config, track=track,
-                                     sampling=DEFAULT_SAMPLING)
-            receipt = result.receipt
-            self.assertTrue(receipt["closure_ok"], msg=f"{path.name} closure failed")
-            lines.append(
-                f"{path.name}｜路径 {track}｜原始行 {receipt['raw_rows']}"
-                f"｜有效对象 {receipt['valid_entities']}"
-                f"｜重复 {receipt['duplicate_rows']}"
-                f"｜待澄清 {receipt['clarify_rows']}"
-                f"｜暂不支持 {receipt['unsupported_rows']}"
-                f"｜抽中 {receipt['sampled_entities']}"
-                f"｜未抽中 {receipt['not_sampled_rows']}"
-                f"｜回执闭合 {'是' if receipt['closure_ok'] else '否'}")
-        print("\n".join(lines))
+    def test_real_receipts_close_with_current_rules(self) -> None:
+        rules = load_config(ROOT / "config").thresholds
+        paths = _available((ROSTER, ROSTER_UPDATED, ACADEMIC_TEAM_LIST, ENTERPRISE))
+        for path in paths:
+            with self.subTest(input_file=path.name), tempfile.TemporaryDirectory() as tmp:
+                batch = app.create_run(inputs=[path], out_dir=tmp, cutoff="2026-11-25")
+                receipt = batch["receipt"]
+                plan = receipt["sampling"]
+                valid = receipt["valid_entities"]
+                self.assertGreater(valid, 0)
+                self.assertTrue(receipt["closure_ok"])
+                self.assertEqual(
+                    receipt["raw_rows"], valid + receipt["duplicate_rows"]
+                    + receipt["clarify_rows"] + receipt["unsupported_rows"],
+                )
+                sampled = valid if valid <= rules.large_batch_threshold else rules.first_check
+                self.assertEqual(receipt["sampled_entities"], sampled)
+                self.assertEqual(receipt["not_sampled_rows"], valid - sampled)
+                with Store(Path(batch["run_dir"]) / "ledger.sqlite", read_only=True) as ledger:
+                    entities = ledger.list_entities(batch["run_id"])
+                    opportunities = ledger.list_opportunities(batch["run_id"])
+                    self.assertEqual(ledger.get_receipt(batch["run_id"]), receipt)
+                by_id = {e.entity_id: e for e in entities}
+                selected = {o.entity_id for o in opportunities}
+                low = {e.entity_id for e in entities if e.attrs["low_publicity"]}
+                self.assertEqual(len(by_id), valid)
+                self.assertEqual(len(opportunities), sampled)
+                self.assertEqual(len(selected), sampled)
+                self.assertCountEqual(receipt["not_sampled"], by_id.keys() - selected)
+                self.assertEqual(plan["low_publicity_available"], len(low))
+                self.assertEqual(plan["low_publicity_sampled"], len(low & selected))
+                self.assertGreaterEqual(
+                    len(low & selected), min(sampled, rules.low_publicity_quota, len(low)),
+                )
+                if plan["applied"]:
+                    self.assertEqual(sum(row["total"] for row in plan["strata"]), valid)
+                    self.assertEqual(sum(row["sampled"] for row in plan["strata"]), sampled)
 
 
 if __name__ == "__main__":

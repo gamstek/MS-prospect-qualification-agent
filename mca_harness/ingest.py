@@ -928,10 +928,16 @@ def _plan_sampling(entities: Sequence[Entity], sampling: SamplingConfig) -> _Sam
                     filled += 1
         return filled
 
-    # seats already consumed by the low-publicity step count against the track
+    # A small track may already exceed its proportional share after the low-publicity
+    # pass. Keep a seat for each still unrepresented track within the batch target.
+    unrepresented = {
+        track for track in track_totals if track_alloc[track] and not picked_by_track.get(track)
+    }
     for track in sorted(track_totals):
-        remaining = max(0, track_alloc.get(track, 0) - picked_by_track.get(track, 0))
-        fill_track(track, remaining)
+        unrepresented.discard(track)
+        available = target - len(picked) - len(unrepresented)
+        remaining = track_alloc[track] - picked_by_track.get(track, 0)
+        fill_track(track, min(remaining, available))
     if len(picked) < target:
         fill_track(sorted(track_totals)[0], target - len(picked))
     # 3) safety net: deterministic fill if a stratum was too small
@@ -984,7 +990,7 @@ def _plan_sampling(entities: Sequence[Entity], sampling: SamplingConfig) -> _Sam
 # --------------------------------------------------------------------------- #
 def plan_batch_sampling(entities: Sequence[Entity], sampling: SamplingConfig | None = None,
                         *, config: Any | None = None) -> "_SamplePlan":
-    """Public wrapper for batch-level 100/20/4 sampling (V2 §1).
+    """Plan batch sampling with the supplied rules, falling back to V2 defaults.
 
     The batch owner must call this **once over all tracks** so "first 20 of the
     batch" is not multiplied by the number of input files.

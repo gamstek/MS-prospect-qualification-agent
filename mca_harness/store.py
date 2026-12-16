@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections import deque
+from collections import Counter, deque
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -229,6 +229,7 @@ CREATE TABLE IF NOT EXISTS audit (
   payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_run ON audit (run_id, seq);
+CREATE INDEX IF NOT EXISTS idx_audit_scope_type ON audit (run_id, opportunity_id, event_type);
 CREATE TABLE IF NOT EXISTS budget (
   run_id TEXT NOT NULL,
   scope_id TEXT NOT NULL,
@@ -599,6 +600,18 @@ class Store:
             (run_id, task_id),
         )
         return row is not None
+
+    def staged_fixture_requests(self, run_id: str, opportunity_id: str) -> dict[str, int]:
+        """Find simulated requests awaiting publication without loading staged originals."""
+        rows = self._fetchall(
+            "SELECT w.task_id, json_extract(w.pending_result,"
+            " '$.observation.actual_params.fixture_requests') AS requests"
+            " FROM tool_work w JOIN query_tasks q USING (run_id, task_id)"
+            " WHERE w.run_id=? AND q.opportunity_id=? AND w.pending_result IS NOT NULL",
+            (run_id, opportunity_id),
+        )
+        return {row["task_id"]: row["requests"] for row in rows
+                if type(row["requests"]) is int and row["requests"] > 0}
 
     def recover_tool_work(self, run_id: str, opportunity_id: str, *,
                           now: str) -> list[dict[str, str | int]]:
@@ -1281,6 +1294,38 @@ class Store:
             sql += " LIMIT ?"
             params.append(limit)
         return [_loads(r["payload"]) for r in self._fetchall(sql, params)]
+
+    def external_request_activity(
+        self, run_id: str, opportunity_id: str,
+    ) -> tuple[dict[str, int], frozenset[str]]:
+        """Return sent requests per task and providers with a confirmed HTTP refusal.
+
+        A provider refusal requires matching external start and response records
+        with the provider stamped by its search transport. Legacy start records
+        still establish a send even when they have no provider metadata.
+        """
+        rows = self._fetchall(
+            "SELECT task_id, event_type, payload FROM audit WHERE run_id=? AND opportunity_id=?"
+            " AND task_id IS NOT NULL AND event_type IN"
+            " ('upstream_request_started','upstream_request_finished')",
+            (run_id, opportunity_id),
+        )
+        starts = {}
+        refusals = []
+        for row in rows:
+            payload = _loads(row["payload"]).get("payload", {})
+            if payload.get("resource") != "external" or not payload.get("request_id"):
+                continue
+            key = (row["task_id"], payload["request_id"])
+            provider = payload.get("search_provider")
+            if row["event_type"] == "upstream_request_started":
+                starts[key] = provider
+            elif (provider and payload.get("sent") is True and payload.get("responded") is True
+                  and payload.get("status") in {401, 403}):
+                refusals.append((key, provider))
+        counts = Counter(task_id for task_id, _ in starts)
+        return dict(counts), frozenset(provider for key, provider in refusals
+                                       if starts.get(key) == provider)
 
     # -- budget / sequences ----------------------------------------------- #
     @staticmethod

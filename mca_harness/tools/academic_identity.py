@@ -7,10 +7,12 @@ import ctypes.util
 import functools
 import re
 import sys
-from typing import Iterable
+from typing import TYPE_CHECKING, Iterable
 
 from .. import util
 
+if TYPE_CHECKING:
+    from ..domain import ObservationItem
 
 _ROMANIZED_NAME = re.compile(r"[A-Z][A-Za-z.’'-]*(?: [A-Z][A-Za-z.’'-]*){1,3}")
 _HAN_NAME = re.compile(r"[\u3400-\u9fff]{2,4}")
@@ -132,6 +134,21 @@ def author_metadata_lines(rows: Iterable[dict]) -> list[str]:
     return [f"署名：{row['name']}" +
             (f" | 作者单位：{'、'.join(row['institutions'])}" if row["institutions"] else "")
             for row in rows]
+
+
+def indexed_author_rows(
+    item: ObservationItem, name_keys: set[str], institution_keys: set[str],
+) -> tuple[dict, ...]:
+    """Return actual index byline rows that bind a name to its own institution."""
+    rows = (item.raw or {}).get("authorships") or ()
+    return tuple(
+        row for row in rows if isinstance(row, dict)
+        and author_name_keys(str(row.get("name") or "")) & name_keys
+        and institution_keys & {
+            util.norm_for_match(unit).casefold() for unit in row.get("institutions") or ()
+            if isinstance(unit, str)
+        }
+    )
 
 
 def extract_bilingual_author_name(text: str, canonical_name: str,

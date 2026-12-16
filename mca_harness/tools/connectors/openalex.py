@@ -58,6 +58,7 @@ class _InstitutionMatch:
     ror: str = ""
     proof_domain: str = ""
     proof_document_id: str = ""
+    homepage_host: str = ""
 
 
 @dataclass(frozen=True)
@@ -477,7 +478,9 @@ class OpenAlexConnector(BaseConnector):
                 if len(exact) == 1:
                     identifier, record = next(iter(exact.items()))
                     match = _InstitutionMatch(identifier, self._institution_names(record),
-                                              str(record.get("ror") or ""))
+                                              str(record.get("ror") or ""),
+                                              homepage_host=util.domain_of(str(
+                                                  record.get("homepage_url") or "")))
                     cached = (match, "exact_name")
                 else:
                     reason = "ambiguous_name" if exact else "name_not_found"
@@ -550,11 +553,17 @@ class OpenAlexConnector(BaseConnector):
 
     @staticmethod
     def _log_resolved_institution(routing: dict[str, Any], match: _InstitutionMatch) -> None:
-        detail = {"state": "resolved", "openalex_id": match.identifier}
+        detail = {
+            "state": "resolved",
+            "openalex_id": match.identifier,
+            "institution_names": list(match.names[:16]),
+        }
         if match.ror:
             detail["ror"] = match.ror
         if match.proof_domain:
             detail.update(proof_domain=match.proof_domain, document_id=match.proof_document_id)
+        if match.homepage_host:
+            detail["homepage_host"] = match.homepage_host
         routing["institution_resolution"] = detail
 
     def _institution_http_failure(
@@ -646,15 +655,14 @@ class OpenAlexConnector(BaseConnector):
             profile = authorship.get("author") or {}
             if not isinstance(profile, Mapping):
                 continue
-            names = (authorship.get("raw_author_name"), profile.get("display_name"))
-            if not any(expected.intersection(author_name_keys(str(name or ""))) for name in names):
+            byline = str(authorship.get("raw_author_name") or profile.get("display_name") or "")
+            if not expected.intersection(author_name_keys(byline)):
                 continue
             if not institution_id or any(isinstance(unit, Mapping) and unit.get("id") == institution_url
                                          for unit in (authorship.get("institutions") or ())):
                 ref = re.fullmatch(_AUTHOR_ID, str(profile.get("id") or ""))
                 identifier = ref[1] if ref else ""
-                exact = any(util.norm_for_match(str(name or "")).casefold() == literal
-                            for name in names)
+                exact = util.norm_for_match(byline).casefold() == literal
                 matches[identifier] = matches.get(identifier, False) or exact
         return matches
 
@@ -845,12 +853,23 @@ def _work_info(work: Mapping[str, Any]) -> dict:
         if not isinstance(authorship, Mapping):
             continue
         author = authorship.get("author") or {}
-        name = str(author.get("display_name") or authorship.get("raw_author_name") or "")
+        name = str(authorship.get("raw_author_name") or author.get("display_name") or "")
         units = [str(institution["display_name"]) for institution in authorship.get("institutions") or ()
                  if isinstance(institution, Mapping) and institution.get("display_name")]
         institutions.extend(units)
         if name:
-            authorships.append({"name": name, "institutions": util.distinct_ordered(units)})
+            affiliations = [util.public_event_text(value, 220)
+                            for value in (authorship.get("raw_affiliation_strings") or ())[:4]
+                            if isinstance(value, str) and value.strip()]
+            row = {"name": name, "institutions": util.distinct_ordered(units)}
+            if affiliations:
+                row["affiliations"] = affiliations
+            position = authorship.get("author_position")
+            if position in ("first", "middle", "last"):
+                row["author_position"] = position
+            if authorship.get("is_corresponding") is True:
+                row["is_corresponding"] = True
+            authorships.append(row)
     language = str(work.get("language") or "en")
     return {
         "title": title,

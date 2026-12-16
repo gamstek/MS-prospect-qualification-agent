@@ -17,6 +17,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import openpyxl
@@ -82,9 +83,68 @@ class FakeTransport:
 
 
 class LiveReadChainTests(AcceptanceBase):
-    def test_reads_total_from_operating_revenue_table_on_original_pdf_page(self):
-        from types import SimpleNamespace
+    def test_paper_read_question_keeps_its_card_with_missing_search_task(self) -> None:
+        _, opportunity = self.add_entity(name="示例研究员", unit="示例高校")
+        task = domain.QueryTask(
+            "QT-DIRECT-PAPER", self.run.run_id, opportunity.opportunity_id, "", "核实实验分工",
+            "read_document", params={"retrieval_depth": {"card_id": "Q03"},
+                                     "search_task_id": "QT-OLD-SEARCH"},
+        )
+        self.ledger.add_task(task)
+        runner = ResearchRunner(
+            config=self.config, store=self.ledger, registry=SimpleNamespace(offline_only=True),
+        )
+        observation = domain.ToolObservation(
+            "OBS-DIRECT-PAPER", self.run.run_id, opportunity.opportunity_id,
+            task.task_id, task.tool,
+        )
+        question = runner._reading_question(self.run.run_id, observation)
+        self.assertIn("核实实验分工", question)
+        self.assertIn(self.config.cards["Q03"].expected_facts[0], question)
 
+    def test_numbered_consolidated_income_statement_has_priority(self):
+        from mca_harness.evidence.financial_tables import annual_revenue_proposals
+
+        name = "示例材料科技股份有限公司"
+        entity, opportunity = self.add_entity(track=domain.Track.INDUSTRY, name=name, unit=name)
+        pages = (
+            f"{name}\n2025年年度报告",
+            "3、合并利润表\n单位：元\n项目 2025年度 2024年度\n"
+            "一、营业总收入 5,918,120,000.00 4,999,000,000.00\n"
+            "其中：营业收入 5,915,120,000.00 4,996,000,000.00",
+            "4、母公司利润表\n单位：元\n项目 2025年度 2024年度\n"
+            "一、营业收入 2,022,000,000.00 1,900,000,000.00",
+        )
+        text = "\n".join(pages)
+        document = self.add_document(
+            text=text, doc_type=domain.DocType.ANNUAL_REPORT, source_id="S11",
+            url="https://static.cninfo.com.cn/finalpage/2026-04-24/fixture.PDF",
+            publish_date="2026-04-24", publisher=name,
+        )
+        starts = (0, len(pages[0]) + 1, len(pages[0]) + len(pages[1]) + 2)
+        document.identifiers["pdf_page_ranges"] = [[start, start + len(page)]
+                                                    for start, page in zip(starts, pages)]
+        proposals = annual_revenue_proposals(document, text, entity, opportunity, prefer_group=True)
+        claim, = proposals
+        self.assertIn("5,915,120,000.00", claim.quote)
+        self.assertIn("3、合并利润表", claim.additional_citations[0].quote)
+        decisions = self.verify(entity, opportunity, proposals, {document.document_id: document},
+                                {document.document_id: text})
+        self.assertTrue(decisions[0].accepted, decisions[0].reason_code)
+        score, _, _ = self.evaluate(entity, opportunity)
+        self.assertEqual(score.qualification["status"], "pass")
+        self.assertIsNone(score.dimensions["purchasing_power"].anchor)
+
+        for page in (pages[1].replace("单位：元", "单位：元 币种：美元"),
+                     pages[1].replace("2025年度 2024年度", "2024年度 2023年度")):
+            with self.subTest(page=page):
+                original = f"{pages[0]}\n{page}"
+                document.identifiers["pdf_page_ranges"] = [[starts[1], len(original)]]
+                self.assertEqual(
+                    annual_revenue_proposals(document, original, entity, opportunity), [],
+                )
+
+    def test_reads_total_from_operating_revenue_table_on_original_pdf_page(self):
         name = "示例材料科技股份有限公司"
         entity, opportunity = self.add_entity(track=domain.Track.INDUSTRY, name=name, unit=name)
         cover = f"{name} 2025 年年度报告"

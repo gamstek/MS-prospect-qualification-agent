@@ -17,10 +17,14 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 from urllib.parse import urlsplit
 
+from ..runtime.scheduling import request_scope
 from .connectors.base import HttpRequest, HttpResponse, TransportError, urllib_transport
 
 BOCHA_ENDPOINT = "https://api.bocha.cn/v1/web-search"
 ZHIPU_API_BASE = "https://open.bigmodel.cn/api/paas/v4"
+SEARCH_ACCESS_STOPS = frozenset({
+    "SEARCH_ADMISSION_DENIED", "SEARCH_AUTH_REQUIRED", "SEARCH_QUOTA_EXHAUSTED",
+})
 
 
 class SearchError(RuntimeError):
@@ -48,6 +52,13 @@ class SearchRateLimitError(SearchError):
 
 class SearchUnavailableError(SearchError):
     pass
+
+
+def search_access_reason(error: SearchAuthError | SearchQuotaExhaustedError) -> str:
+    """Keep a provider response distinct from a caller-side admission limit."""
+    if isinstance(error, SearchQuotaExhaustedError):
+        return "SEARCH_QUOTA_EXHAUSTED" if error.status is not None else "SEARCH_ADMISSION_DENIED"
+    return "SEARCH_AUTH_REQUIRED"
 
 
 @dataclass
@@ -98,6 +109,11 @@ class WebSearchProvider:
             status=response.status, provider=self.name)
 
     def _post_json(self, payload: Mapping[str, Any]) -> HttpResponse:
+        if scope := request_scope.get():
+            _, refused = scope.store.external_request_activity(scope.run_id, scope.opportunity_id)
+            if self.name in refused:
+                raise SearchAuthError("本机会已收到该搜索服务的 HTTP 401 或 403 响应",
+                                      provider=self.name)
         headers = {
             "Authorization": f"Bearer {self._require_key()}",
             "Content-Type": "application/json",
@@ -108,7 +124,8 @@ class WebSearchProvider:
         try:
             response = self.transport(HttpRequest(
                 url=self.endpoint, method="POST", headers=headers,
-                body=body, timeout=self.timeout, redirect_allowed=lambda _url: False))
+                body=body, timeout=self.timeout, redirect_allowed=lambda _url: False,
+                search_provider=self.name))
         except Exception as exc:
             raise SearchUnavailableError(f"{self.name} request failed: {exc}",
                                          provider=self.name) from exc

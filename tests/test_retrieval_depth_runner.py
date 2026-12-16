@@ -99,10 +99,11 @@ class RetrievalDepthRunnerTests(AcceptanceBase):
         return document
 
     def leave_spare_requests(self, spare: int) -> int:
-        pending = self.runner._pending_q_cards(self.opportunity, self.entity, (), ())
+        options = self.runner._q_first_options(self.run, self.opportunity, self.entity, (), ())
+        pending = sum(bool(sources) for sources in options.values())
         budget = self.runner.enforcer.budget(self.run.run_id, self.opportunity.opportunity_id)
-        self.assertGreater(len(pending), 0)
-        spent = budget.requests_remaining - len(pending) - spare
+        self.assertGreater(pending, 0)
+        spent = budget.requests_remaining - pending - spare
         self.ledger.add_budget(self.run.run_id, self.opportunity.opportunity_id, "requests", spent)
         self.assertEqual(self.runner._q_spare_requests(self.run, self.opportunity, self.entity, ()),
                          spare)

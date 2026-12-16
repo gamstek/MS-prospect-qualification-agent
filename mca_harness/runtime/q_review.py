@@ -5,11 +5,12 @@ from __future__ import annotations
 import re
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 
 from .. import util
 from ..academic_papers import paper_identity, topic_only_abstract
-from ..config import Card, Config
+from ..config import Card, Config, JudgmentKey
 from ..domain import (
     RC,
     AccessLevel,
@@ -24,11 +25,13 @@ from ..domain import (
     Support,
     ToolObservation,
     Track,
+    WindowStatus,
 )
 from ..errors import StoreError
-from ..evidence.verifier import anchor_fact_classes
+from ..evidence.verifier import window_months_for
+from ..tools.connectors.procurement import labelled_lot_refs
 from .q_coverage import coverage_blocker, coverage_cards
-from .reading_passages import document_passages
+from .reading_passages import document_passages, index_passages
 
 # These cues rank originals only. They do not establish a fact or a score.
 _REVIEW_CUES = {
@@ -56,6 +59,133 @@ _REVIEW_CUES = {
 }
 _REVIEW_ACCESS = {AccessLevel.ABSTRACT, AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
 
+# These questions need a local connection to the person or executing unit. A
+# matching source, paper byline or an unrelated rejected claim is insufficient.
+_SCOPED_CUES = {
+    Dimension.PURCHASING_POWER: re.compile(
+        r"经费|专项资金|资金投入|资助金额|拨款|设备费|购置费|研发(?:费用|支出|投入)|"
+        r"(?:获批|核定|下达|安排)(?:科研|项目|建设)?资金|"
+        r"预算(?:金额|归口|资金|为|共|已|[：:\s]*\d)|(?:采购|项目|专项|设备|研发)预算|"
+        r"\b(?:project funding|grant amount|budget allocation|R&D expenditure|equipment budget)\b",
+        re.IGNORECASE,
+    ),
+    Dimension.WILLINGNESS: re.compile(
+        r"立项|扩建|新建|改造|技改|扩容|建设任务|采购意向|需求征集|公开招标|启动试点|"
+        r"(?:拟|将|计划|启动|负责|承担|推进|获批|正在|实施).{0,14}(?:建设|采购|购置|试点)|"
+        r"\b(?:retrofit|expansion|plans? to (?:build|purchase|upgrade)|invitation to tender)\b",
+        re.IGNORECASE,
+    ),
+    Dimension.COMPLIANCE: re.compile(
+        r"数据(?:归属|权属|所有权|驻留|留存|存储|出境|出域|访问|许可|授权|使用权)|"
+        r"(?:访问|导出|只读|读写|分级|账号)权限|(?:内网|本地|私有化|离线)部署|"
+        r"访问控制|审计日志|日志留存|数据不得外传|安全责任人|保密审批|"
+        r"\b(?:data (?:ownership|residency|retention)|access (?:rights|control)|"
+        r"audit logs?|on-premises deployment)\b",
+        re.IGNORECASE,
+    ),
+}
+_BACKGROUND = re.compile(
+    r"致谢|鸣谢|感谢|acknowledg(?:e)?ments?|参考文献|references|bibliography|"
+    r"通用制度|通用要求|拟供|投标人应|供应商应|产品参数|已结题|已关闭|已截止|"
+    r"已验收|已投运|已完工|已取消|终止|废标|中标结果|成交公告|集团合并|合并口径",
+    re.IGNORECASE,
+)
+
+
+def _reviewable_key(config: Config, key: JudgmentKey) -> bool:
+    """Only offer supporting keys registered at the corresponding low-tier anchor."""
+    anchor = config.rubric.anchor(key.dimension, key.base_anchor)
+    return bool(
+        1 <= key.base_anchor <= 3
+        and anchor
+        and not anchor.requires_rebuttal
+        and key.fact_class in (*anchor.fact_classes, *anchor.any_of)
+    )
+
+
+def _within_window(config: Config, key: JudgmentKey, doc: DocumentVersion, cutoff: date) -> bool:
+    if not doc.publish_date:
+        return bool(config.thresholds.get("time_windows.allow_undated_evidence", False))
+    months = window_months_for(key.fact_class, config)
+    return util.in_window(util.parse_date(doc.publish_date), cutoff, months)
+
+
+def _matches_project(
+    opportunity: Opportunity, document: DocumentVersion, body: str, cutoff: str
+) -> bool:
+    """Avoid transferring a cue from another project or a different notice lot."""
+    if opportunity.project_ref and not util.citations_match_project_ref(
+        (body,), opportunity.project_ref
+    ):
+        return False
+    if (
+        opportunity.project_ref
+        or opportunity.lot_ref
+        or document.doc_type is DocType.PROCUREMENT_NOTICE
+    ):
+        refs = {ref.casefold() for ref in util.procurement_project_refs(body)}
+        lots = labelled_lot_refs(body)
+        if (
+            refs - {(opportunity.project_ref or "").casefold()}
+            or lots != ({opportunity.lot_ref.casefold()} if opportunity.lot_ref else set())
+            or util.deadline_state(util.extract_deadline(body), cutoff) == "expired"
+        ):
+            return False
+    return True
+
+
+def _scoped_offsets(
+    opportunity: Opportunity,
+    entity: Entity,
+    document: DocumentVersion,
+    body: str,
+    missing: set[str],
+    cutoff: str,
+) -> dict[Dimension, int]:
+    """Locate cues in the executing party's own sentence for later passage selection.
+
+    Offsets refer to the retained, unnormalized original. They are reading hints
+    only. The reader must still cite an original and pass the normal verifier.
+    """
+    if (
+        document.access_level is AccessLevel.ABSTRACT
+        or document.doc_type in {DocType.PRODUCT_MANUAL, DocType.STANDARD}
+        or _BACKGROUND.search(document.title)
+    ):
+        return {}
+    cues = {dim: cue for dim, cue in _SCOPED_CUES.items() if dim.value in missing}
+    if not cues or not any(cue.search(body) for cue in cues.values()):
+        return {}
+    if not _matches_project(opportunity, document, body, cutoff):
+        return {}
+
+    units = (opportunity.execution_unit, *opportunity.unit_aliases)
+    if opportunity.track is Track.ACADEMIC:
+        units = (entity.canonical_name, *entity.aliases)
+        if opportunity.execution_unit and opportunity.execution_unit != entity.primary_unit:
+            units += (opportunity.execution_unit,)
+    elif opportunity.site:
+        units = (opportunity.site,)
+    names = tuple(util.norm_for_match(name).casefold() for name in units if name)
+    offsets = {}
+    sentences = re.compile(r"[^。！？；;\n]+")
+    for section in index_passages(document.document_id, body, [], len(body)):
+        if _BACKGROUND.search(section.section):
+            continue
+        for sentence in sentences.finditer(body, section.start, section.end):
+            line = sentence[0]
+            matches = {dim: match for dim, cue in cues.items() if (match := cue.search(line))}
+            if not matches or _BACKGROUND.search(line):
+                continue
+            normalized = util.norm_for_match(line).casefold()
+            if not any(name and name in normalized for name in names):
+                continue
+            for dim, match in matches.items():
+                offsets.setdefault(dim, sentence.start() + match.start())
+            if len(offsets) == len(cues):
+                return offsets
+    return offsets
+
 
 @dataclass(frozen=True)
 class RoleReviewBasis:
@@ -76,27 +206,28 @@ class QReview:
     judgment_keys: tuple[str, ...]
     document_ids: tuple[str, ...]
     role: RoleReviewBasis | None = None
+    cue_offsets: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 def _role_review(
     config: Config,
     opportunity: Opportunity,
     entity: Entity,
-    score: OpportunityScore,
     documents: Mapping[str, DocumentVersion],
     texts: Mapping[str, str],
     claims: Sequence[Claim],
     prior_reviews: Sequence[Mapping],
     document_limit: int,
+    cutoff: date,
 ) -> QReview | None:
     """Select a role gap using a named team's original and a separate action record."""
     from ..tools.connectors.academic_portal import campus_root
 
-    willingness = score.dimensions.get(Dimension.WILLINGNESS.value)
+    task = config.rubric.judgment_keys.get("WIL-TASK")
     if (
         document_limit < 2
-        or willingness is None
-        or willingness.anchor is not None
+        or task is None
+        or not _reviewable_key(config, task)
         or any(review.get("role_review") for review in prior_reviews)
     ):
         return None
@@ -143,6 +274,10 @@ def _role_review(
 
     for claim in actions:
         action = documents[claim.document_id]
+        if not _within_window(config, task, action, cutoff):
+            continue
+        if not _matches_project(opportunity, action, texts[action.document_id], cutoff.isoformat()):
+            continue
         root = institution(action)
         if not root or not util.find_quote(claim.quote, texts[action.document_id]).found:
             continue
@@ -203,10 +338,35 @@ def plan_q_review(
     missing = {
         row.dimension.value
         for row in score.dimensions.values()
-        if row.dimension in _REVIEW_CUES and row.anchor is None and "R_CONFLICT" not in row.notes
+        if row.anchor is None and "R_CONFLICT" not in row.notes
     }
-    if not missing or document_limit < 1:
+    if (
+        opportunity.window_status.closed
+        or opportunity.window_status is WindowStatus.CLOSED_PENDING_RESULT
+        or util.deadline_state(opportunity.window_deadline, cutoff) == "expired"
+    ):
+        missing.difference_update(dim.value for dim in _SCOPED_CUES)
+    as_of = util.parse_date(cutoff)
+    if (
+        not missing
+        or document_limit < 1
+        or not as_of
+        or (entity.run_id, entity.entity_id) != (opportunity.run_id, opportunity.entity_id)
+        or (score.run_id, score.opportunity_id) != (opportunity.run_id, opportunity.opportunity_id)
+    ):
         return None
+    claims = [
+        claim
+        for claim in claims
+        if claim.run_id == opportunity.run_id
+        and claim.opportunity_id == opportunity.opportunity_id
+        and claim.entity_id == opportunity.entity_id
+    ]
+    observations = [
+        obs
+        for obs in observations
+        if obs.run_id == opportunity.run_id and obs.opportunity_id == opportunity.opportunity_id
+    ]
 
     def version(document_id: str) -> str:
         document = documents[document_id]
@@ -228,7 +388,11 @@ def plan_q_review(
         if claim.status is ClaimStatus.ACCEPTED and claim.support is Support.SUPPORT:
             if claim.dimension is Dimension.DIRECTION:
                 attributed.add(claim.document_id)
-        elif claim.dimension.value in missing and claim.support is Support.SUPPORT:
+        elif (
+            claim.dimension in _REVIEW_CUES
+            and claim.dimension.value in missing
+            and claim.support is Support.SUPPORT
+        ):
             by_doc[claim.document_id][claim.dimension] = 1
     document_ids = dict.fromkeys(
         doc_id for obs in reversed(observations) if obs.status.usable for doc_id in obs.document_ids
@@ -242,11 +406,13 @@ def plan_q_review(
         and (item.identifiers or {}).get("author_affiliation_status") == "matched"
     }
     signals = {}
+    offsets: dict[str, dict[Dimension, int]] = {}
     reviewed_texts: dict[str, str] = {}
     for doc_id in document_ids:
         doc = documents.get(doc_id)
         if (
             doc is None
+            or doc.run_id != opportunity.run_id
             or doc.access_level not in _REVIEW_ACCESS
             or topic_only_abstract(doc)
             or (doc.identifiers or {}).get("candidate_scope") == "affiliation_diagnosis"
@@ -264,31 +430,35 @@ def plan_q_review(
             body = read_text(doc_id)
         except StoreError:
             continue
-        if not body:
+        if not body or not body.strip():
             continue
         reviewed_texts[doc_id] = body
         hits = by_doc[doc_id]
-        for dimension in map(Dimension, missing):
-            if _REVIEW_CUES[dimension].search(body):
+        for dimension, cue in _REVIEW_CUES.items():
+            if dimension.value in missing and cue.search(body):
                 hits[dimension] = hits.get(dimension, 0) + 2
+        offsets[doc_id] = _scoped_offsets(opportunity, entity, doc, body, missing, cutoff)
+        for dimension in offsets[doc_id]:
+            hits[dimension] = 2
         signals[doc_id] = (hits, linked)
 
-    if config.thresholds.get("budgets.review_followup_slots", 0):
+    if Dimension.WILLINGNESS.value in missing and config.thresholds.get(
+        "budgets.review_followup_slots", 0
+    ):
         role_review = _role_review(
             config,
             opportunity,
             entity,
-            score,
             documents,
             reviewed_texts,
             claims,
             prior_reviews,
             document_limit,
+            as_of,
         )
         if role_review:
             return role_review
 
-    anchor_classes = anchor_fact_classes(config)
     options = []
     for order, card in enumerate(coverage_cards(config, opportunity.track)):
         if coverage_blocker(card, entity, opportunity, config, claims=claims):
@@ -296,10 +466,7 @@ def plan_q_review(
         card_keys = tuple(
             key
             for key in card.judgment_keys
-            if key in keys
-            and keys[key].dimension in missing
-            and keys[key].fact_class in anchor_classes
-            and 1 <= keys[key].base_anchor <= 3
+            if key in keys and keys[key].dimension in missing and _reviewable_key(config, keys[key])
         )
         if not card_keys or card_keys == ("DIR-MENTION",):
             continue
@@ -307,9 +474,17 @@ def plan_q_review(
         ranked = []
         for doc_id, (hits, linked) in signals.items():
             document = documents[doc_id]
-            unread_dimensions = {
-                dim for key, dim in dimensions.items() if key not in examined[version(doc_id)]
-            }
+            unread = tuple(
+                key
+                for key, dim in dimensions.items()
+                if key not in examined[version(doc_id)]
+                and (
+                    dim in _REVIEW_CUES
+                    or dim in offsets[doc_id]
+                    and _within_window(config, keys[key], document, as_of)
+                )
+            )
+            unread_dimensions = {dimensions[key] for key in unread}
             if not unread_dimensions:
                 continue
             relevance = sum(hits.get(dim, 0) for dim in unread_dimensions)
@@ -323,17 +498,20 @@ def plan_q_review(
                 source_matches,
                 document.access_level is not AccessLevel.ABSTRACT,
             )
-            ranked.append((strength, doc_id))
+            ranked.append((strength, doc_id, unread))
         ranked.sort(key=lambda row: row[0], reverse=True)
         selected = {}
-        for _, doc_id in ranked:
+        if not ranked:
+            continue
+        _, first, unread_keys = ranked[0]
+        scoped_keys = {key for key in unread_keys if dimensions[key] in _SCOPED_CUES}
+        for _, doc_id, unread in ranked:
+            # The reader receives one shared allowlist for the entire packet.
+            if scoped_keys != {key for key in unread if dimensions[key] in _SCOPED_CUES}:
+                continue
             selected.setdefault(version(doc_id), doc_id)
             if len(selected) >= document_limit:
                 break
-        if not selected:
-            continue
-        first = next(iter(selected.values()))
-        unread_keys = [key for key in card_keys if key not in examined[version(first)]]
         found_dimensions = {dimensions[key] for key in unread_keys}.intersection(signals[first][0])
         reach = sum(
             config.rubric.weight(opportunity.track.value, dim.value)
@@ -341,11 +519,34 @@ def plan_q_review(
             for dim in found_dimensions
         )
         already_examined = set.intersection(*(examined[content] for content in selected))
-        selected_keys = tuple(key for key in card_keys if key not in already_examined)
+        selected_keys = tuple(
+            key
+            for key in card_keys
+            if key in scoped_keys
+            or (
+                dimensions[key] in _REVIEW_CUES
+                and key not in already_examined
+                and (not scoped_keys or dimensions[key] in found_dimensions)
+            )
+        )
+        pinned = {
+            doc_id: tuple(
+                offset for dim, offset in offsets[doc_id].items() if dim in found_dimensions
+            )
+            for doc_id in selected.values()
+            if scoped_keys
+        }
         options.append(
             (
-                (bool(found_dimensions), signals[first][1], reach, -card.priority, -order),
-                QReview(card, selected_keys, tuple(selected.values())),
+                (
+                    bool(found_dimensions),
+                    signals[first][1],
+                    reach,
+                    bool(scoped_keys and documents[first].source_id in card.source_ids),
+                    -card.priority,
+                    -order,
+                ),
+                QReview(card, selected_keys, tuple(selected.values()), cue_offsets=pinned),
             )
         )
     return max(options, key=lambda option: option[0])[1] if options else None
@@ -363,13 +564,23 @@ def q_review_passages(
 ) -> tuple[str, ...]:
     """Pin useful source spans before the ordinary context packer trims full documents."""
     judgments = config.rubric.judgment_keys
-    current = [judgments[key] for key in focus.judgment_keys]
+    current = [
+        judgments[key]
+        for key in focus.judgment_keys
+        if key in focus.card.judgment_keys
+        and key in judgments
+        and _reviewable_key(config, judgments[key])
+    ]
+    if not current or limit < 1:
+        return ()
     dimensions = {Dimension(judgment.dimension) for judgment in current}
     stronger_keys = {
         key
         for key, previous in judgments.items()
-        if any(previous.dimension == target.dimension and previous.base_anchor > target.base_anchor
-               for target in current)
+        if any(
+            previous.dimension == target.dimension and previous.base_anchor > target.base_anchor
+            for target in current
+        )
     }
     inspected_for_stronger_keys = {
         ref
@@ -379,14 +590,19 @@ def q_review_passages(
     }
     preferred = []
     for doc_id, document in documents.items():
-        text = texts[doc_id]
-        if len(text) <= limit or document.access_level is AccessLevel.ABSTRACT:
+        text = texts.get(doc_id, "")
+        if (
+            doc_id not in focus.document_ids
+            or len(text) <= limit
+            or document.access_level not in {AccessLevel.FULL_TEXT, AccessLevel.ARTICLE_TEXT}
+        ):
             continue
         prior_quotes = tuple(
             claim.quote
             for claim in claims
             if claim.document_id == doc_id
             and claim.dimension in dimensions
+            and claim.dimension in _REVIEW_CUES
             and claim.status is not ClaimStatus.ACCEPTED
             and claim.quote
         )
@@ -400,12 +616,19 @@ def q_review_passages(
                 continue
             body = text[span.start : span.end]
             prior = any(util.find_quote(quote, body).found for quote in prior_quotes)
+            pinned = sum(
+                span.start <= offset < span.end for offset in focus.cue_offsets.get(doc_id, ())
+            )
             signals = sum(
                 bool(_REVIEW_CUES[dim].search(body)) for dim in dimensions if dim in _REVIEW_CUES
             )
-            if prior or signals:
+            if not focus.cue_offsets and not focus.role and not _BACKGROUND.search(span.section):
+                signals += sum(
+                    bool(cue.search(body)) for dim, cue in _SCOPED_CUES.items() if dim in dimensions
+                )
+            if pinned or prior or signals:
                 reused = span.passage_id in inspected_for_stronger_keys
-                candidates.append(((prior, reused, signals), span.passage_id))
+                candidates.append(((pinned, prior, reused, signals), span.passage_id))
         candidates.sort(key=lambda item: item[0], reverse=True)
         preferred.extend(ref for _, ref in candidates[:2])
     return tuple(preferred)

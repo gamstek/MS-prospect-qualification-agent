@@ -2,10 +2,25 @@
 
 import unittest
 from dataclasses import replace
+from fractions import Fraction
 
-from mca_harness.domain import AccessLevel, Claim, ClaimStatus, Dimension, Entity, Opportunity, Support, Track
+from mca_harness.domain import (
+    AccessLevel,
+    Claim,
+    ClaimStatus,
+    Dimension,
+    Entity,
+    Opportunity,
+    Support,
+    Track,
+)
 from mca_harness.runtime.async_runtime import RunCancelled
-from mca_harness.runtime.evidence_decision import EvidenceOption, choose_evidence_next, comparison_evidence, infer_performing_role
+from mca_harness.runtime.evidence_decision import (
+    EvidenceOption,
+    choose_evidence_next,
+    comparison_evidence,
+    infer_performing_role,
+)
 from mca_harness.runtime.evidence_history import EvidenceRouteHistory
 from tests.test_scoring import make_doc
 
@@ -108,7 +123,7 @@ class EvidenceDecisionTests(unittest.TestCase):
                 [self.field, self.grant],
                 gap_code="G_ACADEMIC_ASSOCIATION",
                 requests_remaining=2,
-                model=lambda _: {**response, "reason": reason},
+                model=lambda _, reason=reason: {**response, "reason": reason},
             )
             for reason in (response["reason"], "尚待确认立项公告所列的", "这项运行记录是可复核的")
         ]
@@ -135,8 +150,8 @@ class EvidenceDecisionTests(unittest.TestCase):
             with self.subTest(response=response):
                 decision = choose_evidence_next([self.school, self.grant, self.field],
                     gap_code="G_ACADEMIC_ASSOCIATION", requests_remaining=2,
-                    model=lambda payload: (response if response in alternatives[-2:] else
-                                           {**response, "reason": "根据现场记录核对执行方。"}))
+                    model=lambda _, item=response: (item if item in alternatives[-2:] else
+                                                    {**item, "reason": "根据现场记录核对执行方。"}))
                 self.assertEqual(decision.option_ids, ("field",))
                 self.assertEqual(decision.method, "rule")
 
@@ -169,19 +184,152 @@ class EvidenceDecisionTests(unittest.TestCase):
         weights = {"pain": 25, "automation": 10, "integration": 10}
         general = replace(self.field, target_dimensions=("pain", "automation", "integration"))
         direct = replace(self.instrument, target_dimensions=("automation",))
-        self.assertEqual(choose_evidence_next([direct, general], requests_remaining=4, max_choices=1,
-                                             missing_weights=weights).option_ids, ("field",))
-        general = replace(general, history=EvidenceRouteHistory(attempts=3, requests=20, readbacks=1, dimension_hits={}))
-        direct = replace(direct, history=EvidenceRouteHistory(attempts=2, requests=2, readbacks=2,
-                                                            dimension_hits={"automation": 2}))
-        result = choose_evidence_next([general, direct], requests_remaining=6, max_choices=1, missing_weights=weights)
+        self.assertEqual(
+            choose_evidence_next(
+                [direct, general], requests_remaining=4, max_choices=1, missing_weights=weights
+            ).option_ids,
+            ("field",),
+        )
+        general = replace(
+            general,
+            history=EvidenceRouteHistory(attempts=3, requests=20, readbacks=1, dimension_hits={}),
+        )
+        direct = replace(
+            direct,
+            history=EvidenceRouteHistory(
+                attempts=2, requests=2, readbacks=2, dimension_hits={"automation": 2}
+            ),
+        )
+        result = choose_evidence_next(
+            [general, direct], requests_remaining=6, max_choices=1, missing_weights=weights
+        )
         self.assertEqual(result.option_ids, ("instrument",))
-        self.assertEqual(general.estimate(weights), {"estimated_new_weight": 18, "estimated_requests": 5,
-                                                     "historical_attempts": 3, "historical_readbacks": 1,
-                                                     "historical_requests": 20})
+        # 45 missing weight * 2/4 original acquisition * 2/3 conditional coverage.
+        self.assertEqual(
+            general.estimate(weights),
+            {
+                "estimate_basis": "smoothed_route",
+                "estimated_new_weight": 15,
+                "estimated_requests": 5,
+                "historical_attempts": 3,
+                "historical_readbacks": 1,
+                "historical_requests": 20,
+                "historical_dimension_hits": {"pain": 0, "automation": 0, "integration": 0},
+                "readback_factor": "1/2",
+                "conditional_hit_factors": {
+                    "pain": "2/3",
+                    "automation": "2/3",
+                    "integration": "2/3",
+                },
+                "estimated_weight_per_request": 3,
+            },
+        )
         self.assertEqual(direct.request_cost(), 2)
-        self.assertEqual(choose_evidence_next([general], requests_remaining=4, missing_weights=weights).option_ids, ())
+        self.assertEqual(
+            choose_evidence_next(
+                [general], requests_remaining=4, missing_weights=weights
+            ).option_ids,
+            (),
+        )
 
+    def test_readbacks_change_rank_at_equal_cost_and_zero_hits(self) -> None:
+        weights = {"pain": 20}
+        first = replace(self.field, target_dimensions=("pain",))
+        second = replace(self.instrument, target_dimensions=("pain",))
+        missed = EvidenceRouteHistory(3, 6, 0, {})
+        reached = replace(missed, readbacks=2)
+        kwargs = {"requests_remaining": 2, "max_choices": 1, "missing_weights": weights}
+        cold = choose_evidence_next([first, second], **kwargs)
+        self.assertEqual(cold.option_ids, ("field",))
+        self.assertIn("上限", cold.reason)
+        first = replace(first, history=missed)
+        second = replace(second, history=reached)
+        self.assertEqual(first.expected_weight(weights), 5)
+        self.assertEqual(second.expected_weight(weights), Fraction(15, 2))
+        offered = []
+
+        def invalid(payload: dict) -> dict:
+            offered.extend(payload["options"])
+            return {"option_ids": ["other"], "reason": "新建查询。"}
+
+        result = choose_evidence_next([first, second], **kwargs, model=invalid)
+        self.assertEqual((result.method, result.option_ids), ("rule", ("instrument",)))
+        self.assertEqual([item["option_id"] for item in offered], ["instrument", "field"])
+        self.assertEqual(offered[0]["historical_dimension_hits"], {"pain": 0})
+        self.assertEqual(offered[1]["conditional_hit_factors"], {})
+        self.assertIn("2 次取得新原件", result.reason)
+        self.assertEqual(
+            choose_evidence_next([replace(first, history=reached), second], **kwargs).option_ids,
+            cold.option_ids,
+        )
+
+    def test_conditional_rate_uses_reads_once_and_only_missing_targets(self) -> None:
+        history = EvidenceRouteHistory(5, 10, 2, {"pain": 1, "direction": 1})
+        route = replace(
+            self.field,
+            target_dimensions=("pain", "pain", "automation", "direction"),
+            history=history,
+        )
+        weights = {"pain": 20, "automation": 10, "direction": 0, "integration": 10}
+        # Half obtain an original after smoothing. Given a read, the two
+        # missing targets have factors 3/4 and 2/4, not 3/7 and 2/7.
+        self.assertEqual(route.new_weight(weights), 30)
+        self.assertEqual(route.expected_weight(weights), 10)
+        self.assertEqual(
+            route.estimate(weights)["historical_dimension_hits"], {"pain": 1, "automation": 0}
+        )
+        self.assertEqual(route.expected_weight({"integration": 10, "automation": -1}), 0)
+        no_hits = replace(route, option_id="other", history=replace(history, dimension_hits={}))
+        choice = choose_evidence_next(
+            [no_hits, route], requests_remaining=2, missing_weights=weights
+        )
+        self.assertEqual(choice.option_ids, ("field",))
+
+    def test_cold_sparse_and_inconsistent_counts_stay_bounded(self) -> None:
+        route = replace(self.grant, target_dimensions=("pain",))
+        weights = {"pain": 25}
+        self.assertEqual(
+            route.estimate(weights),
+            {
+                "estimated_new_weight": 25,
+                "estimated_requests": 2,
+                "estimate_basis": "target_ceiling",
+            },
+        )
+        empty = EvidenceRouteHistory(0, 0, 0, {})
+        self.assertEqual(replace(route, history=empty).estimate(weights), route.estimate(weights))
+        for reads, hits in [(0, 0), (0, 1), (2, 3), (-1, -1)]:
+            with self.subTest(reads=reads, hits=hits):
+                history = EvidenceRouteHistory(1, 1, reads, {"pain": hits})
+                sparse = replace(route, history=history)
+                self.assertEqual(sparse.request_cost(), 2)
+                self.assertEqual(sparse.expected_weight(weights), Fraction(25, 2))
+        self.assertEqual(
+            replace(route, history=EvidenceRouteHistory(1, 1, 1, {})).expected_weight(weights),
+            Fraction(50, 3),
+        )
+
+    def test_smoothed_cost_limits_model_pair_and_priority_survives_history(self) -> None:
+        expensive = EvidenceRouteHistory(1, 8, 0, {})
+        field = replace(self.field, history=expensive, target_dimensions=("direction",))
+        purchase = replace(self.school, target_dimensions=("willingness",))
+        self.assertEqual(field.request_cost(), 4)
+        weights = {"direction": 10, "willingness": 20}
+        result = choose_evidence_next(
+            [purchase, field],
+            requests_remaining=5,
+            gap_code="G_QUALIFICATION_PENDING",
+            missing_weights=weights,
+            model=lambda _: {"option_ids": ["lot", "field"], "reason": "两项一起核对。"},
+        )
+        self.assertEqual((result.option_ids, result.method), (("field",), "rule"))
+        result = choose_evidence_next(
+            [self.field, replace(purchase, kind="procurement_window", history=expensive)],
+            gap_code="G_WINDOW_UNKNOWN",
+            requests_remaining=4,
+            missing_weights={},
+        )
+        self.assertEqual(result.option_ids, ("lot",))
 
     def test_comparison_keeps_its_actual_independence_without_vetoing_the_route(self):
         fast = replace(self.instrument, option_id="list", estimated_requests=1, target_dimensions=("automation",))
@@ -194,8 +342,8 @@ class EvidenceDecisionTests(unittest.TestCase):
                       "hypotheses": ["课题组实际运行设备", "仪器只是共享平台登记"],
                       "discriminator": "同设备编号的运行记录和签名人所属执行单位",
                       "if_present": "确认对方有实际运行任务", "if_conflicting": "按外协或共享服务流程复核"}
-        args = dict(gap_code="G_ACADEMIC_NEED", role="internal", requests_remaining=2,
-                    max_choices=1, missing_weights={"automation": 10})
+        args = {"gap_code": "G_ACADEMIC_NEED", "role": "internal", "requests_remaining": 2,
+                "max_choices": 1, "missing_weights": {"automation": 10}}
 
         def select(response, evidence):
             return choose_evidence_next([fast, direct], **args, compared_evidence=evidence,

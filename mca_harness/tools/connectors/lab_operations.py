@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 from ... import util
 from ...domain import DocType, ObsStatus
 from ..base import aggregate_results, combine_status, source_status
+from ..web_search import SEARCH_ACCESS_STOPS
 from ..html_body import VOID_TAGS
 from .bocha import BochaSearchConnector
 
@@ -170,7 +171,7 @@ class LabOperationsConnector(BochaSearchConnector):
             results.append(result)
             steps[topic] = {**result.request.get("discovery_routes", {}).get(sid, {}),
                             "status": result.status.value, "count": len(eligible), "error": result.error}
-            if result.stop_reason in {"SEARCH_QUOTA_EXHAUSTED", "SEARCH_AUTH_REQUIRED"}:
+            if result.stop_reason in SEARCH_ACCESS_STOPS:
                 break
         payload = request.to_dict()
         payload["discovery_routes"] = {sid: {"provider": self.provider.name, "steps": steps}}

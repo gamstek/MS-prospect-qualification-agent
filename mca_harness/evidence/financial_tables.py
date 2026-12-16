@@ -7,14 +7,19 @@ from dataclasses import dataclass
 from decimal import Decimal
 
 from .. import util
-from ..domain import AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, Support, Track
+from ..domain import (
+    AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, DocumentVersion, Entity,
+    Opportunity, Support, Track,
+)
 
 
 _DISCLOSURES = {"static.cninfo.com.cn", "www.cninfo.com.cn", "static.sse.com.cn", "www.sse.com.cn",
                 "disc.static.szse.cn", "disc.szse.cn"}
-_STATEMENT = re.compile(r"(?m)^\s*(合并利润表|母公司利润表)\s*$")
+_STATEMENT = re.compile(r"(?m)^[ \t]*(?:\d+[、.．)）][ \t]*)?(合并利润表|母公司利润表)[ \t\r]*$")
 _PERIOD = re.compile(r"(?m)^\s*(20\d{2})\s*年\s*1\s*[-–—至]\s*12\s*月\s*$")
-_UNIT = re.compile(r"单位\s*:\s*(亿元|万元|元)\s+币种\s*:\s*人民币")
+_UNIT = re.compile(r"单位\s*:\s*(亿元|万元|元)(?=\s|$)")
+_CURRENCY = re.compile(r"币种\s*:\s*([^\s,，;；]+)", re.I)
+_FOREIGN_UNIT = re.compile(r"单位\s*:\s*(?:[万亿]?(?:美元|欧元|港元|台币|日元)|[$€£])")
 _COLUMNS = re.compile(r"(?m)^\s*项目\s+(?:附注\s+)?(20\d{2})\s*年(?:度)?\s+(20\d{2})\s*年(?:度)?\s*$")
 _NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _AMOUNT = re.compile(rf"(?<![\d.,])({_NUMBER})\s*(亿元|万元|元)(?![/每])")
@@ -43,11 +48,19 @@ def issuer_annual_original(document, text: str, issuer: str) -> bool:
                 and util.norm_for_match(issuer) in util.norm_for_match(text[:1300]))
 
 
+def _cover_year(text: str, issuer: str) -> str:
+    """Read the fiscal year adjacent to the issuer on the cover."""
+    label = re.escape(util.norm_for_match(issuer))
+    match = re.search(rf"{label}(20\d{{2}})年(?:年度|度)?报告", util.norm_for_match(text[:1300]))
+    return match[1] if match else ""
+
+
 def _statement_cells(document, text: str, issuer: str, *, metric: str,
                      row_pattern: re.Pattern, row_distance: int, entity_only: bool = False) -> list[StatementCell]:
     if not issuer_annual_original(document, text, issuer):
         return []
     ranges = (document.identifiers or {}).get("pdf_page_ranges") or ()
+    cover_year = _cover_year(text, issuer)
     cells = []
     for page_no, (start, end) in enumerate(ranges, 1):
         if not 0 <= start < end <= len(text):
@@ -58,17 +71,29 @@ def _statement_cells(document, text: str, issuer: str, *, metric: str,
             if entity_only and heading[1] != "母公司利润表":
                 continue
             section = page[heading.end():headings[index + 1].start() if index + 1 < len(headings) else len(page)]
-            period, currency, columns = _PERIOD.search(section), _UNIT.search(section), _COLUMNS.search(section)
-            if not (period and currency and columns and period[1] == columns[1]
-                    and int(columns[1]) == int(columns[2]) + 1):
+            columns = _COLUMNS.search(section)
+            if not columns or int(columns[1]) != int(columns[2]) + 1:
                 continue
+            heading_text = section[:columns.start()]
+            period = _PERIOD.search(heading_text)
+            unit = _UNIT.search(heading_text)
+            currencies = _CURRENCY.findall(heading_text)
+            if (not unit or _FOREIGN_UNIT.search(heading_text)
+                    or any(value.upper() not in {"人民币", "CNY", "RMB"} for value in currencies)
+                    or (period and period[1] != columns[1])
+                    or (cover_year and cover_year != columns[1])
+                    or (not (period and currencies) and cover_year != columns[1])):
+                continue
+            # Domestic issuer originals often use just “单位:元”. With
+            # the cover year and the table columns tied together, keep
+            # that original unit and disallow an explicit foreign currency.
             row = row_pattern.search(section, columns.end())
             if not row or row.start() - columns.end() > row_distance:
                 continue
             scope = "group" if heading[1] == "合并利润表" else "entity"
             locator = f"第{page_no}页 {heading[1]}"
-            amount = Decimal(row[1].replace(",", "")) * _SCALE[currency[1]]
-            cells.append(StatementCell(period[1], scope, amount,
+            amount = Decimal(row[1].replace(",", "")) * _SCALE[unit[1]]
+            cells.append(StatementCell(columns[1], scope, amount,
                                        CitationExcerpt(row[0].strip(), f"{locator} {metric}行"),
                                        CitationExcerpt(page[heading.start():heading.end() + columns.end()].strip(),
                                                        f"{locator} 报告期、单位、币种和列头")))
@@ -79,18 +104,27 @@ def annual_revenue_cells(document, text: str, issuer: str) -> list[StatementCell
     return _statement_cells(document, text, issuer, metric="营业收入", row_pattern=_REVENUE, row_distance=360)
 
 
-def annual_revenue_proposals(document, text, entity, opportunity) -> list[ClaimProposal]:
+def annual_revenue_proposals(
+    document: DocumentVersion, text: str, entity: Entity, opportunity: Opportunity, *,
+    prefer_group: bool = False,
+) -> list[ClaimProposal]:
+    """Build cited revenue proposals, preferring consolidated rows where requested."""
     if opportunity.track != Track.INDUSTRY or opportunity.parent_opportunity_id:
         return []
     issuer = entity.canonical_name
+    cells = sorted(
+        annual_revenue_cells(document, text, issuer), key=lambda cell: cell.scope != "group",
+    )
+    if prefer_group:
+        cells = [cell for cell in cells if cell.scope == "group"] or cells
     return [ClaimProposal(
         judgment_key="PUR-GROUP-REVENUE", dimension=Dimension.PURCHASING_POWER,
         fact=f"{issuer}{cell.fiscal_year}年度{'合并' if cell.scope == 'group' else '母公司单体'}营业收入"
-             f"为 {cell.yuan:,.2f} 元人民币。",
+             f"为 {cell.yuan:,f} 元。",
         quote=cell.row.quote, locator=cell.row.locator, document_id=document.document_id,
         source_id=document.source_id, support=Support.SUPPORT, applicable_unit=opportunity.execution_unit,
         claim_scope="group", fact_class="purchase.group_revenue", additional_citations=(cell.header,),
-    ) for cell in annual_revenue_cells(document, text, issuer)]
+    ) for cell in cells]
 
 
 def cited_annual_revenue(document, text: str, issuer: str, fact: str, passages) -> bool:

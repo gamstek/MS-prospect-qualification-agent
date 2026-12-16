@@ -300,7 +300,8 @@ def build_registry(config, policy, store, *, offline_only: bool = False,
         for key, connector in extra_connectors.items():
             connectors[str(key)] = connector
     registry = ToolRegistry(config, policy, store, connectors, scheduling=scheduling,
-                            offline_only=offline_only, sleep=sleep, paper_archive=paper_archive)
+                            offline_only=offline_only, sleep=sleep, paper_archive=paper_archive,
+                            transport_accounting=not offline_only)
     if paper_mcp_sources and not offline_only:
         for source_id in paper_mcp_sources:
             registry._by_source[str(source_id)] = connectors["paper_mcp"]

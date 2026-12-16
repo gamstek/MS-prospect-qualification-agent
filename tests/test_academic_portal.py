@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import ssl
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from urllib.error import URLError
+from urllib.parse import parse_qs, urlsplit
 
-from mca_harness.domain import ObsStatus, QueryTask, Track
+from mca_harness import util
+from mca_harness.domain import (
+    Dimension, Gap, ObservationItem, ObsStatus, QueryTask, RC, TaskStatus, ToolObservation, Track,
+)
+from mca_harness.errors import PolicyDenied
+from mca_harness.runtime.q_coverage import coverage_blocker, coverage_cards
+from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.tools import build_registry
 from mca_harness.tools.base import ConnectorContext, HttpResponse, ReadRequest, SearchRequest, TransportError
 from mca_harness.tools.connectors.academic_portal import TLS_CERTIFICATE_UNVERIFIED
@@ -79,6 +87,223 @@ class AcademicPortalTests(AcceptanceBase):
             entity={"canonical_name": "乔宁", "primary_unit": self.university, "attrs": {"profile_url": profile}}), context)
         self.assertEqual([item.url for item in result.items], [profile])
         self.assertEqual(result.request_count, 1)
+
+    def test_team_retry_recovers_a_named_profile_after_empty_directory(self):
+        entity, opportunity = self.add_entity(
+            name="乔宁", unit=self.university, attrs={"main_direction": "多孔材料"},
+        )
+        first = QueryTask("QT-FIRST", self.run.run_id, opportunity.opportunity_id, "Q01",
+                          "核主页", "search_records", ("S33",), {"query": "乔宁 教师"})
+        self.ledger.add_task(first)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-FIRST", self.run.run_id, opportunity.opportunity_id, first.task_id,
+            first.tool, status=ObsStatus.EMPTY, request_count=2,
+        ))
+        profile = f"{self.portal}/team/qiao"
+        same_name = "https://medical-campus.edu.cn/profile/another"
+        provider = Mock()
+        provider.name = "test_public_search"
+        provider.search.return_value = [
+            SearchHit("乔宁-东川大学医学院", same_name),
+            SearchHit("乔宁课题组-东川大学", profile),
+        ]
+
+        def transport(request):
+            self.assertEqual(request.url, profile)
+            return self.html(profile, "<title>乔宁课题组-东川大学</title><p>研究多孔材料。</p>")
+
+        connector = InstitutionDirectoryConnector(provider=provider, transport=transport)
+        registry = ToolRegistry(
+            self.config, self.config.policy, self.ledger, {"directory": connector},
+        )
+        self.addCleanup(registry.close)
+        retry = QueryTask(
+            "QT-TEAM", self.run.run_id, opportunity.opportunity_id, "Q01", "核团队",
+            "search_records", ("S33",), {
+                "query": "乔宁 课题组",
+                "academic_discovery": {"kind": "team_profile", "identifier": self.university,
+                                       "origin_task_id": first.task_id},
+                "filters": {"verified_profile_recovery_host": "medical-campus.edu.cn"},
+            }, idempotency_key="same-campus-team",
+        )
+        self.ledger.record_observation(ToolObservation(
+            "OBS-INSTITUTE", self.run.run_id, opportunity.opportunity_id,
+            "QT-INDEX", "search_papers",
+            actual_params={"filters": {"institution": self.university},
+                           "discovery_routes": {"S03": {"institution_resolution": {
+                               "state": "resolved", "homepage_host": "new-campus.edu.cn",
+                           }}}},
+        ))
+        result = registry.execute(retry, opportunity, entity, now=NOW)
+        self.assertEqual([item.url for item in result.observation.items], [profile])
+        provider.search.assert_called_once_with(
+            '"乔宁" "东川大学" 多孔材料 课题组', count=12, domain="new-campus.edu.cn",
+        )
+        self.assertEqual(result.observation.request_count, 2)
+
+    def test_team_retry_accepts_an_explicit_leader_on_the_confirmed_campus(self) -> None:
+        team_url = f"{self.portal}/team"
+        home_url = "https://www.new-campus.edu.cn/"
+        pages = {
+            team_url: "<title>多孔材料课题组</title><p>课题组负责人：乔宁</p>",
+            home_url: "<title>东川大学</title>",
+        }
+        provider = _Search([SearchHit("多孔材料课题组", team_url)])
+        connector = InstitutionDirectoryConnector(
+            transport=lambda request: self.html(request.url, pages[request.url]),
+            provider=provider,
+        )
+        context = ConnectorContext(config=self.config, policy=self.config.policy)
+        request = SearchRequest(
+            '"乔宁" "东川大学" 多孔材料 课题组', card_id="Q01", track="academic",
+            entity={"canonical_name": "乔宁", "primary_unit": self.university},
+            filters={
+                "academic_team_recovery": True,
+                "verified_profile_recovery_host": "new-campus.edu.cn",
+            },
+        )
+        result = connector.search(request, context)
+        self.assertEqual([item.url for item in result.items], [team_url])
+        pages[team_url] = pages[team_url].replace("乔宁", "乔宁宁")
+        self.assertFalse(connector.search(request, context).items)
+
+    def test_runner_prefers_indexed_campus_to_an_affiliate_directory(self):
+        entity, opportunity = self.add_entity(name="乔宁", unit=self.university)
+        affiliate = ObservationItem(
+            "I-AFFILIATE", "东川大学医学院师资队伍", "https://medical-campus.edu.cn/teachers",
+            publisher="东川大学医学院", source_id="S33",
+        )
+        first = QueryTask("QT-FIRST", self.run.run_id, opportunity.opportunity_id, "Q01",
+                          "核主页", "search_records", ("S33",), {"query": "乔宁 教师"})
+        self.ledger.add_task(first)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-FIRST", self.run.run_id, opportunity.opportunity_id, first.task_id,
+            first.tool, items=(affiliate,), request_count=2,
+        ))
+        self.ledger.record_observation(ToolObservation(
+            "OBS-INSTITUTE", self.run.run_id, opportunity.opportunity_id,
+            "QT-INDEX", "search_papers",
+            actual_params={"filters": {"institution": self.university},
+                           "discovery_routes": {"S03": {"institution_resolution": {
+                               "state": "resolved", "homepage_host": "new-campus.edu.cn",
+                           }}}},
+        ))
+        runner = ResearchRunner(config=self.config, store=self.ledger,
+                                registry=SimpleNamespace(offline_only=False), clock=lambda: NOW)
+        with patch.object(runner, "_execute_tasks", return_value=[]) as execute:
+            runner._run_academic_discovery(self.run, opportunity, entity, 0, now=NOW, errors=[])
+        retry, = execute.call_args_list[0].args[0]
+        self.assertEqual(retry.sources, ("S33",))
+        self.assertEqual(retry.params["academic_discovery"]["kind"], "team_profile")
+
+    def test_open_gap_after_round_limit_reads_same_campus_team_original(self) -> None:
+        entity, opportunity = self.add_entity(name="林华", unit=self.university)
+        run_id, oid = self.run.run_id, opportunity.opportunity_id
+        prior = QueryTask(
+            "QT-EMPTY-TEAM", run_id, oid, "Q01", "核主页", "search_records", ("S33",),
+            status=TaskStatus.DONE,
+        )
+        self.ledger.add_task(prior)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-EMPTY-TEAM", run_id, oid, prior.task_id, prior.tool,
+            status=ObsStatus.EMPTY, request_count=1,
+        ))
+        self.ledger.log_event(run_id, "executing", "upstream_request_started", {
+            "request_id": prior.task_id, "resource": "external", "origin": "fixture.example",
+        }, opportunity_id=oid, task_id=prior.task_id, now=NOW)
+        # This fixture isolates campus recovery after the other applicable first probes.
+        for card in coverage_cards(self.config, Track.ACADEMIC):
+            if card.card_id == "Q01" or coverage_blocker(card, entity, opportunity, self.config):
+                continue
+            checked = QueryTask(f"QT-CHECKED-{card.card_id}", run_id, oid, card.card_id,
+                                card.task, "search_records", status=TaskStatus.DONE,
+                                idempotency_key=f"checked-{card.card_id}")
+            self.ledger.add_task(checked)
+            self.ledger.record_observation(ToolObservation(
+                f"OBS-{checked.task_id}", run_id, oid, checked.task_id, checked.tool,
+                status=ObsStatus.EMPTY, request_count=1,
+            ))
+            self.ledger.log_event(run_id, "executing", "upstream_request_started", {
+                "request_id": checked.task_id, "resource": "external", "origin": "fixture.example",
+            }, opportunity_id=oid, task_id=checked.task_id, now=NOW)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-RESOLUTION", run_id, oid, "QT-INDEX", "search_papers",
+            actual_params={"filters": {"institution": self.university},
+                           "discovery_routes": {"S03": {"institution_resolution": {
+                               "state": "resolved", "homepage_host": "new-campus.edu.cn",
+                           }}}},
+        ))
+        self.ledger.record_observation(ToolObservation(
+            "OBS-LIMIT", run_id, oid, "QT-FUND", "search_records", request_count=0,
+            status=ObsStatus.BLOCKED, stop_reason="SEARCH_QUOTA_EXHAUSTED",
+            per_source={"S29": {"status": "blocked"}},
+        ))
+        self.run.tool_capability_snapshot["runtime"] = {"sources": {
+            "S29": {"provider": "bocha"}, "S33": {"provider": "bocha"},
+        }}
+        self.ledger.save_gaps([Gap(
+            "G-TEAM", run_id, oid, "G_ACADEMIC_ASSOCIATION", "补团队和实验执行原件",
+            Dimension.DIRECTION, suggested_cards=("Q01", "Q03"),
+        )])
+        home = "https://www.new-campus.edu.cn/"
+        original = f"{home}teams/lin"
+        quote = (
+            "东川大学材料学院林华、白洋团队以掺杂陶瓷薄膜为研究对象，"
+            "采用X射线衍射完成了相结构分析。"
+        )
+        provider = Mock()
+        calls = []
+
+        def transport(request):
+            calls.append(request.url)
+            path = urlsplit(request.url).path
+            if path == "/search":
+                self.assertEqual(parse_qs(urlsplit(request.url).query), {"q": ["林华"]})
+                return self.html(request.url, (
+                    "<title>东川大学站内搜索</title>"
+                    '<a href="https://other-campus.edu.cn/faculty/lin">林华</a>'
+                ))
+            return self.html(request.url, {
+                home: (
+                    '<title>东川大学</title><form action="/search">'
+                    '<input type="search" name="q" placeholder="站内搜索"></form>'
+                    '<a href="/schools">院系设置</a>'
+                ),
+                f"{home}schools": (
+                    '<title>东川大学院系设置</title><a href="/teams/lin">林华课题组</a>'
+                ),
+                original: (
+                    '<title>林华课题组 - 东川大学</title>'
+                    '<meta property="article:published_time" content="2026-05-12">'
+                    f'<main><p>{quote}</p><p>东川大学材料学院</p></main>'
+                ),
+            }[request.url])
+
+        directory = InstitutionDirectoryConnector(provider=provider, transport=transport)
+        reader = DocumentReaderConnector(policy=self.config.policy, transport=transport)
+        registry = ToolRegistry(self.config, self.config.policy, self.ledger,
+                                {"directory": directory, "read_document": reader})
+        self.addCleanup(registry.close)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry,
+                                max_rounds=1, clock=lambda: NOW)
+        rounds, reason = runner._continue_gap_routes(
+            self.run, opportunity, entity, 1, RC.S_MAX_ROUNDS, [],
+        )
+        self.assertEqual((rounds, reason), (1, RC.S_NO_VIABLE_EVIDENCE_ROUTE))
+        self.assertEqual([urlsplit(url).path for url in calls],
+                         ["/", "/search", "/schools", "/teams/lin"])
+        provider.search.assert_not_called()
+        claims = self.ledger.list_claims(oid, run_id, status="accepted")
+        claim, = [claim for claim in claims if claim.judgment_key == "INT-PARTIAL"]
+        self.assertEqual(claim.validated_anchor, 2)
+        self.assertEqual(claim.quote, util.nfkc(quote))
+        score, _, _ = self.evaluate(entity, opportunity)
+        self.assertGreater(score.coverage, 0)
+        team, = [t for t in self.ledger.list_tasks(oid, run_id)
+                 if (t.params.get("academic_discovery") or {}).get("kind") == "team_campus"]
+        team.params["academic_discovery"]["identifier"] = "other-campus.edu.cn"
+        with self.assertRaises(PolicyDenied):
+            registry._plan_search(team, opportunity, entity)
 
     def test_direct_read_recovers_campus_certificate_failure_within_budget(self):
         entity, opp = self.add_entity(track=Track.ACADEMIC, name="乔宁", unit=self.university)

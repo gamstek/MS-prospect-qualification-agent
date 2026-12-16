@@ -71,7 +71,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--text", help="直接传入粘贴名单文本")
     p_ingest.add_argument("--track", default="auto",
                           choices=["auto", "academic", "industry", "both"])
-    p_ingest.add_argument("--cutoff", default="2026-11-25", help="研究截止日（含当日）")
+    p_ingest.add_argument("--cutoff", help="研究截止日（含当日），默认取受理时的上海日期")
     p_ingest.add_argument("--material-scope", nargs="*", default=[],
                           help="材料方向；留空表示待确认")
     p_ingest.add_argument("--run-id", help="批次 ID（默认按时间与输入摘要生成）")
@@ -80,7 +80,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_ingest.add_argument("--seed", type=int, help="抽样随机种子")
     p_ingest.add_argument("--first-check", type=int, help="大批量首查对象数")
     p_ingest.add_argument("--max-objects", type=int, help="只保留前 N 个有效对象（小批试验）")
-    p_ingest.add_argument("--no-sampling", action="store_true", help="关闭抽样（不过 100 阈值）")
+    p_ingest.add_argument(
+        "--no-sampling", action="store_true",
+        help="关闭首批抽样，全部有效对象进入首轮（默认阈值见 batch.large_batch_threshold）",
+    )
 
     p_run = sub.add_parser("run", help="执行检索、核验与冻结")
     p_run.add_argument("--run-dir", required=True)
