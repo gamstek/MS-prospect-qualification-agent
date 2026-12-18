@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+import re
 from typing import Literal, TypedDict
 
 from ..config import Card, Config
@@ -52,6 +53,29 @@ _UNAVAILABLE_REASONS = frozenset({
     RC.P_POLICY_DENIED, RC.P_TOOL_NOT_ALLOWED, RC.P_BUDGET_EXHAUSTED,
     RC.S_ACCESS_BLOCKED, RC.S_TOOL_FAILED, "MANUAL_ONLY", "SOURCE_CIRCUIT_OPEN",
 })
+_SUBDOMAIN_CARDS: dict[str, re.Pattern[str]] = {
+    "Q17": re.compile(
+        r"电池|正极|负极|电解质|固态电池|锂电|钠电|battery|electrolyte|cathode|anode", re.I
+    ),
+    "Q18": re.compile(
+        r"催化|多孔|分子筛|吸附|mof|cof|zeolite|catalyst|catalys|porous|adsorption", re.I
+    ),
+    "Q19": re.compile(
+        r"高分子|聚合物|涂层|薄膜|树脂|塑料|胶黏剂|polymer|coating|thin\s*film|resin|elastomer", re.I
+    ),
+    "Q20": re.compile(
+        r"半导体|光刻胶|电子化学品|晶圆|光刻|semiconductor|photoresist|wafer|lithography", re.I
+    ),
+    "Q21": re.compile(
+        r"纳米分散|浆料|乳液|胶体|粒径|slurry|dispersion|colloid|nanoparticle", re.I
+    ),
+    "Q22": re.compile(
+        r"合金|金属|热处理|高温合金|钢|钛|镁|铝|alloy|metallurg|steel|titanium|heat\s*treatment", re.I
+    ),
+    "Q23": re.compile(
+        r"陶瓷|粉体|烧结|耐火|氧化铝|氮化硅|碳化硅|ceramic|sinter|powder", re.I
+    ),
+}
 
 
 def coverage_revisit_sources(config: Config, card: Card) -> tuple[str, ...]:
@@ -126,6 +150,21 @@ def coverage_blocker(
                and claim.source_id in _CROSS_BORDER_SOURCES for claim in claims)
     ):
         return "pending", "需先定位项目编号或可核对的境外主体、合作或披露线索。"
+    if card.card_id in _SUBDOMAIN_CARDS:
+        direction_parts: list[str] = [str(entity.material_direction or "")]
+        attrs = entity.attrs or {}
+        for key in ("main_direction", "research_field", "material_scope", "sub_direction"):
+            if val := attrs.get(key):
+                direction_parts.append(str(val))
+        for claim in claims:
+            if _scoped_accepted(claim, opportunity) and claim.dimension.value == "direction":
+                direction_parts.append(str(claim.fact or ""))
+                direction_parts.append(str(claim.quote or ""))
+        direction_text = " ".join(part.strip() for part in direction_parts if part and part.strip())
+        if not direction_text:
+            return "pending", "需先核实研究方向后再匹配对应材料子类卡。"
+        if not _SUBDOMAIN_CARDS[card.card_id].search(direction_text):
+            return "not_applicable", "当前研究方向未涉及该细分材料子类，暂不展开此卡。"
     return None
 
 

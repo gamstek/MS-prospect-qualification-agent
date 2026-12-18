@@ -9,7 +9,11 @@ from typing import Iterable, Mapping, Sequence
 from .. import util
 from ..academic_papers import paper_abstract, paper_task_priority
 from ..domain import DocType, Entity, ObservationItem, ObsStatus, QueryTask, ToolObservation, Track
-from ..tools.academic_identity import author_name_keys, discovery_pinyin_name
+from ..tools.academic_identity import (
+    author_name_keys,
+    discovery_pinyin_name,
+    discovery_pinyin_variants,
+)
 from .academic_seeds import academic_material_topics
 
 
@@ -178,9 +182,14 @@ def choose_author_retry(
                     return AuthorRetry(alias, document_id, "official_alias", last.task_id)
             return None
 
-    romanized = discovery_pinyin_name(name)
-    if romanized is None:
+    variants = discovery_pinyin_variants(name)
+    if not variants:
         return None
+    romanized = variants[0]
+    tried_literal = {
+        key for queried in queried_authors
+        for key in author_name_keys(queried, fold_hyphens=False)
+    }
     tried = {key for queried in queried_authors for key in author_name_keys(queried)}
     if author_name_keys(author) & author_name_keys(name):
         if author_name_keys(romanized).isdisjoint(tried):
@@ -188,4 +197,7 @@ def choose_author_retry(
     elif author_name_keys(author) & author_name_keys(romanized):
         if author_name_keys(name).isdisjoint(tried):
             return AuthorRetry(name, "", "input_name", last.task_id)
+    for variant in variants[1:]:
+        if author_name_keys(variant, fold_hyphens=False).isdisjoint(tried_literal):
+            return AuthorRetry(variant, "", "pinyin_variant_hint", last.task_id)
     return None

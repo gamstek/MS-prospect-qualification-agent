@@ -219,3 +219,47 @@ class RetrievalRelevanceTests(fixture.CandidateReviewTests):
         self.assertEqual(assess(collab).verdict, "strong")
         self.assertIsNone(assess(replace(noise, identifiers={"grant_reference": "FIXTURE-1"})))
         self.assertIsNone(assess(replace(noise, url="https://outside.invalid/original")))
+
+    def test_cross_university_campus_hit_is_excluded(self) -> None:
+        self._ordinary_pages(include_noise=True)
+        observation = self.search("Q28").observation
+        search = self.ledger.get_task(observation.task_id, self.run.run_id)
+        other_school = replace(
+            observation.items[0],
+            title="高校实验检测资源开放共享创新服务研讨会暨“北科检测”服务大厅启用仪式顺利举行-北京科技大学新闻网",
+            snippet="北京科技大学分析测试中心开放共享平台启用",
+            publisher="北京科技大学新闻网",
+        )
+        result = relevance.assess_candidate(
+            other_school,
+            replace(observation, items=(other_school,)),
+            search,
+            self.opp,
+            self.entity,
+            self.config.policy,
+            connector="bocha",
+        )
+        self.assertIsNotNone(result)
+        self.assertEqual(result.verdict, "unrelated")
+
+    def test_off_domain_homonym_papers_are_filtered(self) -> None:
+        base = domain.ObservationItem(
+            item_id="P-1",
+            source_id="S04",
+            title="",
+            url="https://doi.org/10.1000/test",
+            doc_type=domain.DocType.PAPER,
+            snippet="",
+        )
+        for noisy_title in (
+            "Feudal and feudalism in modern China",
+            "Research on the retail price competition strategy under B2C E-commerce",
+            "Study on Road Application Performance of Asphalt Concrete Reinforced by Fiber",
+        ):
+            with self.subTest(title=noisy_title):
+                self.assertTrue(relevance.is_off_domain_paper(replace(base, title=noisy_title), self.entity))
+        materials_paper = replace(
+            base,
+            title="Realizing high thermoelectric performance in PbSe crystal via zinc doping",
+        )
+        self.assertFalse(relevance.is_off_domain_paper(materials_paper, self.entity))

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -416,6 +417,30 @@ def _http_wire_url(url: str) -> str:
     return parts._replace(path=path, query=query).geturl()
 
 
+def _compatible_ssl_context() -> ssl.SSLContext:
+    """Create a verified SSL context compatible with legacy university/gov TLS gateways.
+
+    Keeps full certificate and hostname verification enabled while allowing
+    legacy renegotiation and non-standard TLS EOF (common on OpenSSL 3.0+).
+    """
+    ctx = ssl.create_default_context()
+    ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+    ctx.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0x80)
+    return ctx
+
+
+def _is_tls_compat_error(exc: BaseException) -> bool:
+    text = str(exc)
+    reason = getattr(exc, "reason", None)
+    combined = f"{text} {reason or ''}"
+    return (
+        isinstance(exc, ssl.SSLEOFError)
+        or isinstance(reason, ssl.SSLEOFError)
+        or "UNEXPECTED_EOF_WHILE_READING" in combined
+        or "UNSAFE_LEGACY_RENEGOTIATION_DISABLED" in combined
+    )
+
+
 def urllib_transport(request: HttpRequest) -> HttpResponse:
     """标准库 GET 实现。HTTP 错误码作为响应返回，网络层错误抛 TransportError。"""
     wire_url = _http_wire_url(request.url)
@@ -425,32 +450,47 @@ def urllib_transport(request: HttpRequest) -> HttpResponse:
         method=request.method or "GET",
         headers=dict(request.headers),
     )
-    opener = urllib.request.urlopen
-    if request.redirect_allowed is not None:
-        opener = urllib.request.build_opener(_RestrictedRedirect(request.redirect_allowed)).open
-    try:
-        with opener(req, timeout=float(request.timeout)) as resp:
-            body = resp.read() if request.max_body_bytes is None else resp.read(request.max_body_bytes + 1)
-            final_url = getattr(resp, "geturl", lambda: wire_url)()
-            return HttpResponse(
-                status=int(getattr(resp, "status", 200) or 200),
-                body=body,
-                headers={str(k).lower(): str(v) for k, v in resp.headers.items()},
-                url=request.url if final_url == wire_url else final_url,
-            )
-    except urllib.error.HTTPError as exc:
+
+    def _open(context: ssl.SSLContext | None = None):
+        handlers: list[urllib.request.BaseHandler] = []
+        if request.redirect_allowed is not None:
+            handlers.append(_RestrictedRedirect(request.redirect_allowed))
+        if context is not None:
+            handlers.append(urllib.request.HTTPSHandler(context=context))
+        if handlers:
+            return urllib.request.build_opener(*handlers).open(req, timeout=float(request.timeout))
+        return urllib.request.urlopen(req, timeout=float(request.timeout))
+
+    for attempt in range(2):
+        context = _compatible_ssl_context() if attempt else None
         try:
-            body = (exc.read() if request.max_body_bytes is None else exc.read(request.max_body_bytes + 1)) or b""
-        except Exception:  # pragma: no cover - defensive
-            body = b""
-        return HttpResponse(
-            status=int(exc.code),
-            body=body,
-            headers={str(k).lower(): str(v) for k, v in (exc.headers or {}).items()},
-            url=request.url,
-        )
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        raise TransportError(f"request failed: {request.url}: {exc}") from exc
+            with _open(context) as resp:
+                body = (resp.read() if request.max_body_bytes is None
+                        else resp.read(request.max_body_bytes + 1))
+                final_url = getattr(resp, "geturl", lambda: wire_url)()
+                return HttpResponse(
+                    status=int(getattr(resp, "status", 200) or 200),
+                    body=body,
+                    headers={str(k).lower(): str(v) for k, v in resp.headers.items()},
+                    url=request.url if final_url == wire_url else final_url,
+                )
+        except urllib.error.HTTPError as exc:
+            try:
+                body = (exc.read() if request.max_body_bytes is None
+                        else exc.read(request.max_body_bytes + 1)) or b""
+            except Exception:  # pragma: no cover - defensive
+                body = b""
+            return HttpResponse(
+                status=int(exc.code),
+                body=body,
+                headers={str(k).lower(): str(v) for k, v in (exc.headers or {}).items()},
+                url=request.url,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            if attempt == 0 and wire_url.startswith("https://") and _is_tls_compat_error(exc):
+                continue
+            raise TransportError(f"request failed: {request.url}: {exc}") from exc
+    raise TransportError(f"request failed: {request.url}")
 
 
 def scheduled_transport(

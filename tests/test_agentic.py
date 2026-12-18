@@ -558,23 +558,23 @@ class AcademicCoverageTests(AcceptanceBase):
             requests_remaining=40, requests_used=0)
         actions = HeuristicPlanner(self.config).propose_actions(context)
         cards = [a.card_id for a in actions]
-        # 首轮先锁身份与方法边界，并为首轮之外的补查轮预留卡（默认预留 2 张）。
-        self.assertEqual([c.card_id for c in context.available_cards[:4]],
-                         ["Q01", "Q02", "Q03", "Q04"])
-        self.assertEqual(len(cards), first_round_issue_limit(self.config))
-        self.assertLess(len(cards), 6)
-        # 预留的卡必须真的能在补查轮出现，否则"预留"等于丢弃。
+        # 首轮先锁身份（Q01）与本人方法/论文边界（Q02），避免未锚人前泛查全校平台和项目。
+        self.assertEqual([c.card_id for c in context.available_cards], ["Q01", "Q02"])
+        self.assertEqual(cards, ["Q01", "Q02"])
+        # 其余卡（Q03–Q06 等）在第二轮带人物锚点后进入可用卡池。
         tried = [domain.QueryTask(task_id=f"T-{card_id}", run_id=self.run.run_id,
                                   opportunity_id=opportunity.opportunity_id,
                                   card_id=card_id, target_gap=card_id,
                                   tool="search_records")
-                 for card_id in ("Q01", "Q02", "Q03", "Q04")]
+                 for card_id in ("Q01", "Q02")]
         followup = build_planning_context(
             run=self.run, opportunity=opportunity, entity=entity, stage="gap_check",
             round_index=1, gaps=[], claims=[], documents=[], observations=[],
-            tasks=tried, config=self.config, cards_remaining=4, rounds_remaining=2,
-            requests_remaining=40, requests_used=4)
+            tasks=tried, config=self.config, cards_remaining=6, rounds_remaining=2,
+            requests_remaining=40, requests_used=2)
         available = [card.card_id for card in followup.available_cards]
+        self.assertIn("Q03", available)
+        self.assertIn("Q04", available)
         self.assertIn("Q05", available)
         self.assertIn("Q06", available)
         self.assertNotIn("Q01", available)
@@ -731,9 +731,8 @@ class HostCoverageTests(AcceptanceBase):
             self.run.run_id, opportunity, context, NarrowPlanner().propose_actions(context),
             round_index=0, now=NOW)
         cards = [p.card_id for p in merged]
-        # 首轮只发未预留的卡；模型点名但被预留的 Q05 仍按原查询保留，
-        # 其余预留卡（Q06）留到补查轮。
-        for card_id in ("Q01", "Q02", "Q03", "Q04"):
+        # 首轮合并强绑定人物的基线卡（Q01、Q02），同时保留模型显式点名的卡片。
+        for card_id in ("Q01", "Q02"):
             self.assertIn(card_id, cards)
         self.assertNotIn("Q06", cards)
         self.assertIn("Q26", cards)

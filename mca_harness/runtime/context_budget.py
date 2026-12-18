@@ -489,6 +489,26 @@ def pack_planning_context(
             article_leads.pop()
         if not article_leads:
             payload.pop("article_leads")
+    cot_insights = _recent_cot_insights(ctx)
+    if cot_insights:
+        payload["recent_cot_insights"] = cot_insights
+        payload["instructions"] += (
+            "recent_cot_insights 汇总近期原件阅读的 CoT 洞察与下一步建议，"
+            "请优先将其中的具体核查入口转化为带锚点的检索或回读动作。"
+        )
+        while cot_insights and len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+            cot_insights.pop()
+        if not cot_insights:
+            payload.pop("recent_cot_insights")
+    from .retrieval_relevance import extract_anchored_departments
+
+    anchored_depts = extract_anchored_departments(entity, ctx.claims)
+    if anchored_depts:
+        payload["anchored_departments"] = list(anchored_depts[:4])
+        payload["instructions"] += (
+            "anchored_departments 是已锚定的对象二级院系/研究单元，"
+            "做校级外扩检索（采购、设备、平台）时优先带上该院系锚点，避免召回无关院系。"
+        )
     if profile.gap_search:
         visible = {row["card_id"] for row in payload["available_cards"]}
         targets = []
@@ -552,6 +572,38 @@ def _unresolved_document_fields(ctx: PlanningContext) -> list[dict[str, str]]:
             if len(fields) >= 6:
                 return list(fields.values())
     return list(fields.values())
+
+
+def _recent_cot_insights(ctx: PlanningContext) -> list[dict[str, Any]]:
+    """Surface recent reading CoT summaries and verify_next hints to the planner."""
+    insights: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for observation in reversed(ctx.observations):
+        reading = getattr(observation, "article_reading", None) or {}
+        summary = _clip(reading.get("decision_summary"), 240)
+        verify_next = [
+            _clip(field.get("verify_next"), 140)
+            for field in reading.get("missing_fields", ())
+            if isinstance(field, Mapping) and field.get("verify_next")
+        ]
+        if not summary and not verify_next:
+            continue
+        key = summary or "|".join(verify_next)
+        if key in seen:
+            continue
+        seen.add(key)
+        row: dict[str, Any] = {
+            "observation_id": observation.observation_id,
+            "document_ids": list(observation.document_ids[:3]),
+        }
+        if summary:
+            row["summary"] = summary
+        if verify_next:
+            row["verify_next"] = verify_next[:3]
+        insights.append(row)
+        if len(insights) >= 4:
+            break
+    return insights
 
 
 def _article_leads(ctx: PlanningContext, budget: ContextBudget) -> list[dict]:

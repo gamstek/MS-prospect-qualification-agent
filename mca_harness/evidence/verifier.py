@@ -1947,7 +1947,19 @@ def verify_claim(
             and dim in (Dimension.AUTOMATION, Dimension.INTEGRATION) and is_scored_fact
             and support != Support.BACKGROUND.value and not paper_workflow
             and not _academic_paper_operation_bound(ctx, passages)):
-        if (judgment_key == "AUT-MENTION" and support == Support.SUPPORT.value
+        # Safe downgrade: when a model over-claims AUT-PARTIAL (level 2) on an attributed
+        # paper whose passage actually satisfies the level-1 paper workflow signal, downgrade
+        # to AUT-MENTION (level 1) instead of discarding a valid weak automation signal.
+        if judgment_key == "AUT-PARTIAL" and support == Support.SUPPORT.value:
+            downgraded = replace(proposal, judgment_key="AUT-MENTION", proposed_anchor=1)
+            downgraded_signal = _paper_workflow_signal(ctx, doc, downgraded, passages)
+            if downgraded_signal:
+                proposal = downgraded
+                judgment_key = "AUT-MENTION"
+                spec = config.rubric.judgment("AUT-MENTION")
+                fact_class = spec.fact_class if spec else "automation.mention"
+                paper_workflow = downgraded_signal
+        if (not paper_workflow and judgment_key == "AUT-MENTION" and support == Support.SUPPORT.value
                 and own_unit_claim and _access(doc) in {"full_text", "article_text"}
                 and config.thresholds.get("qualification.bounded_joint_paper_digital_workflow", False)):
             from ..academic_papers import is_bound_joint_paper_digital_workflow
@@ -1955,7 +1967,7 @@ def verify_claim(
             joint_paper_workflow = is_bound_joint_paper_digital_workflow(
                 proposal, doc, text, ctx.entity, ctx.opportunity, config,
                 observations=ctx.store.list_observations(ctx.run_id, ctx.opportunity.opportunity_id) if ctx.store else ())
-        if not joint_paper_workflow:
+        if not paper_workflow and not joint_paper_workflow:
             return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
                            ("论文署名和方法描述可作背景，自动化或集成评分须引用本人、课题组或本机会平台的实际使用或对接记录。",),
                            now, doc)

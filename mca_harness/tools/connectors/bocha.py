@@ -1073,9 +1073,23 @@ class BochaSearchConnector(BaseConnector):
                                                error=f"relevance_filtered={rejected}")
                             for sid in sources},
                 request=payload)
+        from ...runtime.retrieval_relevance import is_directory_listing_url, is_polluted_web_hit
+
+        person_names = tuple(
+            v for v in (
+                str(request.entity.get("canonical_name") or "").strip(),
+                *(str(a).strip() for a in (request.entity.get("aliases") or ()) if a),
+            ) if v
+        )
         items = []
+        polluted_rejected = 0
         for rank, hit in enumerate(hits, start=1):
             host = urlsplit(hit.url).hostname or ""
+            if (not paper_title and not procurement_buyer and not grant_reference
+                    and (is_directory_listing_url(hit.url)
+                         or is_polluted_web_hit(hit.url, hit.title, hit.snippet, person_names=person_names))):
+                polluted_rejected += 1
+                continue
             preferred = bool(domain and self._host_matches(hit.url, (domain,)))
             identifiers = {"provider": self.provider.name, "host": host,
                            "discovery_domain": domain, "search_mode": mode,
@@ -1121,6 +1135,14 @@ class BochaSearchConnector(BaseConnector):
                 identifiers=identifiers,
                 raw={**dict(hit.raw or {}), "provider": self.provider.name},
             ))
+        if polluted_rejected:
+            payload["polluted_filtered"] = polluted_rejected
+        if not items:
+            return self.empty(
+                per_source={sid: source_status(sid, ObsStatus.EMPTY, count=0,
+                                               error=f"polluted_filtered={polluted_rejected}")
+                            for sid in sources},
+                request=payload)
         per_source = {
             sid: source_status(sid, ObsStatus.OK, count=len(items), latency_ms=0)
             for sid in sources

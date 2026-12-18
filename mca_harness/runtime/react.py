@@ -120,6 +120,9 @@ _REACT_SYSTEM = """你是材料领域潜在商业客户研究 Agent 的单轮决
    合作实物任务已支持方向判断时，仍用 Q03 核实该研究的制样人、表征承担方和设备归属。
    开放全文路径无结果时，可按同一标识找期刊补充材料、作者贡献声明或资助登记。
    如果唯一可行的后续已经排队，按 pending_originals 处理；如果本次选择其他方向，说明哪个字段仍缺。
+   当 recent_cot_insights 给出具体核查入口（如学院主页、课题组设备清单、立项文件或论文方法/致谢段）时，
+   优先将其落地为本轮干净、带锚点的 search 或 read 动作；构造 query 时禁止使用空引号、重复姓名或全角斜杠／。
+   当存在 anchored_departments（已锚定二级院系）时，采购/设备/共享平台等外扩检索优先带上该院系名称，避免泛搜全校无关院系。
 7. Q02 标为 protected_author_search 时，宿主负责作者首查，跳过该卡的模型提案。
    其他需要由你提出 Q02 作者检索的轮次，设置 params.filters.author_name。
    中文姓名可用常见拉丁署名作检索候选，
@@ -135,9 +138,11 @@ _READ_SYSTEM = """你是材料领域客户研究的读原件角色。只从给�
 - 每条事实一个 ClaimProposal，使用已登记的 document_id 和判断键。quote 必须逐字摘自对应原件一个连续位置；
 - 拆开可以独立成立的事实。写清主体、动作和适用范围，日期与数值沿用原文口径。若归属、字段或口径在另一段，
   放入 additional_citations 的 {quote, locator}，最多 3 处，不拼接或补写原文。
-- 区分正文直接支持、仅可作背景、尚需核实。学校主页明确写出本人当前研究方向时，用该段引文提出 DIR-MENTION 的 support，即使页面没有发布日期。已完成的具体实验、样品与执行分工分别核验。设备目录、历史资助与人员简介各按原文能直接支持的范围记录。
+- 区分正文直接支持、仅可作背景、尚需核实。学校主页或官方新闻明确写出本人/课题组当前研究方向、核心器件/材料制备成果、专利或项目进展时，应积极合理提取对应的 DIR-IDENTITY / DIR-MENTION / DIR-PARTIAL / PUR-WEAK 等事实，不必过度克制；即使页面没有发布日期，也可按原文口径保留。已完成的具体实验、样品与执行分工分别核验。设备目录、历史资助与人员简介各按原文能直接支持的范围记录。
   专属主页可按已明确的页面主体理解正文。页面涉及多个对象时，引用能说明具体归属的原句。
   明确任职或署名可用 DIR-IDENTITY。项目阶段、当前资金和采购窗口需要对应原件及日期。
+  applicable_unit 必须填写对象所属官方机构或院系全称（如所在大学或学院名称），不要填“项目团队”“课题组”等泛称。
+  若原件明确属于同校其他无关院系（与对象研究方向和姓名均无交集）的采购或软件公告，不要强行提交单人痛点、意愿、购买力或合规锚点，只在 decision_summary 说明无关并建议转向对象所属院系检索。
 - 论文须分别表述设计、数值模拟与实际制样/实测。只被原件证明为设计或模拟时，仅写对应工作，避免称为实验或混写；
 - 共享设备目录只证明机构登记，可作背景，设备型号和编号逐字引用。运行文档须核对同一课题、项目或执行基地。预约和送样须知可证明流程，痛点需实际观察，在用设备需同一设备的运行或使用记录；
 - 署名和作者单位只支持身份与归属。以实际制样、测试或观测的原句说明实验。身份忽略个人联系方式；
@@ -182,10 +187,10 @@ _ARTICLE_SYSTEM = _FOCUSED_READ_SYSTEM + """
   未披露的制样人、测试人、设备归属列为 Q03 待核。伦理审批与实际执行分别核证。
   有机构只出现在伦理审批句时，事实写明该机构批准了实验，执行地点和承担方保留待核。
 - 主动提取已出现的高通量、成批制样或表征、逐样品手工处理、重复操作和程序化实验步骤，不必先取得采购或排队记录。
-  摘要报告了实际批量方法时，可用 DIR-PARTIAL。DIR-BATCH-HINT 用于已明确报告的独立批次、成批表征或高通量实物流程。
+  摘要报告了材料制备、合成、表征或材料实物实验流程时，可用 DIR-PARTIAL。若论文主体属于纯控制工程、软件算法、电路系统而非材料实验任务，即使包含系统级实验验证，也不得提议 DIR-PARTIAL（最多提 DIR-IDENTITY / DIR-MENTION 并在 decision_summary 注明领域边界）。DIR-BATCH-HINT 用于已明确报告的独立批次、成批表征或高通量实物流程。
   同一样品的重复读数和虚拟筛选不等同于独立实物批次。
-- 对与对象关联的论文，实际用过的程序控制或自动处理可以提交 AUT-MENTION。原文明示逐件手工、重复人工或费时负担时，
-  可用 PAIN-RULE-ONLY 提交弱证据。事实写明是论文所述研究环节，个人分工、设备在用和积压另核。
+- 对与对象关联的论文，实际用过的程序控制、自动数据采集或数字化实验处理应使用 AUT-MENTION（1档，support 填 "support"，不要盲目提 AUT-PARTIAL）；原文明示逐件手工、重复人工、多批次反复表征或费时负担时，
+  应使用 PAIN-RULE-ONLY（1档，support 填 "support"，不要填成 "background"）提交弱证据。事实须写明「该论文所述研究环节……」，并注明个人分工、设备在用和积压另核。
   只是潜在适用性或主体关系不明时，写进 need_leads，带 Q03、Q04 或 Q28 及要核的字段。
 - 用同一研究样品区分具体做了什么和谁负责。能定位到制备或实测时，按原文报告的活动单独提交。
   若只确认了实验结果或研究方向，选择引文能够支持的范围。作者贡献写明的动作才能用于分配执行责任。
@@ -1348,9 +1353,11 @@ class ReActPlanner(LlmPlanner):
             except (KeyError, TypeError, ValueError):
                 rejections["invalid_claim_fields"] += 1
                 continue
-            if not proposal.applicable_unit:
+            generic_units = frozenset({"项目团队", "课题组", "研究团队", "研发团队", "团队", "实验室团队"})
+            if not proposal.applicable_unit or proposal.applicable_unit.strip() in generic_units:
                 proposal.applicable_unit = (ctx.opportunity.buyer
-                                            or ctx.opportunity.execution_unit)
+                                            or ctx.opportunity.execution_unit
+                                            or ctx.entity.primary_unit)
             claims.append(proposal)
         return claims
 

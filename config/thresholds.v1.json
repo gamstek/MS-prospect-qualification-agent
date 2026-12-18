@@ -83,12 +83,12 @@
     "focus_saved_q_reviews": true,
     "structured_workflow_review": true,
     "review_followup_slots": 1,
-    "original_read_followups_max": 2,
+    "original_read_followups_max": 4,
     "paper_need_searches_max": 2,
     "wall_clock_minutes": 45,
     "note": "学术轨首轮从研究手册的 Q01–Q06 规划，预留 2 张卡供定向补查，补查最多 4 轮。实时检索命中后由宿主安排读原件，再把公开正文交给阅读角色分析。请求按实际上游调用计量，多来源扇出、回读和重试均计入，分别受 requests_per_opportunity 和 requests_per_run 限制。研究模型调用受 model_calls_per_opportunity 限制。同一张卡最多发 2 次，重试计入请求预算并沿用该卡。",
-    "read_tasks_per_observation": 3,
-    "read_tasks_per_round": 6
+    "read_tasks_per_observation": 5,
+    "read_tasks_per_round": 10
   },
   "stop_conditions": {
     "no_new_fact_rounds": 2,

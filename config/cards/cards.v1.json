@@ -115,8 +115,8 @@
         "S29": "“{name}” {unit} {material} 样品制备 表征 测试记录"
       },
       "query_templates": {
-        "zh": "“{unit}” {sample} 自动进样／制样／批次／表征／谱图",
-        "en": "{unit} + {sample} + (sample preparation OR autosampler OR characterization)"
+        "zh": "“{name}” “{unit}” {sample} 自动进样／制样／批次／表征／谱图",
+        "en": "{name} + {unit} + {sample} + (sample preparation OR autosampler OR characterization)"
       },
       "expected_facts": [
         "样品制备与进样方式",
@@ -167,8 +167,8 @@
         "S07"
       ],
       "query_templates": {
-        "zh": "“{unit}” “{instrument}” 预约／送样／收费／停机／试运行",
-        "en": "{site} + {instrument} + (booking OR service turnaround OR downtime)"
+        "zh": "“{unit}” {name} “{instrument}” 预约／送样／收费／停机／试运行",
+        "en": "{site} + {name} + {instrument} + (booking OR service turnaround OR downtime)"
       },
       "expected_facts": [
         "共享平台管理主体与地点",
@@ -220,8 +220,8 @@
         "S38"
       ],
       "query_templates": {
-        "zh": "{project_ref} 科研项目 省市区县 立项 校地共建 专项拨款 设备采购",
-        "en": "{project_ref} research project grant award budget"
+        "zh": "“{name}” “{unit}” {project_ref} 科研项目 省市区县 立项 校地共建 专项拨款 设备采购",
+        "en": "{name} + {unit} + {project_ref} research project grant award budget"
       },
       "expected_facts": [
         "正式立项或重点项目名单、承建与共建单位",

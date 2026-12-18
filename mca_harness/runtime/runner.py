@@ -1125,6 +1125,12 @@ class ResearchRunner:
                 task_id = util.make_id("QT", key)
                 if task_id in task_ids:
                     continue
+                sanitized = self._sanitize_query(
+                    dict(action.params), action, run, opportunity, entity, card_id, now=now,
+                )
+                if sanitized is None:
+                    continue
+                action = replace(action, params=sanitized)
                 task = QueryTask(
                     task_id=task_id, run_id=run.run_id, opportunity_id=opportunity.opportunity_id,
                     card_id=card_id, target_gap=card.target_gap, tool=tool, sources=(source,),
@@ -1176,8 +1182,27 @@ class ResearchRunner:
         paper_connectors = academic_connectors(self.config)
         company_entities = {"issuer", "company", "legal_entity", "subsidiary"}
         company_scope = company_entities | {"execution_unit", "security"}
-        for gap in sorted(gaps, key=lambda item: -item.priority):
+        has_accepted_identity = any(
+            c.status is ClaimStatus.ACCEPTED and c.judgment_key == "DIR-IDENTITY"
+            for c in claims
+        )
+        covered_dims = {
+            c.dimension for c in claims
+            if c.status is ClaimStatus.ACCEPTED and c.support is Support.SUPPORT
+            and c.validated_anchor is not None
+        }
+        ordered_gaps = sorted(
+            gaps,
+            key=lambda item: (
+                0 if (item.dimension is not None and item.dimension not in covered_dims) else 1,
+                -item.priority,
+            ),
+        )
+        for gap in ordered_gaps:
             for card_id in gap.suggested_cards:
+                if (opportunity.track is Track.ACADEMIC and card_id == "Q01"
+                        and has_accepted_identity and counts.get("Q01", 0) >= 1):
+                    continue
                 card = self.config.cards.get(card_id)
                 if (not card or coverage_blocker(
                     card, entity, opportunity, self.config, claims=claims,
@@ -1212,6 +1237,12 @@ class ResearchRunner:
                         continue
                     key = util.digest_obj({"run": run_id, "opportunity": oid,
                                            "gap_source_card": card_id, "source": source})
+                    sanitized = self._sanitize_query(
+                        dict(action.params), action, run, opportunity, entity, card_id, now=now,
+                    )
+                    if sanitized is None:
+                        continue
+                    action = replace(action, params=sanitized)
                     task = QueryTask(
                         task_id=util.make_id("QT", key), run_id=run_id, opportunity_id=oid,
                         card_id=card_id, target_gap=gap.description, tool=tool,
@@ -3707,6 +3738,16 @@ class ResearchRunner:
                 if grant_budget and grant_budget.paused and weak and key not in protected_grants:
                     paused_grants.add(key)
                     continue
+                empty_doc_grants = sum(
+                    1 for t in current_tasks
+                    if t.card_id == "Q05"
+                    and (t.params.get("filters") or {}).get("origin_document_id") == document_id
+                    and (obs := observations_by_task.get(t.task_id)) is not None
+                    and not obs.items and not obs.document_ids
+                )
+                if empty_doc_grants >= 2:
+                    paused_grants.add(key)
+                    continue
                 exact_query = f'"{seed.identifier}"'
                 gap = ("回查校方经费表，核对同一行的项目号、负责人、依托单位和金额"
                        if is_retry else "按资助号查获批项目、负责人和依托单位")
@@ -4967,8 +5008,20 @@ class ResearchRunner:
         searched_topics = {str(item.get("identifier") or "").casefold() for task in tasks
                            if (item := task.params.get("academic_discovery") or {}).get("kind") == "paper_need"}
         budget = self.enforcer.budget(run_id, oid)
-        topic = next((value for value in topics if value.casefold() not in searched_topics), "")
-        if (topic and budget.requests_remaining > grant_reserve
+        has_person_anchor = bool(task_papers or personal_direction or entity.material_direction)
+
+        def _is_clean_topic(value: str) -> bool:
+            cleaned = util.norm_text(value)
+            if not cleaned or len(cleaned) > 40:
+                return False
+            return not any(sep in cleaned for sep in ("，", "。", "课题组", "研究方向", "荣获"))
+
+        topic = next(
+            (value for value in topics
+             if value.casefold() not in searched_topics and _is_clean_topic(value)),
+            "",
+        )
+        if (has_person_anchor and topic and budget.requests_remaining > grant_reserve
                 and budget.model_calls_used + 2 < self.enforcer.model_calls_per_opportunity
                 and callable(getattr(self.planner, "inspect_article", None))
                 and len(searched_topics) < int(self.config.thresholds.budgets.get("paper_need_searches_max", 2))):
@@ -5877,6 +5930,23 @@ class ResearchRunner:
                 paper_date = util.parse_date(item.publish_date) if item.doc_type == DocType.PAPER else None
                 if academic_paper and cutoff and paper_date and paper_date > cutoff:
                     continue
+                if (academic_paper and not affiliation_matched
+                        and retrieval_relevance.is_off_domain_paper(item, entity)):
+                    continue
+                if (opportunity.track is Track.ACADEMIC and not academic_paper
+                        and not (alternate_lab or followup_search)):
+                    anchored_depts = retrieval_relevance.extract_anchored_departments(
+                        entity, self.store.list_claims(opportunity.opportunity_id, run.run_id),
+                    )
+                    if retrieval_relevance.is_cross_department_hit(
+                        item, entity, anchored_departments=anchored_depts,
+                    ):
+                        self.store.log_event(run.run_id, "executing", EventType.SEMANTIC_REVIEW, {
+                            "kind": retrieval_relevance.KIND, "outcome": "excluded_cross_department",
+                            "candidate_item_id": item.item_id, "source_id": item.source_id,
+                        }, opportunity_id=opportunity.opportunity_id,
+                            task_id=observation.task_id, now=now, publish=False)
+                        continue
                 if followup.get("kind") == ALIAS_ROUTE and (
                     not academic_paper or not affiliation_matched or not paper_date
                     or not util.in_window(paper_date, cutoff,
@@ -8138,6 +8208,20 @@ class ResearchRunner:
             unit=("" if preserve_anchor
                   else str(entity.primary_unit or opportunity.execution_unit or "")),
         )
+        # "Anchor first, then expand with anchors": once the scholar's school/department
+        # is anchored, inject it into broad university-level cards so searches do not
+        # pull unrelated departments from the same university.
+        if (cleaned and not preserve_anchor and opportunity.track is Track.ACADEMIC
+                and card_id in {"Q04", "Q06", "Q14", "Q24", "Q27", "Q28", "Q29", "Q30"}
+                and not (params.get("filters") or {}).get("origin_document_id")):
+            anchored_depts = retrieval_relevance.extract_anchored_departments(
+                entity, self.store.list_claims(opportunity.opportunity_id, run.run_id),
+            )
+            if anchored_depts:
+                dept = anchored_depts[0]
+                if dept.casefold() not in cleaned.casefold() and len(cleaned) + len(dept) + 1 <= 240:
+                    cleaned = f"{cleaned} {dept}".strip()
+                    tags = (*tags, "department_anchored")
         if cleaned == query:
             return params
         if not audit:
