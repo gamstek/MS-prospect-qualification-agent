@@ -156,8 +156,17 @@
       "access": "public_web",
       "access_level": "metadata",
       "supports": {
-        "grant_review_paths": {"hgjz.cip.com.cn": ["/CN/abstract/abstract", "/CN/article/"]},
-        "grant_review_doi_prefixes": {"hgjz.cip.com.cn": ["10.16085/j.issn.1000-6613."]},
+        "grant_review_paths": {
+          "hgjz.cip.com.cn": [
+            "/CN/abstract/abstract",
+            "/CN/article/"
+          ]
+        },
+        "grant_review_doi_prefixes": {
+          "hgjz.cip.com.cn": [
+            "10.16085/j.issn.1000-6613."
+          ]
+        },
         "entities": [
           "project",
           "person",
@@ -190,8 +199,8 @@
     },
     {
       "source_id": "S07",
-      "name": "大型科研仪器国家网络管理平台使用指南",
-      "url": "https://mpi.ecnu.edu.cn/26/85/c18919a599685/page.htm",
+      "name": "大型科研仪器国家网络管理平台",
+      "url": "https://nrii.org.cn/",
       "connector": "web_discovery",
       "access": "public_web",
       "access_level": "article_text",
@@ -444,8 +453,8 @@
     },
     {
       "source_id": "S16",
-      "name": "企业官方招聘（宁德时代入口示例）",
-      "url": "https://talent.catl.com/social-recruitment/catlhr/96144/",
+      "name": "企业官方招聘与实验室岗位",
+      "url": "https://api.bocha.cn/v1/web-search",
       "connector": "web_discovery",
       "access": "public_web",
       "access_level": "article_text",
@@ -936,8 +945,8 @@
     },
     {
       "source_id": "S36",
-      "name": "集团公司官网执行单元和项目新闻",
-      "url": "https://www.nonfemet.com/info/search",
+      "name": "企业官网执行单元与项目动态",
+      "url": "https://api.bocha.cn/v1/web-search",
       "connector": "company_site_directory",
       "access": "public_web",
       "access_level": "article_text",
@@ -952,67 +961,13 @@
           "execution_unit"
         ],
         "per_source_limit": 10,
-        "companies": [
-          {
-            "name": "深圳市中金岭南有色金属股份有限公司",
-            "aliases": [
-              "中金岭南"
-            ],
-            "search_url": "https://www.nonfemet.com/info/search",
-            "article_path": "/info/[0-9]+",
-            "units": [
-              {
-                "name": "韶关冶炼厂",
-                "aliases": [
-                  "韶冶厂"
-                ],
-                "keyword": "中试",
-                "scoped_keyword": "韶关冶炼厂",
-                "title_terms": [
-                  "中试",
-                  "检化验",
-                  "建设",
-                  "验收",
-                  "开工"
-                ],
-                "excluded_title_terms": [
-                  "丹霞冶炼厂",
-                  "丹冶厂"
-                ]
-              },
-              {
-                "name": "凡口铅锌矿",
-                "aliases": [
-                  "凡口矿"
-                ],
-                "keyword": "凡口矿",
-                "scoped_keyword": "凡口矿",
-                "extra_keywords": [
-                  "智能矿山"
-                ],
-                "title_terms": [
-                  "质控",
-                  "首季",
-                  "自动化",
-                  "数字化",
-                  "智能化",
-                  "智能矿山"
-                ],
-                "excluded_title_terms": [
-                  "广西矿业",
-                  "高级研修班",
-                  "会见"
-                ]
-              }
-            ]
-          }
-        ]
+        "companies": []
       },
       "doc_types": [
         "news"
       ],
       "enabled_by_default": true,
-      "notes": "公司官网按登记主题和执行单元找实际报道原件，保留站内搜索入口。执行单元是否归属、建设和资质时效以正文为准。"
+      "notes": "默认通过通用网页发现动态定位目标企业官方站内新闻与执行单元原件；亦支持在 supports.companies 中按需扩展站内搜索表单。执行单元归属与时效以正文为准。"
     },
     {
       "source_id": "S34",
@@ -1033,7 +988,8 @@
           "title",
           "url"
         ],
-        "per_source_limit": 10
+        "per_source_limit": 10,
+        "scope": "regional"
       },
       "doc_types": [
         "procurement_notice"
@@ -1093,7 +1049,8 @@
           "url",
           "published_date"
         ],
-        "per_source_limit": 10
+        "per_source_limit": 10,
+        "scope": "regional"
       },
       "doc_types": [
         "procurement_notice"
@@ -1124,7 +1081,8 @@
           "title",
           "url"
         ],
-        "per_source_limit": 20
+        "per_source_limit": 20,
+        "scope": "regional"
       },
       "doc_types": [
         "project_record"
@@ -1260,7 +1218,8 @@
           "bid_ref",
           "deadline"
         ],
-        "per_source_limit": 10
+        "per_source_limit": 10,
+        "scope": "enterprise_specific"
       },
       "doc_types": [
         "procurement_notice"

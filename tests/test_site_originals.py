@@ -9,17 +9,39 @@ class SiteAutomationTrialTests(AcceptanceBase):
     def setUp(self):
         super().setUp()
         self.entity, self.opportunity = self.add_entity(
-            track=domain.Track.INDUSTRY, name="深圳市中金岭南有色金属股份有限公司",
+            track=domain.Track.INDUSTRY, name="示例有色材料股份有限公司",
             unit="材料检验车间", opp_type="site_research")
-        self.config = replace(self.config, thresholds=replace(self.config.thresholds, raw={
-            **self.config.thresholds.raw,
-            "qualification": {**self.config.thresholds.raw["qualification"], "bounded_partial_evidence": True},
-        }))
+        s36 = self.config.sources["S36"]
+        patched_s36 = replace(s36, supports={
+            **s36.supports,
+            "companies": [{
+                "name": "示例有色材料股份有限公司",
+                "search_url": "https://www.example-materials.cn/info/search",
+                "article_path": "/info/[0-9]+",
+            }],
+        })
+        patched_policy = replace(
+            self.config.policy,
+            raw={
+                **self.config.policy.raw,
+                "allowed_domains": [*self.config.policy.raw.get("allowed_domains", []), "example-materials.cn"],
+                "first_party_publishers": [*self.config.policy.raw.get("first_party_publishers", []), "example-materials.cn"],
+            },
+        )
+        self.config = replace(
+            self.config,
+            policy=patched_policy,
+            sources={**self.config.sources, "S36": patched_s36},
+            thresholds=replace(self.config.thresholds, raw={
+                **self.config.thresholds.raw,
+                "qualification": {**self.config.thresholds.raw["qualification"], "bounded_partial_evidence": True},
+            }),
+        )
         self.bound = "在材料检验车间部署《智能样品分拣自动化系统》，完成联调。"
         self.observed = "试运行期间，该系统累计处理35批样品，完成了作业记录。"
         self.text = f"{self.bound}\n{self.observed}"
         self.doc = self.add_document(text=self.text, title="材料检验车间项目报道",
-                                     url="https://www.nonfemet.com/info/9750", source_id="S36",
+                                     url="https://www.example-materials.cn/info/9750", source_id="S36",
                                      doc_type=domain.DocType.NEWS, access_level=domain.AccessLevel.ARTICLE_TEXT)
 
     def test_first_party_site_trial_is_a_two_point_fact(self):
@@ -56,7 +78,7 @@ class SiteAutomationTrialTests(AcceptanceBase):
                 self.assertIsNone(site_automation_trial_fact(self.doc, text, self.entity, self.opportunity, self.config))
         for document in (
             replace(self.doc, url="https://example.org/info/9750"),
-            replace(self.doc, url="https://www.nonfemet.com/job/9750"),
+            replace(self.doc, url="https://www.example-materials.cn/job/9750"),
             replace(self.doc, publish_date=None),
             replace(self.doc, access_level=domain.AccessLevel.INDEX),
         ):

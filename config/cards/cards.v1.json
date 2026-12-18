@@ -214,10 +214,10 @@
       "track": "academic",
       "source_ids": [
         "S33",
-        "S38",
         "S43",
         "S05",
-        "S29"
+        "S29",
+        "S38"
       ],
       "query_templates": {
         "zh": "{project_ref} 科研项目 省市区县 立项 校地共建 专项拨款 设备采购",
@@ -370,10 +370,10 @@
       "task": "集团—基地—场所",
       "track": "industry",
       "source_ids": [
-        "S36",
         "S29",
         "S11",
-        "S19"
+        "S19",
+        "S36"
       ],
       "query_templates": {
         "zh": "“{legal_name}” “{site}” 子公司／研发中心／中试／检测中心",
@@ -674,12 +674,12 @@
       "task": "采购意向到正式文件",
       "track": "both",
       "source_ids": [
-        "S37",
-        "S35",
-        "S34",
         "S09",
         "S10",
-        "S29"
+        "S35",
+        "S29",
+        "S37",
+        "S34"
       ],
       "query_templates": {
         "zh": "“{buyer}” “{instrument}” 意向／需求征集／参数征询／采购公告",
@@ -727,14 +727,14 @@
       "task": "采购反证及窗口复核",
       "track": "both",
       "source_ids": [
-        "S37",
-        "S42",
-        "S35",
-        "S34",
         "S09",
         "S10",
+        "S35",
         "S21",
-        "S29"
+        "S29",
+        "S37",
+        "S34",
+        "S42"
       ],
       "query_templates": {
         "zh": "“{project_ref}” “包号” 更正／延期／中标／废标／终止／合同／验收",
@@ -1306,7 +1306,10 @@
       "card_id": "Q27",
       "task": "实验室专项立项与改造",
       "track": "both",
-      "source_ids": ["S29", "S10"],
+      "source_ids": [
+        "S29",
+        "S10"
+      ],
       "source_queries": {
         "S29": "“{site}” {project_title} 实验室 立项 技改 试点"
       },
@@ -1320,20 +1323,41 @@
         "当前建设阶段、试点期限、变更和取消记录",
         "专项资金归口及出资用途"
       ],
-      "misjudgments": ["研发规划或产线扩产仅作线索", "已上线设备需另找独立改造依据"],
-      "judgment_keys": ["WIL-TASK", "WIL-TIMELINE", "WIL-FORMAL", "WIL-CANCELLED", "PUR-PROJECT-FUND"],
-      "stages": ["planning", "executing", "gap_check"],
+      "misjudgments": [
+        "研发规划或产线扩产仅作线索",
+        "已上线设备需另找独立改造依据"
+      ],
+      "judgment_keys": [
+        "WIL-TASK",
+        "WIL-TIMELINE",
+        "WIL-FORMAL",
+        "WIL-CANCELLED",
+        "PUR-PROJECT-FUND"
+      ],
+      "stages": [
+        "planning",
+        "executing",
+        "gap_check"
+      ],
       "priority": 3,
       "max_results": 8,
       "target_gap": "核同一执行单元已立项或已启动的实验室建设、改造与试点范围。",
-      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
-      "requires_fields": ["opportunity.execution_unit"]
+      "stop_conditions": [
+        "结论已可复核",
+        "触及访问或预算限制"
+      ],
+      "requires_fields": [
+        "opportunity.execution_unit"
+      ]
     },
     {
       "card_id": "Q28",
       "task": "实验与质控的实际运行基线",
       "track": "both",
-      "source_ids": ["S40", "S29"],
+      "source_ids": [
+        "S40",
+        "S29"
+      ],
       "source_queries": {
         "S40": "“{site}” 样品积压 仪器排队 运行记录"
       },
@@ -1347,20 +1371,45 @@
         "检测和复测批数、样品积压、放行等待或延期影响",
         "观测区间、样品计数口径和原件出处"
       ],
-      "misjudgments": ["预约或服务时限只表明制度", "同一样品重复读数不能当独立批次"],
-      "judgment_keys": ["PAIN-PARTIAL-METRIC", "PAIN-BOTTLENECK", "PAIN-BASELINE", "PAIN-TS-PREP", "PAIN-TS-HANDOVER", "PAIN-TS-START", "PAIN-TS-MEASURE", "PAIN-TS-SIGNOFF", "DIR-IN-PERIOD-BATCH"],
-      "stages": ["planning", "executing", "gap_check"],
+      "misjudgments": [
+        "预约或服务时限只表明制度",
+        "同一样品重复读数不能当独立批次"
+      ],
+      "judgment_keys": [
+        "PAIN-PARTIAL-METRIC",
+        "PAIN-BOTTLENECK",
+        "PAIN-BASELINE",
+        "PAIN-TS-PREP",
+        "PAIN-TS-HANDOVER",
+        "PAIN-TS-START",
+        "PAIN-TS-MEASURE",
+        "PAIN-TS-SIGNOFF",
+        "DIR-IN-PERIOD-BATCH"
+      ],
+      "stages": [
+        "planning",
+        "executing",
+        "gap_check"
+      ],
       "priority": 4,
       "max_results": 8,
       "target_gap": "查实受阻工序和同类样品的运行基线，为一期试点确定优先目标。",
-      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
-      "requires_fields": ["opportunity.execution_unit"]
+      "stop_conditions": [
+        "结论已可复核",
+        "触及访问或预算限制"
+      ],
+      "requires_fields": [
+        "opportunity.execution_unit"
+      ]
     },
     {
       "card_id": "Q29",
       "task": "在用设备与客户侧对接条件",
       "track": "both",
-      "source_ids": ["S40", "S29"],
+      "source_ids": [
+        "S40",
+        "S29"
+      ],
       "source_queries": {
         "S40": "“{site}” {instrument} 仪器使用 数据导出 LIMS"
       },
@@ -1374,20 +1423,43 @@
         "客户侧导出权限、部署方式、数据留存和安全责任",
         "相应使用、联调或运行原件"
       ],
-      "misjudgments": ["招标规格只证明拟供能力", "通用标准和同品牌产品资料只作参考"],
-      "judgment_keys": ["AUT-IN-USE", "INT-CUSTOMER-EVIDENCE", "INT-L1-RESULT", "INT-L2-STATUS", "INT-L4-PHYSICAL", "COM-REVIEWABLE", "COM-CONTROLS"],
-      "stages": ["planning", "executing", "gap_check"],
+      "misjudgments": [
+        "招标规格只证明拟供能力",
+        "通用标准和同品牌产品资料只作参考"
+      ],
+      "judgment_keys": [
+        "AUT-IN-USE",
+        "INT-CUSTOMER-EVIDENCE",
+        "INT-L1-RESULT",
+        "INT-L2-STATUS",
+        "INT-L4-PHYSICAL",
+        "COM-REVIEWABLE",
+        "COM-CONTROLS"
+      ],
+      "stages": [
+        "planning",
+        "executing",
+        "gap_check"
+      ],
       "priority": 4,
       "max_results": 8,
       "target_gap": "用客户的在用版本和现场权限证据核试点对接范围。",
-      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
-      "requires_fields": ["opportunity.execution_unit"]
+      "stop_conditions": [
+        "结论已可复核",
+        "触及访问或预算限制"
+      ],
+      "requires_fields": [
+        "opportunity.execution_unit"
+      ]
     },
     {
       "card_id": "Q30",
       "task": "实验室使用与试点决策职责",
       "track": "both",
-      "source_ids": ["S29", "S10"],
+      "source_ids": [
+        "S29",
+        "S10"
+      ],
       "source_queries": {
         "S29": "“{site}” {project_title} 实验室 实施单位 使用部门 预算责任"
       },
@@ -1401,14 +1473,32 @@
         "信息和安全评审部门及其对试点的审批边界",
         "上述角色与同一项目或标包的关系"
       ],
-      "misjudgments": ["机构层级、人员头衔和一般联系方式只能定位线索", "已分配职责需回到同项目原件"],
-      "judgment_keys": ["DIR-IDENTITY", "WIL-TASK", "PUR-UNIT-FUND", "PUR-AMOUNT-OWNER", "COM-REVIEWABLE"],
-      "stages": ["planning", "executing", "gap_check"],
+      "misjudgments": [
+        "机构层级、人员头衔和一般联系方式只能定位线索",
+        "已分配职责需回到同项目原件"
+      ],
+      "judgment_keys": [
+        "DIR-IDENTITY",
+        "WIL-TASK",
+        "PUR-UNIT-FUND",
+        "PUR-AMOUNT-OWNER",
+        "COM-REVIEWABLE"
+      ],
+      "stages": [
+        "planning",
+        "executing",
+        "gap_check"
+      ],
       "priority": 4,
       "max_results": 8,
       "target_gap": "核实实验室谁使用、谁负责试点投入、谁评审和批准。",
-      "stop_conditions": ["结论已可复核", "触及访问或预算限制"],
-      "requires_fields": ["opportunity.execution_unit"]
+      "stop_conditions": [
+        "结论已可复核",
+        "触及访问或预算限制"
+      ],
+      "requires_fields": [
+        "opportunity.execution_unit"
+      ]
     }
   ]
 }

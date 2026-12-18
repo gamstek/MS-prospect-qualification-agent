@@ -156,11 +156,17 @@ class GuangdongPublicTradingConnector(BaseConnector):
 
     def supports_search(self, request: SearchRequest) -> bool:
         title, reference = _search_target(request)
-        scope = "".join(str(value or "") for value in (
+        scope = " ".join(str(value or "") for value in (
             request.entity.get("canonical_name"), request.opportunity.get("buyer"),
-            request.opportunity.get("execution_unit")))
+            request.opportunity.get("execution_unit"), request.opportunity.get("site"), title,
+        ))
+        gd_match = bool(re.search(
+            r"广东|广州|深圳|珠海|汕头|佛山|韶关|湛江|肇庆|江门|茂名|惠州|梅州|汕尾|河源|阳江|清远|东莞|中山|潮州|揭阳|云浮|粤",
+            scope,
+        ))
         return request.track == "industry" and request.card_id in {"Q14", "Q15"} and bool(
-            title or _TRADE_REF.fullmatch(reference) or re.search(r"广东|广州|深圳|韶关", scope))
+            _TRADE_REF.fullmatch(reference) or request.filters.get("trade_site_code") or gd_match
+        )
 
     def _result(self, status: ObsStatus, request, *, tool=None, error=None, items=(), documents=(), count=1):
         source_id = request.source_id if tool else (request.sources or self.source_ids)[0]

@@ -336,8 +336,21 @@ class ProcurementPublisherConnector(BaseConnector):
         }
 
     def supports_search(self, request: SearchRequest) -> bool:
-        return (request.card_id == "Q15" or
-                (request.card_id == "Q14" and request.track == "industry")) and bool(_target_names(request))
+        if not ((request.card_id == "Q15"
+                 or (request.card_id == "Q14" and request.track == "industry"))
+                and bool(_target_names(request))):
+            return False
+        if request.sources == ("S34",):
+            return True
+        scope = " ".join(str(value or "") for value in (
+            request.entity.get("canonical_name"), request.opportunity.get("buyer"),
+            request.opportunity.get("execution_unit"), request.opportunity.get("site"),
+            request.query, request.filters.get("procurement_notice_title"),
+        ))
+        return bool(re.search(
+            r"广东|广州|深圳|珠海|汕头|佛山|韶关|湛江|肇庆|江门|茂名|惠州|梅州|汕尾|河源|阳江|清远|东莞|中山|潮州|揭阳|云浮|粤",
+            scope,
+        ))
 
     def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
         guard = self.offline_guard(request, ctx)

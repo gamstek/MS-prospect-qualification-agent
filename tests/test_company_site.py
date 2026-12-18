@@ -81,6 +81,45 @@ class CompanySiteTests(unittest.TestCase):
         self.assertEqual([item.url for item in result.items], ["https://b.example/public/11"])
         self.assertIn("?q=", self.calls[0].url)
 
+    def test_unregistered_company_falls_back_to_generic_web_discovery(self):
+        class FakeProvider:
+            def __init__(self):
+                self.queries = []
+
+            def is_configured(self):
+                return True
+
+            def search(self, query, count=10):
+                self.queries.append((query, count))
+                hit = SimpleNamespace(
+                    title="星海新材研发中心中试线进展",
+                    url="https://www.xinghai-materials.example/news/101",
+                    site_name="星海新材官网",
+                    published_at="2026-06-01",
+                    snippet="新建材料表征实验平台",
+                )
+                return SimpleNamespace(status=ObsStatus.OK, hits=[hit], error=None)
+
+        from mca_harness.domain import ObsStatus
+        provider = FakeProvider()
+        connector = CompanySiteConnector(
+            sources={"S36": SimpleNamespace(supports={"companies": []})},
+            provider=provider,
+        )
+        req = SearchRequest(
+            "星海新材", track="industry", card_id="Q08", sources=("S36",),
+            entity={"canonical_name": "星海新材股份有限公司"},
+            opportunity={"execution_unit": "江苏研发基地"},
+        )
+        self.assertTrue(connector.supports_search(req))
+        result = connector.search(req, ConnectorContext())
+        self.assertIs(result.status, ObsStatus.OK)
+        self.assertEqual(result.request_count, 1)
+        self.assertEqual(len(result.items), 1)
+        self.assertEqual(result.items[0].url, "https://www.xinghai-materials.example/news/101")
+        self.assertEqual(result.items[0].identifiers["discovery_route"], "company_site_web_discovery")
+        self.assertIn("星海新材股份有限公司", provider.queries[0][0])
+
 
 if __name__ == "__main__":
     unittest.main()
