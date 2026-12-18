@@ -30,6 +30,7 @@ from ..tools.connectors.open_paper_methods import (
     scholarly_title_key,
 )
 from ..tools.connectors.publisher_papers import publisher_route
+from .academic_relations import academic_relation_routes
 
 ARCHIVE_KIND = "paper_archive_title"
 
@@ -139,6 +140,7 @@ def archive_followups(
     indexed = {
         item.item_id: item for _, item in hits if indexed_paper_author_matches(item, entity)
     }
+    ordinary_archive_offered = False
     for obs in reversed(history):
         task = publishers.get(obs.task_id)
         if (
@@ -215,6 +217,7 @@ def archive_followups(
             continue
         resolved.add(doi)
         attempted_titles.add(key)
+        ordinary_archive_offered = True
         provenance = {
             "kind": ARCHIVE_KIND,
             "origin_document_id": origin,
@@ -318,6 +321,45 @@ def archive_followups(
             {"filters": {"paper_title": title}},
         )
         return
+
+    if ordinary_archive_offered or any(
+        (task.params.get("evidence_followup") or {}).get("byline_basis") == "collaboration_lead"
+        for task in owned.values() if task.tool == "search_papers" and task.sources == ("S39",)
+    ):
+        return
+    for route in academic_relation_routes(
+        run, opportunity, entity, config, tasks, observations,
+        excluded_dois=frozenset(resolved | attempted | matched_dois),
+        excluded_titles=frozenset(attempted_titles),
+    ):
+        item = route.item
+        relation = route.relationship
+        title = util.norm_text(item.title)
+        yield (
+            "Q02",
+            "S39",
+            "沿合作论文线索回查同 DOI 的原文，核对署名、单位和实验执行方",
+            title,
+            {
+                "kind": ARCHIVE_KIND,
+                "origin_document_id": item.item_id,
+                "origin_item_id": item.item_id,
+                "origin_task_id": route.task_id,
+                "origin_observation_id": route.observation_id,
+                "identifier": normal_doi(item.identifiers.get("doi")),
+                "byline_basis": relation.state,
+                "relationship_basis": relation.basis,
+                "relationship_anchor_doi": relation.anchor_doi,
+                "relationship_anchor_item_id": relation.anchor_item_id,
+                "relationship_anchor_observation_id": relation.anchor_observation_id,
+                "relationship_shared_ids": relation.shared_ids,
+                "target_byline_position": relation.target_byline_position,
+                "anchor_byline_position": relation.anchor_byline_position,
+                "year": item.publish_date[:4],
+                "target_dimensions": ("direction", "integration"),
+            },
+            {"filters": {"paper_title": title}},
+        )
 
 
 def archive_read_rejection(

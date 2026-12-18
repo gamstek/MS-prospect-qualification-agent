@@ -131,8 +131,8 @@ class IndustryWorkflowTests(unittest.TestCase):
             documents={report.document_id: report},
             texts={report.document_id: f"{issuer} 2025年年度报告\n{with_system}"},
         ))
-        self.assertTrue(verdict.accepted)
-        self.assertEqual(verdict.claim.validated_anchor, 1)
+        self.assertTrue(verdict.needs_review)
+        self.assertIsNone(verdict.claim.validated_anchor)
 
     def test_intent_advances_without_material_task_before_formal_need(self) -> None:
         for claims, statuses, gap_code in (

@@ -30,8 +30,10 @@ from ..domain import (
 from ..errors import StoreError
 from ..evidence.verifier import window_months_for
 from ..tools.connectors.procurement import labelled_lot_refs
+from .lead_review import SavedLead, saved_leads
 from .q_coverage import coverage_blocker, coverage_cards
 from .reading_passages import document_passages, index_passages
+from .verification_recovery import recovery_plan
 
 # These cues rank originals only. They do not establish a fact or a score.
 _REVIEW_CUES = {
@@ -207,6 +209,7 @@ class QReview:
     document_ids: tuple[str, ...]
     role: RoleReviewBasis | None = None
     cue_offsets: Mapping[str, tuple[int, ...]] = field(default_factory=dict)
+    lead: SavedLead | None = None
 
 
 def _role_review(
@@ -333,6 +336,7 @@ def plan_q_review(
     *,
     cutoff: str,
     document_limit: int,
+    passage_limit: int | None = None,
 ) -> QReview | None:
     """Prefer the missing dimensions for which the opportunity already has relevant text."""
     missing = {
@@ -459,6 +463,48 @@ def plan_q_review(
         if role_review:
             return role_review
 
+    lead_candidates: dict[str, list[SavedLead]] = defaultdict(list)
+    for doc_id, body in reviewed_texts.items():
+        document = documents[doc_id]
+        if (
+            document.source_id not in config.sources
+            or not config.policy.domain_allowed(document.url)
+            or _BACKGROUND.search(document.title)
+            or not _matches_project(opportunity, document, body, cutoff)
+            or (not opportunity.project_ref and util.procurement_project_refs(body))
+            or (not opportunity.lot_ref and labelled_lot_refs(body))
+        ):
+            continue
+        leads = tuple(saved_leads(document, body, entity, opportunity, missing))
+        if not leads:
+            continue
+        spans = document_passages(
+            doc_id, body, document.identifiers or {}, passage_limit or len(body)
+        )
+        for lead in leads:
+            old_cue = _REVIEW_CUES.get(lead.dimension) or _SCOPED_CUES.get(lead.dimension)
+            if (old_cue and old_cue.search(lead.excerpt)) or _BACKGROUND.search(lead.excerpt):
+                continue
+            if not any(
+                span.start <= lead.start < lead.end <= span.end
+                and not _BACKGROUND.search(span.section)
+                for span in spans
+            ):
+                continue
+            lead_candidates[doc_id].append(lead)
+
+    repairs = recovery_plan(config, opportunity, score, claims)
+
+    def actionable(doc_id: str, allowed: tuple[str, ...]) -> bool:
+        for key in allowed:
+            dimension = Dimension(keys[key].dimension)
+            repair = repairs.get(dimension)
+            if not repair or repair.document_id != doc_id:
+                continue
+            if key in repair.keys or repair.action in {"quote", "classify"}:
+                return True
+        return False
+
     options = []
     for order, card in enumerate(coverage_cards(config, opportunity.track)):
         if coverage_blocker(card, entity, opportunity, config, claims=claims):
@@ -470,6 +516,30 @@ def plan_q_review(
         )
         if not card_keys or card_keys == ("DIR-MENTION",):
             continue
+        for doc_id, leads in lead_candidates.items():
+            document = documents[doc_id]
+            if document.source_id not in card.source_ids:
+                continue
+            for lead in leads:
+                available_keys = tuple(
+                    key for key in card_keys
+                    if key in lead.judgment_keys
+                    and keys[key].dimension == lead.dimension.value
+                    and key not in examined[version(doc_id)]
+                    and _within_window(config, keys[key], document, as_of)
+                )
+                if not available_keys:
+                    continue
+                reach = config.rubric.weight(opportunity.track.value, lead.dimension.value) * (
+                    4 - min(keys[key].base_anchor for key in available_keys)
+                )
+                options.append(
+                    (
+                        (True, signals[doc_id][1], actionable(doc_id, available_keys),
+                         True, reach, True, -card.priority, -order),
+                        QReview(card, available_keys, (doc_id,), lead=lead),
+                    )
+                )
         dimensions = {key: Dimension(keys[key].dimension) for key in card_keys}
         ranked = []
         for doc_id, (hits, linked) in signals.items():
@@ -494,6 +564,7 @@ def plan_q_review(
             strength = (
                 bool(relevance),
                 linked,
+                actionable(doc_id, unread),
                 relevance,
                 source_matches,
                 document.access_level is not AccessLevel.ABSTRACT,
@@ -541,6 +612,8 @@ def plan_q_review(
                 (
                     bool(found_dimensions),
                     signals[first][1],
+                    actionable(first, selected_keys),
+                    False,
                     reach,
                     bool(scoped_keys and documents[first].source_id in card.source_ids),
                     -card.priority,
@@ -550,6 +623,24 @@ def plan_q_review(
             )
         )
     return max(options, key=lambda option: option[0])[1] if options else None
+
+
+def rejection_passages(
+    document: DocumentVersion, text: str, claim: Claim, *, limit: int = 1200,
+) -> tuple[str, ...]:
+    """Pin one passage containing the uniquely located original sentence."""
+    quote = claim.quote
+    if (document.access_level not in {AccessLevel.FULL_TEXT, AccessLevel.ARTICLE_TEXT}
+            or not quote or claim.additional_citations):
+        return ()
+    start = text.find(quote)
+    if start < 0 or text.find(quote, start + 1) >= 0:
+        return ()
+    return tuple(
+        span.passage_id
+        for span in document_passages(document.document_id, text, document.identifiers or {}, limit)
+        if span.start <= start and start + len(quote) <= span.end
+    )[:1]
 
 
 def q_review_passages(
@@ -591,6 +682,12 @@ def q_review_passages(
     preferred = []
     for doc_id, document in documents.items():
         text = texts.get(doc_id, "")
+        if focus.lead and doc_id in focus.document_ids:
+            return tuple(
+                span.passage_id
+                for span in document_passages(doc_id, text, document.identifiers or {}, limit)
+                if span.start <= focus.lead.start < focus.lead.end <= span.end
+            )
         if (
             doc_id not in focus.document_ids
             or len(text) <= limit

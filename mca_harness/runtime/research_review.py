@@ -7,6 +7,7 @@ from typing import Mapping, Sequence
 
 from .. import util
 from ..domain import AccessLevel, Claim, ClaimStatus, DocumentVersion, Gap, ObsStatus, QueryTask, Support, ToolObservation
+from .retrieval_routes import OUTCOMES
 
 
 _NEXT_EVIDENCE = {
@@ -83,7 +84,12 @@ def research_review(gaps: Sequence[Gap], claims: Sequence[Claim], documents: Map
                                 "target": util.public_event_text(raw_query, 100),
                                 "stop_reason": observation.stop_reason or "",
                                 "next_evidence": _NEXT_EVIDENCE[state],
-                                "claim_ids": [claim.claim_id for claim in scoped[:2]]})
+                                "claim_ids": [claim.claim_id for claim in scoped[:2]],
+                                **({"route_outcomes": [
+                                    {"source": row["source"], "state": row["state"],
+                                        "sent": row["sent"]}
+                                    for row in observation.actual_params[OUTCOMES][:4]
+                                ]} if observation.actual_params.get(OUTCOMES) else {})})
                 if len(history) >= 2:
                     break
             if len(history) >= 2:
