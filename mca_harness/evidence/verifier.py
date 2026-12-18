@@ -56,6 +56,9 @@ from ..domain import (
     opportunity_unit_matches,
 )
 from ..errors import VerificationError
+from ..runtime.semantic_claims import (
+    WORKFLOW_EQUIVALENCE_KINDS, SemanticClaimProposal, workflow_equivalence_kind,
+)
 from ..store import Store
 from ..tools.academic_funding import (
     INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records,
@@ -65,8 +68,14 @@ from ..tools.annual_project_rows import construction_budget_rows
 from ..tools.procurement_attachments import attachment_role
 from ..tools.connectors.regional_projects import NAMED_ALLOCATION, REGIONAL_TOTAL, project_mentioned
 from . import independence
+from .automation_scope import (
+    AUTOMATION_CONTEXT_REASON, PRODUCTION_REASON, PUBLIC_TRAINING_REASON, automation_clauses,
+    industrial_automation_context, laboratory_automation, manual_experiment_without_digital_records,
+    public_instrument_training, training_clause,
+)
 from .financial_tables import (
     ISSUER_RD_EXPENSE_WEAK_REASON, annual_revenue_cells, cited_annual_issuer_rd_expense, cited_annual_revenue,
+    is_issuer_rd_expense_disclosure,
 )
 from .lab_capacity import PAIN_PRODUCTION_CAPACITY, lab_capacity_evidence
 from .procurement import academic_procurement_role
@@ -78,6 +87,12 @@ WINDOW_EVENT_FACT_CLASS = "willingness.procurement_event"
 UNDATED_EVIDENCE = "N_UNDATED_EVIDENCE"
 BODY_DATE_REASON = "N_BODY_DATE:"
 PERSONAL_DIRECTION_REASON = "N_PERSONAL_DIRECTION:"
+# E may request an independent review only on this explicit gap reason.
+# RC.R_REVIEW_REQUIRED and RC.R_ANCHOR_UNSUPPORTED alone never authorize it.
+WORKFLOW_EQUIVALENCE_REVIEWABLE = "WORKFLOW_EQUIVALENCE_REVIEWABLE"
+WORKFLOW_EQUIVALENCE_SUPPORTED = "WORKFLOW_EQUIVALENCE_SUPPORTED"
+AXIS_SEMANTIC_REVIEWED = "AXIS_SEMANTIC_REVIEWED"
+_INTERFACE_WORDING = "已完成接口对接或联调需要原文明确记载完成情况"
 #: fact classes allowed to carry ``claim_scope == "group"`` with support
 GROUP_SCOPE_FACT_CLASSES = frozenset({"purchase.group_revenue", "direction.identity"})
 
@@ -778,6 +793,9 @@ def _experiment_grounding_issue(quote: str, review: ExperimentReview | None, *, 
     return ""
 
 
+_PAPER_PAIN_WORDING = "本档需要实际工序的负担或周转依据；精度、误差和分辨率等属于实验性能。"
+
+
 def _anchor_grounding_issue(doc: Any, dimension: Dimension, level: int,
                             quote: str, fact: str, *, evidenced_resources: bool = False,
                             project_progress: bool = False) -> str:
@@ -796,15 +814,15 @@ def _anchor_grounding_issue(doc: Any, dimension: Dimension, level: int,
     if (measured_pain and is_paper and _COMPUTATIONAL_EVIDENCE.search(quote)
             and not _OBSERVED_PAIN.search(observed)):
         return "引文仅定位到计算或模拟，缺少实物实验或实测记录"
-    if (measured_pain and is_paper
-            and not (_OBSERVED_PAIN.search(observed) or _OPERATIONAL_WORKLOAD.search(observed))):
-        return "本档需要实际工序的负担或周转依据；精度、误差和分辨率等属于实验性能。"
     if measured_pain and _SCHEDULING_RULE.search(quote) and not _OBSERVED_PAIN.search(observed):
         return "引文只给出预约或送样规则，缺少实际等待或积压记录"
+    if (measured_pain and is_paper
+            and not (_OBSERVED_PAIN.search(observed) or _OPERATIONAL_WORKLOAD.search(observed))):
+        return _PAPER_PAIN_WORDING
     if dimension is Dimension.INTEGRATION and _REALIZED_INTEGRATION.search(asserted):
         if not any(_REALIZED_INTEGRATION.search(clause) and not _PLANNED_INTEGRATION.search(clause)
                    for clause in re.split(r"[。；;!?！？\n]|(?<=\w)\.(?=\s)", observed)):
-            return "已完成接口对接或联调需要原文明确记载完成情况"
+            return _INTERFACE_WORDING
     if dimension is Dimension.PURCHASING_POWER and any(
             _SHAREHOLDER_DISTRIBUTION.search(value) and not _PROJECT_FUNDING.search(value)
             for value in (quote, " ".join(fact.split()))):
@@ -914,6 +932,43 @@ def _passage_detail_issue(fact: str, passages: Sequence[str], text: str) -> str:
 
 def _yuan(match: re.Match) -> Decimal:
     return Decimal(match["number"].replace(",", "")) * _YUAN_SCALE[match["scale"] or ""]
+
+
+_EQUIPMENT_FEE = re.compile(r"(?:仪器|设备)购置(?:经)?费")
+_UNCOMMITTED_FEE = re.compile(
+    r"未|无|不予|尚待|拟|计划|申请中|预计|估算|取消|撤销|报价|限价|上限|建议|若|假设|"
+    r"招标代理|供应商|集团合计|全校|各课题组|其他课题组|另一个|其他单位|协助|代为|转拨"
+)
+
+
+def _equipment_fee_issue(ctx: VerifyContext, proposal: ClaimProposal) -> str:
+    """Check an awarded equipment allocation without inferring a procurement window."""
+    quote = util.norm_text(proposal.quote)
+    if _UNCOMMITTED_FEE.search(quote):
+        return "购置费仍有条件、否定或合计口径，需同一执行方的正式核定记录。"
+    if ctx.opportunity.track == Track.ACADEMIC:
+        names = (ctx.entity.canonical_name, *ctx.entity.aliases) if ctx.entity else ()
+    else:
+        names = (ctx.opportunity.site,) if ctx.opportunity.site else (
+            ctx.opportunity.execution_unit, *ctx.opportunity.unit_aliases
+        )
+    for part in re.split(r"[。；;！？，,\n](?!\d)", quote):
+        fee = _EQUIPMENT_FEE.search(part)
+        if not fee or not re.search(r"获批|批复|核定|下达|拨付|获拨|已落实|已安排", part):
+            continue
+        if not any(_yuan(match) > 0 for match in _YUAN_AMOUNT.finditer(part)):
+            continue
+        owner = part[:fee.start()]
+        if not util.contains_any(owner, tuple(n for n in names if n)):
+            continue
+        if owner.count("课题组") > 1 or "子公司" in owner:
+            continue
+        if ctx.opportunity.project_ref and not util.citations_match_project_ref(
+            (part,), ctx.opportunity.project_ref
+        ):
+            continue
+        return ""
+    return "购置费需在同一原句中核对执行方、核定动作和正金额。"
 
 
 def _quote_detail_issue(doc: Any, dimension: Dimension, fact: str, passages: Sequence[str], text: str) -> str:
@@ -1186,17 +1241,116 @@ _PAPER_MANUAL_LOAD = re.compile(
     re.IGNORECASE,
 )
 _PAPER_WEAK_WORKFLOW = re.compile(r"论文|文中|本文|该研究|本研究|合作研究|该工作")
-_INDUSTRIAL_AUTOMATION_SIGNAL = re.compile(
-    r"自动(?:化|控制|进样|配料|采集|检测|测量|取样|制样|传输|分拣|放行)|"
-    r"数字化|闭环控制|机器视觉|工业机器人|电子(?:记录|签核|台账|工单|追溯)|"
-    r"(?<![a-z0-9])(?:PLC|DCS|SCADA|MES|LIMS|ELN)(?![a-z0-9])|"
-    r"\b(?:automation|automated|robotics|closed[- ]loop control)\b",
+
+_WORKFLOW_LAB = re.compile(
+    r"实验|试验|检测|测试|样品|试样|制样|表征|"
+    r"\b(?:lab(?:oratory)?|samples?|specimens?|measurements?|assays?|experiments?)\b",
     re.IGNORECASE,
 )
+_WORKFLOW_UNSAFE_CONTEXT = re.compile(
+    r"未|不再|无需|并无|并不|没有|不需要|不必|不曾|不进行|无须|无(?:需|法|等待|积压)|"
+    r"计划|拟|预计|预期|将于|将采用|将使用|将由|可用于|可以|有望|若|待启用|待部署|建议|"
+    r"委托|受托|外协|代为|外包|第三方|其他团队|别组|他人|供应商|设备清单|"
+    r"质量(?:管理|保证|控制)?体系|尚待|一旦|假设|如果|前提是|应当|有待|仅供演示|"
+    r"产线|生产线|量产|车间|产能|产销|产量|生产(?:过程|数据|控制|记录|工序)|"
+    r"\b(?:not|never|no|planned|expected|will|would|could|should|may|proposed|"
+    r"outsourced|external|third.party|vendor|inventory|manufacturing|production)\b",
+    re.IGNORECASE,
+)
+_WORKFLOW_UNIT = (
+    r"万亿元|亿元|万元|千元|小时|分钟|毫秒|工作日|日历日|千克|公斤|毫克|微克|纳克|"
+    r"公里|千米|厘米|毫米|微米|纳米|毫升|微升|摄氏度|百分点|"
+    r"年|月|日|天|周|秒|批|次|件|台|个|元|吨|米|升|克|倍"
+)
+_WORKFLOW_QUANTITY = re.compile(
+    r"(?<!\d)20\d{2}[-/]\d{1,2}[-/]\d{1,2}(?!\d)|"
+    rf"[+−±-]?\d+(?:[.,/-]\d+)*\s*(?:[a-zμ°%]+|{_WORKFLOW_UNIT})|"
+    rf"[零〇一二三四五六七八九十百千万亿两]+(?:{_WORKFLOW_UNIT})|"
+    r"百分之[零〇一二三四五六七八九十百千万亿两点]+|(?P<unbound>\d+)", re.IGNORECASE,
+)
+_WORKFLOW_DATE = re.compile(r"(?<!\d)(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})(?:日)?")
+
+
+def _workflow_equivalence(
+    ctx: VerifyContext, doc: DocumentVersion, proposal: ClaimProposal, text: str,
+) -> tuple[bool, bool]:
+    """Return eligibility and receipt match for the fixed-wording exceptions only."""
+    if not isinstance(proposal, SemanticClaimProposal) or not workflow_equivalence_kind(
+        proposal, text,
+    ):
+        return False, False
+    quote, fact = proposal.quote, proposal.fact
+    key = proposal.judgment_key
+    assessment = proposal.assessment
+    cutoff = _cutoff(ctx)
+    event_date = util.parse_date(doc.event_date)
+    if (ctx.entity is None or assessment is None
+            or _access(doc) not in {"full_text", "article_text"}
+            or proposal.claim_scope != "unit" or ctx.entity.identity_status == "ambiguous"
+            or _WORKFLOW_UNSAFE_CONTEXT.search(quote) or _WORKFLOW_UNSAFE_CONTEXT.search(fact)
+            or not _WORKFLOW_LAB.search(quote) or training_clause(quote)
+            or _COMPUTATIONAL_EVIDENCE.search(quote) or _OTHER_STUDY_EXPERIMENT.search(quote)
+            or _EXPERIMENT_NOT_OBSERVED.search(quote) or _NONPHYSICAL_EXPERIMENT.search(quote)
+            or _PAPER_PLANNED_OPERATION.search(quote)
+            or _FACILITY_INVENTORY.search(quote) or _SCHEDULING_RULE.search(quote)
+            or _PLANNED_EQUIPMENT.search(quote) or _UNREPORTED_OBSERVATION.search(quote)
+            or not util.parse_date(doc.publish_date)
+            or event_date is not None and event_date > cutoff
+            or doc.doc_type is DocType.ANNUAL_REPORT and key != "AUT-MENTION"):
+        return False, False
+    for year, month, day in _WORKFLOW_DATE.findall(quote):
+        observed = util.parse_date(f"{year}-{int(month):02d}-{int(day):02d}")
+        if observed is None or observed > cutoff:
+            return False, False
+
+    def quantities(value: str) -> tuple[str, ...] | None:
+        matches = tuple(_WORKFLOW_QUANTITY.finditer(util.nfkc(value)))
+        if any(match["unbound"] for match in matches):
+            return None
+        return tuple(util.norm_for_match(match[0]).casefold() for match in matches)
+
+    quoted_quantities = quantities(quote)
+    if quoted_quantities is None or quantities(fact) != quoted_quantities:
+        return False, False
+    opportunity = ctx.opportunity
+    if opportunity.opportunity_type == "procurement_lot" and (
+        not opportunity.lot_ref or util.norm_for_match(opportunity.lot_ref)
+        not in util.norm_for_match(quote)
+    ):
+        return False, False
+    if opportunity.project_ref and not util.citations_match_project_ref(
+        (quote,), opportunity.project_ref,
+    ):
+        return False, False
+    if doc.doc_type is DocType.PAPER and key in {"AUT-MENTION", "PAIN-RULE-ONLY"}:
+        if (assessment.attribution != "attributed_study" or not _PAPER_WEAK_WORKFLOW.search(fact)
+                or _PAPER_ROLE_ASSERTION.search(fact)
+                or not _paper_study_linked(ctx, doc, proposal)):
+            return False, False
+    else:
+        if opportunity.track is Track.ACADEMIC:
+            names = (ctx.entity.canonical_name, *ctx.entity.aliases, ctx.entity.group_name)
+            names = tuple(name for name in names if name != ctx.entity.primary_unit)
+        else:
+            units = (opportunity.execution_unit, *opportunity.unit_aliases)
+            names = (*units, *(f"{unit}的{lab}" for unit in units if unit
+                               for lab in ("实验室", "检测中心", "测试中心")))
+        subject = assessment.subject
+        if (assessment.attribution != "explicit" or assessment.subject_citation != 1
+                or not subject or subject not in names or not quote.startswith(subject)
+                or not fact.startswith(subject)):
+            return False, False
+    scope = (ctx.run_id, opportunity.opportunity_id, ctx.entity.entity_id)
+    reviewed = any(
+        isinstance(review, SemanticClaimProposal) and review == proposal
+        and review.workflow_review_scope == scope for review in ctx.scoring_reviews
+    )
+    return True, reviewed
 
 
 def _paper_workflow_signal(
     ctx: VerifyContext, doc: DocumentVersion, proposal: ClaimProposal, passages: Sequence[str],
+    *, equivalent: bool = False,
 ) -> str:
     """Allow weak study-level workflow evidence, without assigning site or equipment ownership."""
     key = proposal.judgment_key
@@ -1230,7 +1384,7 @@ def _paper_workflow_signal(
                              and any(_PAPER_DIGITAL_PROCESS.search(clause) for clause in actual))
         else:
             reviewed_step = any(_OPERATIONAL_WORKLOAD.search(clause) for clause in actual)
-    if not (recorded_step or reviewed_step):
+    if not (recorded_step or reviewed_step or (equivalent and actual)):
         return ""
     if not _paper_study_linked(ctx, doc, proposal):
         return ""
@@ -1740,8 +1894,15 @@ def verify_claim(
     # -- step 2: subject / unit / scope ------------------------------------ #
     academic_paper = (isinstance(doc, DocumentVersion) and doc.doc_type is DocType.PAPER
                       and ctx.opportunity.track is Track.ACADEMIC)
+    eligible, workflow_reviewed = _workflow_equivalence(ctx, doc, proposal, text)
+    equivalent = eligible and judgment_key in WORKFLOW_EQUIVALENCE_KINDS
+    workflow_gap = ""
     asserted_paper_role = _PAPER_ROLE_ASSERTION.search(fact)
     paper_workflow = _paper_workflow_signal(ctx, doc, proposal, passages) if academic_paper else ""
+    if academic_paper and equivalent and not paper_workflow:
+        paper_workflow = _paper_workflow_signal(ctx, doc, proposal, passages, equivalent=True)
+        if paper_workflow:
+            workflow_gap = "论文需直接记载实物研究的实际操作步骤或负担。"
     if (academic_paper and dim is Dimension.PAIN and judgment_key == "PAIN-RULE-ONLY"
             and support == Support.SUPPORT.value and not paper_workflow):
         return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
@@ -2037,10 +2198,17 @@ def verify_claim(
         weak_workload = (ctx.opportunity.track is Track.ACADEMIC and judgment_key == "PAIN-RULE-ONLY"
                          and _PAPER_MANUAL_LOAD.search(observed) and _PAPER_BATCH_ACTIVITY.search(observed)
                          and not _SCHEDULING_RULE.search(quote_norm) and not _PAPER_PLANNED_OPERATION.search(quote_norm))
-        if (not (has_observation or weak_workload)
-                or (int(fc.level_hint) >= 4 and not _LAB_MEASURE.search(observed))):
+        if not (has_observation or weak_workload) and equivalent:
+            workflow_gap = "实验室痛点需要同一工序的实际运行观察。"
+        elif (not (has_observation or weak_workload)
+              or (int(fc.level_hint) >= 4 and not _LAB_MEASURE.search(observed))):
             return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED,
                            ("实验室痛点需要实际运行观察，量化判断需实际观测值。",), now, doc)
+
+    if (dim is Dimension.AUTOMATION and support == Support.REBUTTAL.value
+            and not any(manual_experiment_without_digital_records(p) for p in passages)):
+        return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                       ("自动化反证须同时证明同一实验流程全程手工且无电子记录。",), now, doc)
 
     environmental_context_only = False
     if support == Support.SUPPORT.value:
@@ -2055,10 +2223,54 @@ def verify_claim(
             if spec and not lot_requirement:
                 return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED,
                                ("招标、评标和合同的拟供规格只作背景，现场能力须由对应的运行或对接原件证明。",), now, doc)
-        if (dim is Dimension.AUTOMATION and (level >= 3 or _EQUIPMENT_USE_FACT.search(fact))
-                and (not _CURRENT_EQUIPMENT.search(quote_norm) or _PLANNED_EQUIPMENT.search(quote_norm))):
-            return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED,
-                           ("目前在用需要同一设备的使用或运行记录。",), now, doc)
+        if dim is Dimension.AUTOMATION and is_scored_fact and level > 0:
+            if ctx.opportunity.track is Track.ACADEMIC:
+                training_source = public_instrument_training(
+                    f"{_attr(doc, 'title', '')}\n{quote_norm}"
+                )
+                operations = tuple(
+                    clause for passage in passages for clause in automation_clauses(passage)
+                    if not training_clause(clause) and laboratory_automation(clause)
+                )
+                if training_source and not _academic_paper_operation_bound(ctx, operations):
+                    return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                                   (AUTOMATION_CONTEXT_REASON, PUBLIC_TRAINING_REASON), now, doc)
+            elif ctx.opportunity.track is Track.INDUSTRY and not any(
+                laboratory_automation(passage) for passage in passages
+            ):
+                context_reason = next(
+                    filter(None, map(industrial_automation_context, passages)), "",
+                )
+                if equivalent and context_reason != PRODUCTION_REASON:
+                    workflow_gap = "原句需描述实验设备、样品流程或实验记录中的自动操作。"
+                elif context_reason or judgment_key == "AUT-MENTION":
+                    reason = context_reason or (
+                        "自动化弱档需定位实验设备、样品流程或实验记录中的自动操作。"
+                        "工艺和产能描述只能作背景。"
+                    )
+                    return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                                   (AUTOMATION_CONTEXT_REASON, reason), now, doc)
+            if (ctx.opportunity.track is Track.INDUSTRY and level > 1
+                    and doc_type is DocType.ANNUAL_REPORT and ctx.entity is not None
+                    and own_unit_claim):
+                from .issuer_facts import issuer_automation_mention_proposal
+
+                weak = issuer_automation_mention_proposal(doc, text, ctx.entity, ctx.opportunity)
+                if weak:
+                    activation = util.norm_for_match(weak.quote).rstrip("。.!！？")
+                    operations = {
+                        util.norm_for_match(passage).rstrip("。.!！？") for passage in passages
+                        if laboratory_automation(passage)
+                    }
+                    if operations == {activation}:
+                        return verify_claim(weak, ctx, now=now)
+        if dim is Dimension.AUTOMATION and (level >= 3 or _EQUIPMENT_USE_FACT.search(fact)):
+            current_use = _CURRENT_EQUIPMENT.search(quote_norm)
+            if _PLANNED_EQUIPMENT.search(quote_norm) or (not current_use and not equivalent):
+                return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED,
+                               ("目前在用需要同一设备的使用或运行记录。",), now, doc)
+            if not current_use:
+                workflow_gap = "目前在用需要同一设备的使用或运行记录。"
         if (dim is Dimension.PURCHASING_POWER and level > 0 and _GRANT_PROGRAM_RATE.search(quote_norm)):
             return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED,
                            ("资助计划统一标准只作背景，项目经费或专项预算需引用项目对应的核定金额。",), now, doc)
@@ -2096,16 +2308,31 @@ def verify_claim(
             environmental_context_only = not (scoped_environmental_lab_funding(ctx.opportunity, proposal)
                 and any(_LAB_ALLOCATION.search(part) and _FUNDS_COMMITTED.search(part) and _YUAN_AMOUNT.search(part)
                         for part in re.split(r"[。；;\n]", quote_norm)))
-        if (doc_type == DocType.NEWS
+        if (doc_type == DocType.NEWS and judgment_key == "PUR-PROJECT-FUND"
+                and _EQUIPMENT_FEE.search(quote_norm)):
+            issue = _equipment_fee_issue(ctx, proposal)
+            if issue:
+                return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED, (issue,), now, doc)
+        elif (doc_type == DocType.NEWS
                 and fact_class in {"purchase.project_fund_general", "purchase.unit_project_fund"}
                 and not _PROJECT_FUNDING.search(quote_norm)):
-            return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
-                           ("原件引文需说明对应经费、预算或资金投入",), now, doc)
+            if (eligible and judgment_key == "PUR-PROJECT-FUND"
+                    and re.search(r"获拨|核拨|拨付|划拨|获批|下达", quote_norm)
+                    and re.search(r"项目|课题|研发|仪器|设备", quote_norm)
+                    and re.search(r"(?<![\d.])[1-9]\d*(?:\.\d+)?(?:万|亿)?元", quote_norm)
+                    and not re.search(r"申请|申报|报价|限价|成交|合同|营收|分红|补偿", quote_norm)):
+                workflow_gap = "核对已拨付的项目款项、用途和执行单位。"
+            else:
+                return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                               ("原件引文需说明对应经费、预算或资金投入",), now, doc)
         if (site_opportunity and doc_type == DocType.NEWS and dim is Dimension.PAIN
                 and int(fc.level_hint) >= 2 and not _OBSERVED_PAIN.search(quote_norm)
                 and not re.search(r"瓶颈|滞后|等待|排队|积压|复测|返测|耗时|故障|难以满足", quote_norm)):
-            return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
-                           ("产量、降本或环保成果需另有原文证明对应工序的痛点",), now, doc)
+            if equivalent:
+                workflow_gap = "原句需直接证明对应实验工序已发生的痛点。"
+            else:
+                return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                               ("产量、降本或环保成果需另有原文证明对应工序的痛点",), now, doc)
         if (dim in (Dimension.DIRECTION, Dimension.WILLINGNESS, Dimension.PURCHASING_POWER)
                 and is_scored_fact and int(fc.level_hint) > 0
                 and fact_class != WINDOW_EVENT_FACT_CLASS
@@ -2127,7 +2354,10 @@ def verify_claim(
                 and util.norm_for_match(unit) in {
                     util.norm_for_match(str(_attr(entity, name, "") or ""))
                     for name in ("canonical_name", "group_name")})
-        if ((group_report or (site_opportunity and doc_type == DocType.ANNUAL_REPORT and not project_ref))
+        annual_expenditure = (doc_type == DocType.ANNUAL_REPORT and track is Track.INDUSTRY
+                              and any(is_issuer_rd_expense_disclosure(p) for p in passages))
+        if ((group_report or annual_expenditure
+                or (site_opportunity and doc_type == DocType.ANNUAL_REPORT and not project_ref))
                 and dim is Dimension.PURCHASING_POWER and int(fc.level_hint) > 0
                 and not (project_capital or issuer_rd_expense)):
             return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
@@ -2141,7 +2371,16 @@ def verify_claim(
         issue = _anchor_grounding_issue(doc, dim, int(fc.level_hint), quote_norm, fact,
                                         evidenced_resources=research_funding or project_capital or issuer_rd_expense,
                                         project_progress=project_progress)
-        if issue:
+        if issue == _PAPER_PAIN_WORDING and equivalent:
+            workflow_gap = issue
+        elif (issue == _INTERFACE_WORDING and eligible
+              and judgment_key in {"INT-PARTIAL", "INT-CUSTOMER-EVIDENCE"}
+              and re.search(r"已|成功|实际", quote_norm)
+              and re.search(r"回传|写入|同步|推送|接收", quote_norm)
+              and re.search(r"接口|系统|数据库|LIMS|API", quote_norm, re.I)
+              and not _PLANNED_INTEGRATION.search(quote_norm)):
+            workflow_gap = issue
+        elif issue:
             return _reject(proposal, ctx, dim, RC.R_ANCHOR_UNSUPPORTED, (issue,), now, doc)
         if judgment_key == "WIL-PROC-AWARDED":
             markers = ("中标候选人公示", "成交候选人公示", "拟中标", "评标结果公示")
@@ -2204,12 +2443,25 @@ def verify_claim(
     if index_background:
         proposal = replace(proposal, support=Support.BACKGROUND, proposed_anchor=None)
         support = Support.BACKGROUND.value
-    if (judgment_key == "AUT-MENTION" and ctx.opportunity.track is Track.INDUSTRY
-            and support == Support.SUPPORT.value and is_scored_fact
-            and not any(_INDUSTRIAL_AUTOMATION_SIGNAL.search(quote) for quote in passages)):
+    if workflow_gap and not workflow_reviewed and support == Support.SUPPORT.value:
         return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
-                       ("自动化弱档需在引文中定位自动操作、控制或数字化系统。工艺和产能描述只能作背景。",),
-                       now, doc)
+                       (WORKFLOW_EQUIVALENCE_REVIEWABLE, workflow_gap), now, doc)
+    axis_reviewed = False
+    if (is_scored_fact and support == Support.SUPPORT.value
+            and isinstance(proposal, SemanticClaimProposal) and proposal.assessment
+            and proposal.assessment.scoring_axis == dim):
+        if (re.search(r"尚未|未曾|并未|从未|未获|未能|暂停|撤销|已取消", quote_norm)
+                and not re.search(r"尚未|未曾|并未|从未|未获|未能|暂停|撤销|已取消", fact)):
+            return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                           ("AXIS_SEMANTIC_CONFLICT", "改写丢失了原文的否定或中止条件。"), now, doc)
+        bound = (ctx.run_id, ctx.opportunity.opportunity_id, ctx.opportunity.entity_id)
+        axis_reviewed = any(
+            isinstance(review, SemanticClaimProposal) and review == proposal
+            and review.axis_review_scope == bound for review in ctx.scoring_reviews
+        )
+        if not axis_reviewed and util.norm_for_match(fact) != util.norm_for_match(proposal.quote):
+            return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
+                           ("AXIS_SEMANTIC_PENDING",), now, doc)
     if support == Support.BACKGROUND.value:
         validated_anchor: int | None = None
     elif support == Support.REBUTTAL.value:
@@ -2219,6 +2471,10 @@ def verify_claim(
     else:
         validated_anchor = None
     reasons: list[str] = []
+    if workflow_gap and workflow_reviewed and support == Support.SUPPORT.value:
+        reasons.append(WORKFLOW_EQUIVALENCE_SUPPORTED)
+    if axis_reviewed:
+        reasons.append(AXIS_SEMANTIC_REVIEWED)
     if experiment_review is not None and support == Support.SUPPORT.value:
         reasons.append("EXPERIMENT_SEMANTIC_SUPPORTED")
     if proposed_anchor is not None and int(proposed_anchor) != validated_anchor:

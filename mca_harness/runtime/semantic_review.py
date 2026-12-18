@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
+from typing import TYPE_CHECKING, Any
 
 from .. import util
 from ..domain import CitationExcerpt, ClaimProposal, Dimension, DocType, Support
 from ..evidence.verifier import ExperimentReview
 from .async_runtime import ModelBudgetExceeded, RunCancelled
+from .semantic_claims import AXIS_CHECKS, SemanticClaimProposal, workflow_equivalence_kind
 
 if TYPE_CHECKING:
     from .context import ReadingContext
@@ -37,7 +39,19 @@ contradicted、not_stated。给出 judgment_definition 时，supported 表示事
 论文报告做过实验与某位作者亲自执行是两个判断，后者需引文直接支持。可疑或欠缺的按相应 verdict 返回。
 实物任务得到支持时，随 supported 返回 experiment_citation，填写证明实际动作的引文序号 number。
 实物任务得到支持时的 JSON 示例：{"reviews":[{"candidate_id":"C1","verdict":"supported",
-"experiment_citation":1,"reason":"引文明确列明主体和动作"}]}。只输出 JSON。"""
+"experiment_citation":1,"reason":"引文明确列明主体和动作"}]}。
+有 reader_assessment 时独立核对，原阅读的归属、极性和强度只是待检查的提议。
+结合所有引文复查回指和可能的否定、矛盾或阶段限制。逐一核对同人、同单位、同项目、同标包和
+实际时间。若为 background，仅确认该事实在原文中的有限范围，不认定档位。
+只有独立确认时才返回 supported，并附 assessment 对象，写 attribution、polarity、strength
+和 citation_numbers。前三项用 reader_assessment 中的同一套口径，citation_numbers 必须
+列出已核对的全部原有引文序号。回指、冲突或强度仍有疑问时，返回相应非 supported 判断。
+逐项按 axis_check 和 judgment_definition 复核，允许不同措辞表达相同业务事实。
+有 workflow_equivalence_check 时，仅当同一完整原句足以支持该判断的全部条件，
+才在 supported 中加 workflow_equivalence，值原样
+采用 workflow_equivalence_check。也须独立确认其中的实验用途、执行方、时态、极性与全部限制。
+规则、设想、第三方操作、清单、仿真、工艺性能或量产数据都不构成这里的实证。
+只输出 JSON。"""
 
 _CONSEQUENTIAL_DIMENSIONS = frozenset({
     Dimension.PAIN, Dimension.PURCHASING_POWER, Dimension.WILLINGNESS,
@@ -88,6 +102,8 @@ def _review_priority(proposal: ClaimProposal) -> int:
     if (_MAJORITY.search(fact) or _MISSING_RECORD.search(fact) or _ONLY_SOURCE.search(fact)
             or _OWN_WORK.search(fact) or any(pattern.search(fact) for pattern in _REALIZED.values())):
         return 2
+    if isinstance(proposal, SemanticClaimProposal):
+        return 1
     if proposal.support is Support.BACKGROUND:
         return 0
     if proposal.dimension in _CONSEQUENTIAL_DIMENSIONS or proposal.judgment_key.startswith("DIR-PARTIAL"):
@@ -152,6 +168,11 @@ def _model_reviews(model: Callable[..., Any], entries: list[dict], context: Read
         "question": util.public_event_text(context.question, 250),
         "candidates": entries,
     }
+    if any("reader_assessment" in entry for entry in entries):
+        payload["opportunity_scope"] = {
+            field: util.public_event_text(getattr(context.opportunity, field, ""), 160)
+            for field in ("buyer", "project_ref", "lot_ref", "site")
+        }
     if retry_experiment_citation:
         payload["retry_request"] = (
             "上次将这些候选判为 supported，却未提供有效的实物动作引文编号。"
@@ -168,15 +189,38 @@ def _model_reviews(model: Callable[..., Any], entries: list[dict], context: Read
         return {}, "unavailable"
     if not isinstance(response, Mapping) or not isinstance(response.get("reviews"), list):
         return {}, "invalid"
-    known = {entry["candidate_id"] for entry in entries}
+    known = {entry["candidate_id"]: entry for entry in entries}
     reviews = {}
+    seen = set()
     for row in response["reviews"]:
         if (not isinstance(row, Mapping) or not isinstance(row.get("candidate_id"), str)
-                or row["candidate_id"] not in known or row["candidate_id"] in reviews
+                or row["candidate_id"] not in known or row["candidate_id"] in seen
                 or not isinstance(row.get("verdict"), str) or row["verdict"] not in _VERDICTS):
             return {}, "invalid"
-        reviews[row["candidate_id"]] = row
+        candidate_id = row["candidate_id"]
+        seen.add(candidate_id)
+        entry = known[candidate_id]
+        if ("workflow_equivalence_check" in entry and "workflow_equivalence" in row
+                and row["workflow_equivalence"] != entry.get("workflow_equivalence_check")):
+            continue
+        if (row["verdict"] == "supported" and "reader_assessment" in entry
+                and not _confirms_reader_assessment(row.get("assessment"), entry)):
+            continue
+        reviews[candidate_id] = row
     return (reviews, "used") if reviews else ({}, "invalid")
+
+
+def _confirms_reader_assessment(assessment: object, entry: Mapping[str, Any]) -> bool:
+    if not isinstance(assessment, Mapping):
+        return False
+    expected = entry["reader_assessment"]
+    numbers = assessment.get("citation_numbers")
+    return (
+        all(assessment.get(field) == expected[field]
+            for field in ("attribution", "polarity", "strength"))
+        and isinstance(numbers, list) and all(type(number) is int for number in numbers)
+        and sorted(numbers) == list(range(1, len(entry["citations"]) + 1))
+    )
 
 
 def _experiment_citation_number(row: Mapping, citation_count: int) -> int | None:
@@ -224,6 +268,11 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
                    for index, proposal in enumerate(proposals)
                    if scoring_criteria and proposal.judgment_key in scoring_criteria
                    and (proposal.support is not Support.BACKGROUND or index in reconsider)}
+    assessed = {index: proposal.assessment for index, proposal in enumerate(proposals)
+                if isinstance(proposal, SemanticClaimProposal) and proposal.assessment is not None}
+    for index, assessment in assessed.items():
+        if proposals[index].support is not Support.BACKGROUND:
+            for_scoring.setdefault(index, assessment.criterion)
     for index, proposal in enumerate(proposals):
         if index not in experiments and index not in for_scoring and not _review_priority(proposal):
             continue
@@ -232,8 +281,12 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
             # Leave original citation/locator diagnostics to the verifier.
             continue
         grounded[index] = citations
-        findings[index] = (proposal, "") if index in experiments else _limited_repair(proposal, citations)
+        current, reason = (
+            (proposal, "") if index in experiments else _limited_repair(proposal, citations)
+        )
+        findings[index] = (None if index in assessed and reason else current, reason)
     entries = []
+    workflow_checks: dict[int, str] = {}
     chars = 0
     indices = sorted(grounded, key=lambda index: (index not in experiments, index not in for_scoring,
                                                   -_review_priority(proposals[index])))
@@ -257,10 +310,26 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
                 entry["judgment_definition"] = for_scoring[index]
                 if index in reconsider and current.support is Support.BACKGROUND:
                     entry["review_question"] = "仅依据这些引文，是否可以直接支持这里给出的评分定义？"
+            if index in assessed:
+                entry["reader_assessment"] = asdict(assessed[index])
+                entry["reader_assessment"].pop("criterion")
+                entry["reader_assessment"].pop("scoring_axis")
+                entry["axis_check"] = AXIS_CHECKS[current.dimension]
+                entry["reader_assessment"]["subject"] = util.redact_pii(assessed[index].subject)
+                entry["reader_assessment"]["missing_conditions"] = [
+                    util.redact_pii(item) for item in assessed[index].missing_conditions
+                ]
+                if (index in for_scoring and index not in experiments
+                        and (kind := workflow_equivalence_kind(
+                            current, context.texts[current.document_id],
+                        ))):
+                    entry["workflow_equivalence_check"] = kind
             size = len(json.dumps(entry, ensure_ascii=False))
             if chars + size > _MODEL_INPUT_MAX_CHARS:
                 continue
             entries.append(entry)
+            if "workflow_equivalence_check" in entry:
+                workflow_checks[index] = entry["workflow_equivalence_check"]
             chars += size
             if len(entries) >= _MODEL_CANDIDATES_MAX:
                 break
@@ -298,7 +367,7 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
     scoring_reviews = []
     for index, proposal in enumerate(proposals):
         if index not in findings:
-            if proposal.notes != WORKFLOW_SUPPORT_CHECK:
+            if proposal.notes != WORKFLOW_SUPPORT_CHECK and index not in assessed:
                 retained.append(proposal)
             continue
         current, reason = findings[index]
@@ -333,8 +402,11 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
             reason = "署名事实只用于核对合作归属。"
         if assessment is not None:
             experiment_reviews.append(assessment)
-        promoted = (current is not None and index in reconsider and index in for_scoring
-                    and current.support is Support.BACKGROUND and row is not None and row["verdict"] == "supported")
+        promoted = (
+            current is not None and index not in assessed and index in reconsider
+            and index in for_scoring and current.support is Support.BACKGROUND
+            and row is not None and row["verdict"] == "supported"
+        )
         if promoted:
             current = replace(current, support=Support.SUPPORT)
         if proposal.notes == WORKFLOW_SUPPORT_CHECK and (
@@ -343,10 +415,28 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
         ):
             current = None
             reason = reason or "组合引文尚未通过该档位的语义核验。"
+        if index in assessed and row is None:
+            current = None
+            reason = reason or "结构化候选尚未取得可定位的独立复核。"
         if current is not None:
             retained.append(current)
-            if index in for_scoring and row is not None and row["verdict"] == "supported":
-                scoring_reviews.append(current)
+            if (index in for_scoring and row is not None and row["verdict"] == "supported"
+                    and (index not in assessed or current.support is not Support.BACKGROUND)):
+                kind = workflow_checks.get(index)
+                reviewed = current
+                if isinstance(current, SemanticClaimProposal) and index in assessed:
+                    reviewed = replace(current, axis_review_scope=(
+                        context.run.run_id, context.opportunity.opportunity_id,
+                        context.entity.entity_id,
+                    ))
+                if (isinstance(current, SemanticClaimProposal) and kind
+                        and row.get("workflow_equivalence") == kind):
+                    scoring_reviews.append(replace(reviewed, workflow_review_scope=(
+                        context.run.run_id, context.opportunity.opportunity_id,
+                        context.entity.entity_id,
+                    )))
+                else:
+                    scoring_reviews.append(reviewed)
         if reason or row is not None:
             # Rejected experiment proposals still reach the verifier for a ledger entry.
             withheld = current is None or (assessment is not None and assessment.citation is None)
@@ -362,6 +452,13 @@ def review_high_impact(proposals: Sequence[ClaimProposal], context: ReadingConte
                 audit["experiment_locator"] = assessment.citation.locator
             if candidate_id in citation_retry:
                 audit["experiment_citation_retry"] = citation_retry[candidate_id]
+            if index in assessed:
+                audit["reader_strength"] = assessed[index].strength
+                audit["reader_polarity"] = assessed[index].polarity
+                if assessed[index].missing_conditions:
+                    audit["missing_conditions"] = util.public_event_text(
+                        "、".join(assessed[index].missing_conditions), 180,
+                    )
             decisions.append(audit)
     return SemanticReview(tuple(retained), tuple(decisions), model_status,
                           tuple(experiment_reviews), tuple(scoring_reviews))

@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING, Any
 
 from .. import util
 from ..domain import (
-    AccessLevel,
     Claim,
     ClaimStatus,
     DocumentVersion,
@@ -23,6 +22,7 @@ from ..domain import (
 )
 from ..evidence.gap import BUSINESS_GAP_CODES, G_WINDOW_UNKNOWN
 from .async_runtime import ModelBudgetExceeded, RunCancelled
+from .gap_search import scoped_originals
 
 if TYPE_CHECKING:
     from .evidence_history import EvidenceRouteHistory
@@ -142,18 +142,7 @@ def comparison_evidence(options: Sequence[EvidenceOption], claims: Sequence[Clai
     """Offer grounded evidence for the decision, with original families kept separate."""
     usable = []
     copied_families = {}
-    unit_keys = {util.norm_for_match(unit) for unit in (opportunity.execution_unit, opportunity.buyer,
-                                                         *opportunity.unit_aliases) if unit}
-    for claim in claims:
-        doc = documents.get(claim.document_id)
-        if (doc is None or doc.run_id != opportunity.run_id or claim.run_id != opportunity.run_id
-                or doc.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)
-                or (doc.publish_date and cutoff and doc.publish_date > cutoff)
-                or claim.status is not ClaimStatus.ACCEPTED
-                or claim.support not in (Support.SUPPORT, Support.REBUTTAL)
-                or claim.opportunity_id != opportunity.opportunity_id or claim.claim_scope == "group"
-                or util.norm_for_match(claim.applicable_unit or "") not in unit_keys):
-            continue
+    for claim, doc in scoped_originals(claims, documents, opportunity, cutoff):
         doi = str((doc.identifiers or {}).get("doi") or "").lower()
         family = f"doi:{doi}" if doi else doc.source_family or util.domain_of(doc.url)
         if family:
@@ -375,6 +364,8 @@ def choose_evidence_next(
                  "question": util.public_event_text(option.question, limit=220),
                  "detail": util.public_event_text(option.detail, limit=250),
                  "evidence_ids": list(option.evidence_ids),
+                 "missing_dimensions": list(option._targets(weights)),
+                 **({"route_sources": list(option.route[2])} if option.route else {}),
                  **option.estimate(weights)}
                 for option in offered
             ],
@@ -386,6 +377,7 @@ def choose_evidence_next(
                 "用已提供的原件或事实说明选择理由，背景可用于导航。预期变化写成有条件的结果。"
                 "各说明字段用一至两句完整的话，句末加句号。"
                 "同一原件相关选项可以比较，不得扩展到任意工具或网址。"
+                "missing_dimensions 和 route_sources 标出每项可追的实际缺维和可用来源。"
             ),
         }
         if option_gap_codes is not None:

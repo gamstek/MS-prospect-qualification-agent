@@ -190,14 +190,14 @@ class CapacityTests(unittest.TestCase):
         self.assertTrue(result.accepted, result.reasons)
         self.assertEqual(score.dimensions["pain"].anchor, 0)
 
-    def test_other_dimension_and_background_unchanged(self) -> None:
+    def test_production_automation_and_pain_background_stay_unscored(self) -> None:
         result, score = verify_and_score(
             "本生产线由自动控制系统调节，产能利用率86.5%。",
             key="AUT-MENTION",
             dimension=Dimension.AUTOMATION,
         )
-        self.assertTrue(result.accepted, result.reasons)
-        self.assertEqual(score.dimensions["automation"].anchor, 1)
+        self.assertTrue(result.needs_review, result.reasons)
+        self.assertIsNone(score.dimensions["automation"].anchor)
         result, score = verify_and_score(TABLE, support=Support.BACKGROUND)
         self.assertTrue(result.accepted, result.reasons)
         self.assertIsNone(score.dimensions["pain"].anchor)
