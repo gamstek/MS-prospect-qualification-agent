@@ -46,6 +46,7 @@ from ..runtime.affiliation_conflict import (
 from ..tools.connectors.academic_portal import campus_root
 from ..tools.connectors.procurement import labelled_lot_refs
 from .information_types import LEVEL_LABELS, InformationProfile, ReviewLead
+from .presales import COMPLIANCE_LABELS, PresalesAssessment, build_presales_assessments
 from .publish import reader_source_target
 from .report import (
     _closed_window_action,
@@ -218,6 +219,8 @@ class _ReaderReport:
         self.order.extend(sorted(self.opportunities.keys() - self.scores.keys()))
         self.documents = views["documents"]
         self.traceable = traceable
+        self._assessment_views = views
+        self._presales: Mapping[str, PresalesAssessment] | None = None
         self.read_document = read_document
         self.read_affiliation_document = read_affiliation_document or read_document
         self.paper_methods = {}
@@ -282,9 +285,65 @@ class _ReaderReport:
             if key not in self.card_activity or not self.card_activity[key].auditable
         }
 
+    def _semantic_disclosure(self, key: str, *, detailed: bool) -> list[str]:
+        """Show scoped machine interpretations and their original sources for human review."""
+        from ..runtime.semantic_claims import AXIS_CHECKS
+
+        score = self.scores.get(key)
+        rows = []
+        for claim in self.claims.values():
+            if claim.opportunity_id != key or claim.run_id != self.run.run_id:
+                continue
+            reasons = set(claim.reasons)
+            if not reasons.intersection({
+                "AXIS_SEMANTIC_REVIEWED", "AXIS_SEMANTIC_PENDING", "AXIS_SEMANTIC_CONFLICT",
+                "WORKFLOW_EQUIVALENCE_SUPPORTED", "WORKFLOW_EQUIVALENCE_REVIEWABLE",
+            }):
+                continue
+            dimension = claim.dimension
+            item = score.dimensions.get(dimension.value) if score else None
+            source = self.documents.get(claim.document_id)
+            if source is None or source.run_id != self.run.run_id:
+                continue
+            cited = item and item.anchor is not None and claim.claim_id in item.claim_ids
+            if claim.status != ClaimStatus.ACCEPTED:
+                status = "待人工判断，未计分"
+            elif self.traceable is not None and claim.claim_id not in self.traceable:
+                status = "出处待复查"
+            elif cited:
+                status = f"评分已引用，维度 {item.anchor} 档"
+            else:
+                status = "评分未引用"
+            link = _claim_link(source, claim) or "原件链接待核"
+            line = f"- **{dimension.value_cn} · {status}** {link}"
+            if detailed:
+                fact = review_text(claim.fact, 160) or "请查阅原件"
+                quote = review_text(claim.quote, 240) or "请查阅原件"
+                location = review_text(claim.locator, 60)
+                if location:
+                    line += f" · {_text(location)}"
+                label = "系统解读" if claim.status == ClaimStatus.ACCEPTED else "待核解读"
+                caution = "原文含否定或中止条件。" if "AXIS_SEMANTIC_CONFLICT" in reasons else ""
+                line += (
+                    f"\n  - 原文摘录「{_text(quote)}」"
+                    f"\n  - {label}「{_text(fact)}」"
+                    f"\n  - 复核要点　{caution}{AXIS_CHECKS[dimension]}。"
+                )
+            rows.append(line)
+        if not rows:
+            return []
+        return [
+            "**七维语义判断 · 请人工复核**", "",
+            "以下资料含系统对原文的语义判断。请结合原件及上下文决定采纳、退回或补证。"
+            "机器评分仅供售前筛选，待核项不作零分或反证。", "",
+            *dict.fromkeys(rows), "",
+        ]
+
     def q_card_coverage_lines(self, key: str, *, detailed: bool = False) -> list[str]:
         """Append review material only at the shared post-draft publication step."""
-        lines = self._card_progress_lines(key, detailed=detailed)
+        lines = self.presales_lines(key, detailed=detailed)
+        lines.extend(self._card_progress_lines(key, detailed=detailed))
+        lines.extend(self._semantic_disclosure(key, detailed=detailed))
         profile = self.information_profiles.get(key)
         if (
             not isinstance(profile, InformationProfile)
@@ -329,6 +388,111 @@ class _ReaderReport:
                 lines.append("")
         if detailed and chosen:
             lines.extend(["全部线索及来源见导出表「人工复核」。", ""])
+        return lines
+
+    @property
+    def presales(self) -> Mapping[str, PresalesAssessment]:
+        """Read the projection lazily, independently of model brief construction."""
+        if self._presales is None:
+            supplied = self._assessment_views.get("presales_assessments")
+            if isinstance(supplied, Mapping):
+                self._presales = supplied
+            elif self.information_profiles and self.traceable is not None:
+                self._presales = build_presales_assessments(
+                    self.run, self.config, self._assessment_views, traceable=self.traceable or (),
+                )
+            else:
+                self._presales = {}
+        return self._presales
+
+    def presales_queue_lines(self, *, limit: int | None = None) -> list[str]:
+        """Render the ordered research actions separately from formal score ranks."""
+        lines = []
+        for track in self.tracks:
+            entries = sorted(
+                (
+                    a for key, a in self.presales.items()
+                    if key in self.opportunities and a.track == track
+                    and a.research_order is not None
+                ),
+                key=lambda a: a.research_order,
+            )
+            if entries:
+                lines.extend([f"**{track.value_cn}研究行动队列**", ""])
+                lines.extend(
+                    f"- 第 {a.research_order} 位 · {self.label(a.opportunity_id)} · "
+                    f"{a.action_label}。{a.next_question}"
+                    for a in entries[:limit]
+                )
+                lines.append("")
+        return lines
+
+    def presales_lines(self, key: str, *, detailed: bool = False) -> list[str]:
+        """Render one assessment for the brief and both detailed report paths."""
+        row = self.presales.get(key)
+        if row is None:
+            return []
+        action = (
+            f"**售前行动 · {row.action_label}** {row.reason} **下一步** {row.next_question}"
+        )
+        if row.next_original:
+            action += f" **下份原件** {row.next_original}"
+        if row.deadline:
+            deadline = _text(review_text(row.deadline, 60))
+            timezone = _text(review_text(row.deadline_tz, 60))
+            action += f" **记录截止** {deadline}（{timezone}）"
+        checked = (
+            f"**已核分数** {_fmt_num(row.verified_total)}/100"
+            if row.verified_total is not None
+            else f"**已核区间** {_fmt_num(row.lower)}–{_fmt_num(row.upper)}/100"
+        )
+        qualification = (
+            "已核执行主体" if row.scope_verified else "对象级研究线索，执行主体待核"
+        )
+        strength = (
+            f"可评部分 {row.match_strength:.1f}/100"
+            if row.match_strength is not None else "暂不出分，需方向有档且至少两维有档"
+        )
+        coverage = (
+            f"覆盖 {row.available_weight}%，其中 {row.verified_weight}% 已核，"
+            f"另 {row.available_weight - row.verified_weight}% 为待核预估"
+        )
+        interval_note = (
+            "。区间由缺项在 0–5 档内取值得到" if row.verified_total is None else ""
+        )
+        lines = [
+            action, "",
+            f"{checked}{interval_note}。**合规** {COMPLIANCE_LABELS[row.compliance]}。"
+            f"**窗口** {row.window.value_cn}。", "",
+            f"**研究初评** {strength}，{coverage}。{qualification}。", "",
+        ]
+        if detailed and row.representative and len(self.order) > 1:
+            lines.extend(["**代表机会** 本对象的代表记录。", ""])
+        if row.research_order is not None:
+            lines.extend([f"**本轨研究次序** 第 {row.research_order} 位。", ""])
+        if row.review_upgrades:
+            dims = "、".join(dim.value_cn for dim in row.review_upgrades)
+            lines.extend([f"**高于已核值的待核线索** {dims}，沿用已核档位。", ""])
+        if row.axes and (detailed or row.match_strength is None):
+            sources = self.review_sources or ReviewSources(
+                self.documents.values(), self.observations,
+            )
+            for axis in row.axes:
+                status = {
+                    "estimated": "待核预估",
+                    "verified": "已核反证" if axis.anchor == 0 else "已核",
+                }[axis.status]
+                urls = [sources.document_target(doc_id) for doc_id in axis.document_ids]
+                links = [
+                    f"[来源 {idx}](<{url}>)" for idx, url in enumerate(
+                        dict.fromkeys(url for url in (*urls, axis.source_url) if url), 1
+                    )
+                ] if detailed else []
+                line = f"- {axis.dimension.value_cn} {axis.anchor} 档（{status}）"
+                if axis.locator and detailed:
+                    line += f" · {_text(review_text(axis.locator, 60))}"
+                lines.append(" · ".join([line, *links]))
+            lines.append("")
         return lines
 
     def _review_line(self, key: str, lead: ReviewLead, *, detailed: bool) -> str:
@@ -382,7 +546,10 @@ class _ReaderReport:
                               for state in _FIRST_PROBE_LABELS}
         proof = (f"有支持证据 {verified} 张" if any("first_probe_status" in row for row in rows)
                  else f"其中 {verified} 张取得支持证据")
-        totals = [f"登记 {len(rows)} 张", f"已实查 {attempted} 张", proof]
+        totals = [f"登记 {len(rows)} 张"]
+        if historical or (activity and activity.auditable):
+            totals.append(f"已实查 {attempted} 张")
+        totals.append(proof)
         if rebuttals:
             totals.append(f"有已核反证 {len(rebuttals)} 张")
         totals.extend(f"{label} {first_probe_counts[state]} 张"
@@ -393,6 +560,8 @@ class _ReaderReport:
             if activity:
                 sent, total = activity.receipt["attempted"], activity.receipt["total"]
                 source = f"按传输回执可核实 {sent} / {total} 张。" + source
+        elif activity and not activity.auditable:
+            source = "缺少首查回执，实查数量待核。"
         lines = ["**Q 卡核验进度** " + source + "，".join(totals) + "。", ""]
         if detailed:
             lines.extend(["| Q 卡 | 核验事项 | 状态 | 说明 |", "| --- | --- | --- | --- |"])
@@ -772,7 +941,7 @@ class _ReaderReport:
                 f"本次沿用输入单位。{f' {origin}' if origin else ''}"), ""]
 
     def overview(self, keys, *, summary=False):
-        lines = []
+        lines = self.presales_queue_lines(limit=5) if summary else []
         for key in keys:
             lines.extend(self.heading(key))
             opp = self.opportunities[key]
@@ -782,7 +951,10 @@ class _ReaderReport:
             plans = self.evidence(key, "intent")
             demands = self.evidence(key, "need")
             funding = self.funding(key)
-            if stop := self.exclusion(key):
+            assessment = self.presales.get(key)
+            if assessment and (score or assessment.action != "identify"):
+                decision = f"{assessment.action_label}。{assessment.reason}"
+            elif stop := self.exclusion(key):
                 decision = stop
             elif workflow and workflow.need.status == "passed" and workflow.pilot:
                 tier = "列入优先跟进名单，" if score and score.tier == Tier.PRIORITY else ""
@@ -878,6 +1050,7 @@ class _ReaderReport:
         if Track.INDUSTRY in self.tracks:
             lines.extend(["产业方向按法人、实施基地和具体项目核对。年报用于确认主营业务和经营规模，项目及采购文件用于核实执行单位、建设标的和投入安排，检测或放行记录用于评估实际工作负荷。", ""])
         lines.extend(["评估依次考察执行主体、建设意愿和可验证需求。试点建议由同一执行单位和项目下的工序记录、实施权限及验收条件共同支撑。", ""])
+        lines.extend(self.presales_queue_lines())
         for key in self.order:
             if coverage := self.q_card_coverage_lines(key, detailed=True):
                 lines.extend([*self.heading(key), *coverage])
@@ -1371,6 +1544,9 @@ class _ReaderReport:
         lines = []
         for key in keys:
             lines.extend(self.heading(key))
+            if assessment := self.presales.get(key):
+                lines.extend([f"- **{assessment.action_label}** {assessment.next_question}", ""])
+                continue
             if stop := self.exclusion(key):
                 lines.extend([stop, ""])
                 continue

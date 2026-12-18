@@ -34,6 +34,7 @@ from ..domain import (
 )
 from ..errors import ConfigError
 from .information_types import InformationProfile
+from .presales import COMPLIANCE_LABELS, PresalesAssessment
 from .report import (
     _active_gaps,
     _closed_window_action,
@@ -55,6 +56,13 @@ _REVIEW_COLUMNS = (
     "标题", "日期", "位置", "摘录", "疑点", "下一步", "来源链接", "文档编号", "事实编号",
     "观察编号", "本机会信息覆盖维数", "本机会信息加权覆盖率（%）", "冻结业务成熟度",
     "线索预估档位（待核）", "预估依据",
+)
+_PRESALES_COLUMNS = (
+    "轨道", "机会编号", "对象", "执行单位", "父机会编号", "代表机会", "销售行动", "处置原因",
+    "本轨研究次序", "下一问题", "下份原件", "参考外查次数", "采购窗口", "记录截止", "截止时区",
+    "执行归属", "合规", "区间支持业务档", "已核总分", "已核下限", "已核上限",
+    "可评部分匹配度（满分100）", "已核权重（%）", "含预估权重（%）", "信息覆盖（%）",
+    "分维已核值及来源", "分维待核预估及来源", "未决冲突", "高于已核值的待核线索",
 )
 
 
@@ -182,7 +190,9 @@ def _iso(value: Any) -> str | None:
     return util.iso_date(value) if value not in (None, "") else None
 
 
-def _sheet_specs(config: Any, *, review: bool = False) -> list[Mapping[str, Any]]:
+def _sheet_specs(
+    config: Any, *, review: bool = False, presales: bool = False
+) -> list[Mapping[str, Any]]:
     report_map = getattr(config, "report_map", None)
     if not isinstance(report_map, Mapping):
         raise ConfigError("config.report_map 缺失或类型不正确")
@@ -197,6 +207,10 @@ def _sheet_specs(config: Any, *, review: bool = False) -> list[Mapping[str, Any]
             raise ConfigError(f"report_map.workbook.sheets 条目不完整：{sheet!r}")
     if review:
         sheets.append({"name": "人工复核", "source": "review", "columns": _REVIEW_COLUMNS})
+    if presales:
+        sheets.append(
+            {"name": "售前初评与行动", "source": "presales", "columns": _PRESALES_COLUMNS}
+        )
     # Retrying a report may load a frozen layout from before these columns were retired.
     retired_columns = {"置信", "置信度", "维度置信"}
     return [{**sheet, "columns": [column for column in sheet["columns"] if column not in retired_columns]}
@@ -595,10 +609,55 @@ def _review_rows(
     return rows
 
 
+def _presales_rows(
+    assessments: Mapping[str, PresalesAssessment], entities: Any, opportunities: Any,
+) -> list[list[Any]]:
+    """Use the same queue and numeric coverage columns for Excel and CSV."""
+    entity_map = _entity_index(entities)
+    entries = sorted(
+        (
+            (assessment, opp) for opp in _as_items(opportunities)
+            if isinstance(assessment := assessments.get(opp.opportunity_id), PresalesAssessment)
+            and assessment.opportunity_id == opp.opportunity_id
+        ),
+        key=lambda pair: (pair[0].track.value, pair[0].research_order is None,
+                          pair[0].research_order or 0, pair[0].opportunity_id),
+    )
+    rows = []
+    for a, opp in entries:
+        values: dict[str, list[str]] = {"verified": [], "estimated": []}
+        for axis in a.axes:
+            refs = (*axis.document_ids, *axis.claim_ids, axis.observation_id)
+            lineage = "/".join(key for item in refs if (key := review_id(item)))
+            values[axis.status].append(f"{axis.dimension.value_cn} {axis.anchor} 档 [{lineage}]")
+        entity = entity_map.get(opp.entity_id)
+        row = [
+            a.track.value_cn, review_id(a.opportunity_id),
+            review_text(getattr(entity, "canonical_name", "")), review_text(opp.execution_unit),
+            review_id(opp.parent_opportunity_id or ""), "是" if a.representative else "否",
+            a.action_label, a.reason,
+            a.research_order, a.next_question, a.next_original, a.estimated_requests,
+            a.window.value_cn, review_text(a.deadline or ""), review_text(a.deadline_tz),
+            "已核" if a.scope_verified else "对象级研究线索", COMPLIANCE_LABELS[a.compliance],
+            _enum_cn(a.business_tier), a.verified_total, a.lower, a.upper, a.match_strength,
+            a.verified_weight, a.available_weight, a.information_weight,
+            _join(values["verified"]), _join(values["estimated"]),
+            _join(dim.value_cn for dim in a.conflicts),
+            _join(dim.value_cn for dim in a.review_upgrades),
+        ]
+        rows.append([
+            "'" + value if isinstance(value, str) and value.lstrip().startswith(
+                _REVIEW_FORMULA_PREFIXES
+            ) else value for value in row
+        ])
+    return rows
+
+
 def _build_sheets(*, config: Any, run: Any, receipt: Any, entities: Any,
                   opportunities: Any, claims: Any, documents: Any, scores: Any,
                   gaps: Any, observations: Any, tasks: Any,
                   information_profiles: Mapping[str, InformationProfile] | None = None,
+                  presales_assessments: Mapping[str, PresalesAssessment] | None = None,
                   ) -> dict[str, list[list[Any]]]:
     active_gaps = _active_gaps(_as_items(gaps), {str(opp.opportunity_id): opp for opp in _as_items(opportunities)})
     sheets = {
@@ -615,6 +674,8 @@ def _build_sheets(*, config: Any, run: Any, receipt: Any, entities: Any,
         sheets["review"] = _review_rows(
             information_profiles, entities, opportunities, scores, documents, observations
         )
+    if presales_assessments:
+        sheets["presales"] = _presales_rows(presales_assessments, entities, opportunities)
     return sheets
 
 
@@ -675,6 +736,7 @@ def export_workbook(path: str | Path, *, run: Any, receipt: Any, entities: Any,
                     opportunities: Any, claims: Any, documents: Any, scores: Any,
                     gaps: Any, observations: Any, tasks: Any, config: Any,
                     information_profiles: Mapping[str, InformationProfile] | None = None,
+                    presales_assessments: Mapping[str, PresalesAssessment] | None = None,
                     ) -> str:
     """Export the frozen view to ``path`` (.xlsx) and return the written path.
 
@@ -689,7 +751,8 @@ def export_workbook(path: str | Path, *, run: Any, receipt: Any, entities: Any,
                                opportunities=opportunities, claims=claims,
                                documents=documents, scores=scores, gaps=gaps,
                                observations=observations, tasks=tasks, config=config,
-                               information_profiles=information_profiles)
+                               information_profiles=information_profiles,
+                               presales_assessments=presales_assessments)
         note = Path(directory) / "README.txt"
         note.write_text(
             "openpyxl 不可用：本目录为 CSV 兜底导出，每个工作表对应一个 CSV 文件。\n"
@@ -699,8 +762,11 @@ def export_workbook(path: str | Path, *, run: Any, receipt: Any, entities: Any,
     sheets = _build_sheets(config=config, run=run, receipt=receipt, entities=entities,
                            opportunities=opportunities, claims=claims, documents=documents,
                            scores=scores, gaps=gaps, observations=observations, tasks=tasks,
-                           information_profiles=information_profiles)
-    specs = _sheet_specs(config, review=bool(sheets.get("review")))
+                           information_profiles=information_profiles,
+                           presales_assessments=presales_assessments)
+    specs = _sheet_specs(
+        config, review=bool(sheets.get("review")), presales=bool(sheets.get("presales")),
+    )
     target = Path(path)
     util.ensure_dir(target.parent)
     workbook = openpyxl.Workbook()
@@ -714,6 +780,11 @@ def export_workbook(path: str | Path, *, run: Any, receipt: Any, entities: Any,
             worksheet.append([_safe_text(value) for value in _fit(row, len(columns))])
         if spec["source"] == "review":
             _format_review_sheet(worksheet, columns, openpyxl)
+        elif spec["source"] == "presales":
+            worksheet.freeze_panes = "D2"
+            worksheet.auto_filter.ref = worksheet.dimensions
+            for cell in worksheet[1]:
+                worksheet.column_dimensions[cell.column_letter].width = max(16, len(cell.value) * 2)
         # text columns stay text; numeric values were already numbers on append
     workbook.save(str(target))
     return str(target)
@@ -726,13 +797,17 @@ def export_csv_dir(dir_path: str | Path, *, run: Any, receipt: Any, entities: An
                    opportunities: Any, claims: Any, documents: Any, scores: Any,
                    gaps: Any, observations: Any, tasks: Any, config: Any,
                    information_profiles: Mapping[str, InformationProfile] | None = None,
+                   presales_assessments: Mapping[str, PresalesAssessment] | None = None,
                    ) -> list[str]:
     """Export one CSV per workbook sheet (UTF-8 with BOM) and return the paths."""
     sheets = _build_sheets(config=config, run=run, receipt=receipt, entities=entities,
                            opportunities=opportunities, claims=claims, documents=documents,
                            scores=scores, gaps=gaps, observations=observations, tasks=tasks,
-                           information_profiles=information_profiles)
-    specs = _sheet_specs(config, review=bool(sheets.get("review")))
+                           information_profiles=information_profiles,
+                           presales_assessments=presales_assessments)
+    specs = _sheet_specs(
+        config, review=bool(sheets.get("review")), presales=bool(sheets.get("presales")),
+    )
     directory = util.ensure_dir(dir_path)
     written: list[str] = []
     for index, spec in enumerate(specs, start=1):

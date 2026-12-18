@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from math import cos, hypot, pi, sin, sqrt
 from pathlib import Path
@@ -29,6 +29,15 @@ _FAINT = "#8a9cb0"
 _ENGLISH_LEVELS = ("No data", "Lead", "Indirect", "Direct", "Cross-check", "Confirmed")
 _REBUTTAL = "#b13729"
 _CONFLICT = "#99560b"
+_REVIEW_TOPICS = {
+    Dimension.DIRECTION: ("实验归属", "Operator"),
+    Dimension.PAIN: ("流程耗时", "Wait time"),
+    Dimension.PURCHASING_POWER: ("设备经费", "Funding"),
+    Dimension.AUTOMATION: ("运行记录", "Run logs"),
+    Dimension.WILLINGNESS: ("建设计划", "Plans"),
+    Dimension.INTEGRATION: ("设备接口", "Interface"),
+    Dimension.COMPLIANCE: ("数据权限", "Access"),
+}
 
 _CJK_FACES = (
     "msyh.ttc",
@@ -83,6 +92,8 @@ class RadarEvidence:
     attempted: int
     registered: int
     simulated: int
+    fact_counts: Mapping[Dimension, int] = field(default_factory=dict)
+    probe_auditable: bool = True
 
 
 def _estimated_levels(
@@ -209,7 +220,7 @@ def write_q_card_radar(
     evidence: RadarEvidence,
     profile: InformationProfile | None = None,
 ) -> None:
-    """Draw verified scores with separate information and Q-card columns.
+    """Draw verified scores, review topics and the opportunity's probe receipt.
 
     Args:
         path: Destination PNG beside the Markdown reports.
@@ -305,9 +316,9 @@ def write_q_card_radar(
     # Numeric columns share baselines and colors with their respective series.
     name_x, estimate_x, score_x, info_x, count_x = 789, 1055, 1148, 1290, 1447
     headers = (
-        ("维度", "预估", "已核", "信息等级", "支持 / 登记")
+        ("维度", "预估", "已核", "信息等级", "依据 / 待查")
         if face
-        else ("Dimension", "Est.", "Verified", "Information", "Cards")
+        else ("Dimension", "Est.", "Verified", "Information", "Facts / gap")
     )
     columns = (name_x, estimate_x, score_x, info_x, count_x)
     draw.rounded_rectangle((768, 168, 1518, 231), 13, fill="#f0f4f8")
@@ -377,9 +388,18 @@ def write_q_card_radar(
             )
         else:
             draw.text((info_x, y), empty, font=label_font, fill=_FAINT, anchor="mm")
-        supported, registered = values[i]
+        if dim in evidence.conflicts:
+            basis = "核对冲突" if face else "Conflict"
+        elif level is not None:
+            count = evidence.fact_counts.get(dim)
+            basis = empty
+            if count:
+                basis = f"{count} 条事实" if face else f"{count} fact{'s' if count != 1 else ''}"
+        else:
+            basis = _REVIEW_TOPICS[dim][0 if face else 1]
         draw.text(
-            (count_x, y), f"{supported} / {registered}", font=label_font, fill=_MUTED, anchor="mm"
+            (count_x, y), basis, font=tick_font, fill=color if level is not None else _MUTED,
+            anchor="mm",
         )
 
     draw.line((54, 836, 1506, 836), fill=_GRID, width=2)
@@ -412,6 +432,12 @@ def write_q_card_radar(
         else f"Q cards sent / total  {evidence.attempted} / {evidence.registered}    "
         f"Simulated only  {evidence.simulated}"
     )
+    if not evidence.probe_auditable:
+        activity = (
+            f"Q 卡登记 {evidence.registered} 张  ·  缺少首查回执"
+            if face
+            else f"{evidence.registered} Q cards  ·  No probe receipts"
+        )
     draw.text((1506, 879), activity, font=label_font, fill=_INK, anchor="rm")
     rule = (
         "0 为已核反证   ·   横线表示暂无分值   ·   预估不计入正式评分"

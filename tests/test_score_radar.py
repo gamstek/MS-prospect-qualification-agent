@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 from unittest.mock import Mock, patch
 
-from PIL import Image, ImageColor
+from PIL import Image, ImageColor, ImageDraw
 
 from mca_harness import app
 from mca_harness.chainlit_history_import import browser_report_markdown, is_report_radar
@@ -136,11 +136,40 @@ class ScoreRadarTests(unittest.TestCase):
     def test_cross_card_annual_report_scores_without_granting_card_support(self) -> None:
         evidence, counts = self._chart()
         self.assertEqual(sum(counts.values()), 0)
+        self.assertEqual(evidence.fact_counts, {Dimension.DIRECTION: 1, Dimension.PAIN: 2})
         self.assertEqual(list(evidence.levels.values()), [2, 4, None, None, None, None, None])
         self.assertEqual(evidence.coverage_percent, 40)
         self.assertEqual(evidence.attempted, 0)
         self.views["scores"].clear()
         self.assertEqual(self._chart()[0].coverage_percent, 0)
+
+    def test_chart_counts_frozen_facts_even_without_probe_records(self) -> None:
+        self.views["tasks"] = []
+        evidence, counts = self._chart()
+        self.assertFalse(evidence.probe_auditable)
+        self.assertFalse(any(counts.values()))
+        report = _ReaderReport(self.run, CFG, self.views, None, set(), None)
+        progress = "\n".join(report.q_card_coverage_lines(OPP_ID, detailed=True))
+        self.assertIn("缺少首查回执", progress)
+        self.assertNotIn("已实查 0 张", progress)
+        with patch.object(
+            ImageDraw.ImageDraw, "text", autospec=True, side_effect=ImageDraw.ImageDraw.text
+        ) as drawn:
+            radar.write_q_card_radar(self.root / "basis.png", counts, {}, evidence=evidence)
+        labels = [call.args[2] for call in drawn.call_args_list]
+        if radar._find_cjk_face():
+            self.assertIn("1 条事实", labels)
+            self.assertIn("2 条事实", labels)
+            self.assertIn("设备经费", labels)
+            self.assertTrue(any("缺少首查回执" in label for label in labels))
+        else:
+            self.assertIn("1 fact", labels)
+            self.assertIn("2 facts", labels)
+            self.assertIn("Funding", labels)
+            self.assertTrue(any("No probe receipts" in label for label in labels))
+        self.assertFalse(any("0 / " in label for label in labels))
+        self.claims.pop()
+        self.assertEqual(self._chart()[0].fact_counts, {Dimension.DIRECTION: 1})
 
     def test_same_card_support_does_not_fill_a_missing_frozen_score(self) -> None:
         self.views["tasks"] = [replace(self.task, card_id="Q04")]

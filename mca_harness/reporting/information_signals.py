@@ -7,6 +7,14 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from ..domain import Dimension, DocType, DocumentVersion, Entity, Opportunity, Track
+from ..evidence.automation_scope import (
+    PUBLIC_TRAINING_NEXT_STEP,
+    PUBLIC_TRAINING_REASON,
+    industrial_automation_context,
+    laboratory_automation,
+    public_instrument_training,
+)
+from ..evidence.financial_tables import is_issuer_rd_expense_disclosure
 from ..tools.academic_identity import discovery_pinyin_name
 from .information_types import InformationSignal
 
@@ -41,6 +49,10 @@ _SPEAKER = re.compile(
     r"(?:报告人|主讲人|主讲嘉宾|报告专家)[:：](?P<speaker>[^，,。；;、|]{2,30})|"
     r"(?P<professor>[\u3400-\u9fff]{2,6})教授(?=来校|应邀|作|做|主讲|报告|讲座|[:：]|"
     r".{0,24}学术报告)"
+)
+_TEAM_LEAD = re.compile(
+    r"^(?!(?:本|该|其|我们|相关|联合|所属|各个|多个|所在|其他|另一|研究团队))"
+    r"(?P<name>[\u3400-\u9fff]{2,4}?)(?:副教授|教授|研究员|博士)?的?(?:课题组|研究团队|团队)"
 )
 _PUBLIC_PLATFORM = re.compile(
     r"(?:大学|学校|校级|全校|公共|校内|校外).{0,12}(?:共享平台|公共平台|公共测试|"
@@ -120,6 +132,10 @@ _LIMIT = re.compile(
     r"turnaround|downtime|retest(?:ing)? rate",
     re.IGNORECASE,
 )
+_MANUAL_SAMPLE = re.compile(
+    r"(?:逐[件个一份](?:人工|手动|手工)|(?:人工|手动|手工)逐[件个一份])"
+    r"(?:装样|上样|进样|换样|制样|称量)"
+)
 _SHARED = re.compile(
     r"共享|共用|公共测试平台|公共平台|公共仪器|公共实验平台|仪器公共服务平台|开放预约|预约使用|"
     r"委托测试|对外开放|送样须知|"
@@ -129,13 +145,20 @@ _SHARED = re.compile(
 _DIGITAL = re.compile(
     r"自动(?:化)?(?:进样|采集|控制|调节|测试|检测|扫描|记录|分析|配液|称量|"
     r"制样|加样|移液|上样|回传|分拣|采样|温控|测量|操作)|程序控制|闭环控制|"
-    r"自动化工作流|自动化系统|程控|控制程序|控制脚本|控制软件|"
+    r"自动化工作流|自动化系统|(?:自动化?|智能化)(?:生产|制造)|(?:生产|制造)自动化|"
+    r"(?:产线|生产线).{0,20}自动化|"
+    r"程控|控制程序|控制脚本|控制软件|"
     r"电子实验记录|实验室信息管理系统|机器视觉|机械臂|"
     r"扫码|条码|二维码|(?<![a-z])(?:LIMS|ELN|MES|PLC|SCADA|LabVIEW)(?![a-z])|"
     r"controlled by (?:a )?computer|computer.controlled|"
     r"automati(?:c|cally|on).{0,20}(?:control|collect|record|"
     r"acqui|test|measur|sampl)|automated|autosampler|feedback control|"
     r"(?:software|script|python).{0,25}control|control.{0,25}(?:script|software|python)",
+    re.IGNORECASE,
+)
+_OPERATING_LAB_SYSTEM = re.compile(
+    r"(?:已(?:正式)?(?:上线|部署|启用|接入|应用|使用)|(?:正在|实际|目前)使用)"
+    r"\s*(?:了\s*)?(?:LIMS(?![a-z0-9])|实验室信息管理系统)",
     re.IGNORECASE,
 )
 _INTERFACE = re.compile(
@@ -146,7 +169,7 @@ _INTERFACE = re.compile(
 )
 _PROJECT = re.compile(
     r"扩建|新建|建设|改扩建|改造|扩产|技改|在建|筹建|试点|拟建|"
-    r"工程项目|建设工程|扩能|技改工程|改建|迁建|一期工程|二期工程|开工|投建|购置|招标|中标|验收|"
+    r"工程项目|建设工程|扩能|技改工程|改建|迁建|一期工程|二期工程|开工|投建|购置(?!费)|招标|中标|验收|"
     r"procurement|expansion|renovation|commissioning|construction",
     re.IGNORECASE,
 )
@@ -199,7 +222,7 @@ _CODE = re.compile(
     re.IGNORECASE,
 )
 _MONEY = re.compile(
-    r"经费|预算|设备费|专项资金|项目投资|投资额|总投资|募集资金|拨款|"
+    r"经费|预算|设备费|(?:仪器|设备)购置费|专项资金|项目投资|投资额|总投资|募集资金|拨款|"
     r"研发费用|研发支出|研发投入|限价|成交金额|budget|funding|allocation",
     re.IGNORECASE,
 )
@@ -310,10 +333,12 @@ def review_keys(dimension: Dimension, passage: str) -> tuple[str, ...]:
             return ("DIR-PARTIAL", "DIR-MENTION")
         return ("DIR-MENTION",) if material or method else ()
     if dimension is Dimension.PAIN:
-        if not _LIMIT.search(text) or re.search(
+        if re.search(
             r"产能|产量|产销|吨\s*/\s*年|无积压|无排队|未排队|无瓶颈|余量充足", text
         ):
             return ()
+        if not _LIMIT.search(text):
+            return ("PAIN-RULE-ONLY",) if sample and _MANUAL_SAMPLE.search(text) else ()
         if _SHARED.search(text) or re.search(r"须知|预约规则|须提前|至少提前", text):
             return ("PAIN-RULE-ONLY",)
         if not (sample or lab or method or _CHAIN.search(text)):
@@ -325,7 +350,8 @@ def review_keys(dimension: Dimension, passage: str) -> tuple[str, ...]:
             return keys
         return ("PAIN-PARTIAL-METRIC",)
     if dimension is Dimension.PURCHASING_POWER:
-        if _GROUP.search(text) or re.search(r"营业收入|营收|总资产|产能|总投资", text):
+        if (_GROUP.search(text) or re.search(r"营业收入|营收|总资产|产能|总投资", text)
+                or is_issuer_rd_expense_disclosure(text)):
             return ()
         if _MONEY.search(text) and (_AMOUNT.search(text) or _DEPARTMENT_ROW.search(text)):
             if lab and re.search(r"拨付|获批|下达|核定|预算归口|经费归属", text):
@@ -335,13 +361,20 @@ def review_keys(dimension: Dimension, passage: str) -> tuple[str, ...]:
             return ("PUR-WEAK",)
         return ()
     if dimension is Dimension.AUTOMATION:
-        if not _DIGITAL.search(text):
+        if not laboratory_automation(text):
             return ()
         keys = ("AUT-MENTION",)
-        if lab or sample or operation or _CHAIN.search(text):
+        operating_lab_system = any(
+            _OPERATING_LAB_SYSTEM.search(clause) and laboratory_automation(clause)
+            for clause in re.split(r"[，,。；;]", text)
+        )
+        if operating_lab_system or sample or method or operation or _CHAIN.search(text):
             keys += ("AUT-PARTIAL",)
-            if not _ASPIRATION.search(text) and re.search(
-                r"已(?:上线|部署|启用|接入|应用)|使用|采用|自动回传|in use|deployed", text
+            if not _ASPIRATION.search(text) and (
+                operating_lab_system
+                or re.search(
+                    r"已(?:上线|部署|启用|接入|应用)|使用|采用|自动回传|in use|deployed", text
+                )
             ):
                 keys += ("AUT-IN-USE",)
                 if re.search(r"样品(?:编号|id)|数据回传|仪器状态", text):
@@ -357,7 +390,7 @@ def review_keys(dimension: Dimension, passage: str) -> tuple[str, ...]:
             r"行业|政策|指导意见|工作方案|试点城市|已投产|已建成|已完工|中标|已交付", text
         ):
             return ()
-        if not (_PROJECT.search(text) or re.search(r"购置|采购|设备安装|扩容", text)):
+        if not (_PROJECT.search(text) or re.search(r"采购|设备安装|扩容", text)):
             return ()
         if lab or method or re.search(r"检测设备|实验设备|分析仪|测试仪", text):
             if re.search(r"负责|承担|获批立项|已启动|正在实施", text):
@@ -445,6 +478,7 @@ def _dimensions(value: str, academic: bool, topic: str) -> Iterator[Dimension]:
         yield Dimension.DIRECTION
     if (
         iteration
+        or (sample and _MANUAL_SAMPLE.search(value))
         or (sample or lab or method or work or chain or shared)
         and (_LIMIT.search(value) or re.search(r"(?:异常|不合格|失败).{0,15}复测", value))
     ):
@@ -465,6 +499,7 @@ def _dimensions(value: str, academic: bool, topic: str) -> Iterator[Dimension]:
             )
         )
         or _DEPARTMENT_ROW.search(value)
+        or (not academic and is_issuer_rd_expense_disclosure(value))
         or (
             _MONEY.search(value)
             and (
@@ -480,11 +515,20 @@ def _dimensions(value: str, academic: bool, topic: str) -> Iterator[Dimension]:
         yield Dimension.PURCHASING_POWER
 
     digital = bool(_DIGITAL.search(value))
-    if digital and (
-        context
-        or action
-        or re.search(
-            r"上线|部署|在用|运行|录入|回传|温度|压力|流量|temperature|pressure|flow rate", value
+    if (
+        (not academic and _QUALITY_SYSTEM.search(value) and _TEST_FACILITY.search(value))
+        or (academic and public_instrument_training(value))
+        or (
+            digital
+            and (
+                context
+                or action
+                or (not academic and industrial_automation_context(value))
+                or re.search(
+                    r"上线|部署|在用|运行|录入|回传|温度|压力|流量|temperature|pressure|flow rate",
+                    value,
+                )
+            )
         )
     ):
         yield Dimension.AUTOMATION
@@ -679,6 +723,17 @@ def _local_scope(scope: _Scope, passage: str, current: str) -> str:
     if _RELATED.search(value):
         return "separate"
     if scope.academic:
+        # An institution can name multiple teams in one article. An explicit
+        # change of team also scopes the following sentences until a reset.
+        for part in re.split(r"[，,：:\n]", passage):
+            clause = _compact(part)
+            for unit in (*scope.units, "同校", "该校", "本校", "我校", "我院", "该院"):
+                if clause.startswith(unit):
+                    clause = clause[len(unit):]
+                    break
+            team = _TEAM_LEAD.match(clause)
+            if team and team["name"] not in scope.names and team[0] not in scope.names:
+                return "other"
         for speaker in _SPEAKER.finditer(value):
             if speaker["professor"]:
                 if not speaker["professor"].removesuffix("副").endswith(scope.names):
@@ -760,6 +815,7 @@ def extract_signals(
     if len(topic) < 2 or topic in {"材料", "新材料", "材料科学", "研究", "测试"}:
         topic = ""
     current = "main"
+    title = document.title if document and scope.academic else ""
     if document and not snippet and _RELATED.search(document.title):
         current = "separate"
     for start, passage in (
@@ -790,6 +846,9 @@ def extract_signals(
             continue
         for dimension in _dimensions(value, scope.academic, topic):
             separate = current == "separate" or scope.shared_only
+            if (dimension is Dimension.AUTOMATION and scope.academic
+                    and public_instrument_training(f"{title}\n{passage}")):
+                separate = True
             bucket = selected.setdefault((dimension, separate), [])
             if len(bucket) >= 2 or any(
                 _compact(passage) == _compact(previous) or (offset + len(previous) > start)
@@ -802,6 +861,12 @@ def extract_signals(
     for (dimension, separate), passages in selected.items():
         for start, passage in passages:
             reason, next_step = review_guidance(dimension)
+            if dimension is Dimension.AUTOMATION:
+                if scope.academic and public_instrument_training(f"{title}\n{passage}"):
+                    reason = PUBLIC_TRAINING_REASON
+                    next_step = PUBLIC_TRAINING_NEXT_STEP
+                elif not scope.academic:
+                    reason = industrial_automation_context(passage) or reason
             if (
                 dimension is Dimension.PAIN
                 and not scope.academic

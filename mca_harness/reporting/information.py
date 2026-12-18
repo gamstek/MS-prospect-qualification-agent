@@ -42,6 +42,12 @@ from ..domain import (
     WindowStatus,
 )
 from ..errors import StoreError
+from ..evidence.automation_scope import (
+    AUTOMATION_CONTEXT_REASON,
+    PUBLIC_TRAINING_NEXT_STEP,
+    PUBLIC_TRAINING_REASON,
+    public_instrument_training,
+)
 from ..evidence.independence import distinct_source_families, independent_source_count
 from ..evidence.lab_capacity import PAIN_PRODUCTION_CAPACITY
 from ..evidence.verifier import citation_issue, scoring_source_issue, window_months_for
@@ -153,6 +159,18 @@ def _claim_lead(
     dubious = claim.dimension is Dimension.PAIN and (
         PAIN_PRODUCTION_CAPACITY in claim.reasons or bool(_CAPACITY.search(claim.quote))
     )
+    next_step = review_guidance(claim.dimension)[1]
+    automation_context = ""
+    if claim.dimension is Dimension.AUTOMATION and not accepted:
+        if opp.track is Track.ACADEMIC and public_instrument_training(
+            f"{doc.title}\n{claim.quote}"
+        ):
+            automation_context = PUBLIC_TRAINING_REASON
+            next_step = PUBLIC_TRAINING_NEXT_STEP
+            separate = True
+        elif AUTOMATION_CONTEXT_REASON in claim.reasons:
+            index = claim.reasons.index(AUTOMATION_CONTEXT_REASON)
+            automation_context = next(iter(claim.reasons[index + 1 :]), "")
     age = _time_note(
         util.parse_date(doc.publish_date),
         cutoff,
@@ -164,6 +182,8 @@ def _claim_lead(
         why = "产能表不能证明实验负担，本条只供复查，不计信息覆盖。"
     elif conflict:
         why = "证据存在冲突，需核对双方原文。"
+    elif automation_context:
+        why = automation_context
     elif separate:
         why = "主体、项目或范围不同，须另行核对。"
     elif not accepted:
@@ -188,7 +208,7 @@ def _claim_lead(
         excerpt=" … ".join(citation.quote for citation in claim.citations),
         locator=" / ".join(c.locator for c in claim.citations),
         reason=age + why,
-        next_step=review_guidance(claim.dimension)[1],
+        next_step=next_step,
         source_kind=doc.access_level.value_cn,
         title=doc.title,
         url=doc.url,

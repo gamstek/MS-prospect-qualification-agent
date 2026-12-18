@@ -537,7 +537,8 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
     react_requested = bool(use_react if explicit_react else agent_cfg.get("react_enabled", False))
     if read_ranking is None:
         previous_ranking = previous_runtime.get("read_ranking") if resume else None
-        read_ranking = previous_ranking or os.environ.get("MCA_READ_RANKING", "baseline")
+        default_ranking = "baseline" if resume else "rules"
+        read_ranking = previous_ranking or os.environ.get("MCA_READ_RANKING", default_ranking)
     read_ranking = read_ranking.strip().lower()
     try:
         if read_ranking not in {"baseline", "rules"}:
@@ -1006,6 +1007,21 @@ def _publication_evidence(config: Config, store: Store, views: Mapping[str, Any]
     return issues + original_issues, traceable
 
 
+def _add_presales_views(
+    config: Config, store: Store, run: Run, views: dict[str, Any], traceable: set[str],
+) -> None:
+    """Derive the same opportunity assessments for publication and standalone export."""
+    from .reporting.information import build_information_profiles
+    from .reporting.presales import build_presales_assessments
+
+    views["information_profiles"] = build_information_profiles(
+        run, config, views, traceable=traceable, read_text=store.get_verified_document_text,
+    )
+    views["presales_assessments"] = build_presales_assessments(
+        run, config, views, traceable=traceable,
+    )
+
+
 def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
                          reports_dir: Path, *, strict: bool, generation: dict[str, Any],
                          cancel_token: CancellationToken | None = None) -> dict:
@@ -1020,7 +1036,6 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         raise
     from .reporting import publish as publish_mod
     from .reporting import workbook as workbook_mod
-    from .reporting.information import build_information_profiles
     from .reporting.narrative import zhipu_report_writer
     from .reporting.q_radar import insert_report_intro, stage_q_card_radars
     from .reporting.reader import render_reader_report
@@ -1030,9 +1045,7 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         raise ContractError("报告可追溯性检查未通过：" + "; ".join(issues[:5]),
                             detail={"phase": "report_evidence", "issues": issues[:20]})
 
-    views["information_profiles"] = build_information_profiles(
-        run, config, views, traceable=traceable, read_text=store.get_verified_document_text,
-    )
+    _add_presales_views(config, store, run, views, traceable)
     generated_at = _now()
     radar_charts, images = stage_q_card_radars(
         staging, run, config, views, snapshot_id=snapshot.snapshot_id, traceable=traceable,
@@ -1073,7 +1086,8 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         opportunities=views["opportunities"], claims=views["claims"],
         documents=views["documents"], scores=views["scores"], gaps=views["gaps"],
         observations=views["observations"], tasks=views["tasks"], config=config,
-        information_profiles=views["information_profiles"])
+        information_profiles=views["information_profiles"],
+        presales_assessments=views["presales_assessments"])
     paths["workbook"] = str(exported)
 
     # publication gate: reports must be structurally valid and only cite
@@ -1112,6 +1126,25 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
             "maturity": profile.maturity,
         }
         for key, profile in views["information_profiles"].items()
+    }
+    metrics["presales_assessments"] = {
+        key: {
+            "verified_weight": row.verified_weight,
+            "available_weight": row.available_weight,
+            "information_weight": row.information_weight,
+            "match_strength": row.match_strength,
+            "lower": row.lower,
+            "upper": row.upper,
+            "verified_total": row.verified_total,
+            "scope_verified": row.scope_verified,
+            "compliance": row.compliance,
+            "window": row.window.value,
+            "business_tier": row.business_tier.value if row.business_tier else None,
+            "action": row.action,
+            "research_order": row.research_order,
+            "representative": row.representative,
+        }
+        for key, row in views["presales_assessments"].items()
     }
     metrics_path = staging / "metrics.json"
     util.save_json(metrics_path, metrics)
@@ -1182,17 +1215,14 @@ def export_workbook(run_dir: str | Path, out_path: str | Path) -> str:
             raise ContractError("工作簿可追溯性检查未通过：" + "; ".join(issues[:5]),
                                 detail={"issues": issues[:20]})
         from .reporting import workbook as workbook_mod
-        from .reporting.information import build_information_profiles
-
-        profiles = build_information_profiles(
-            run, config, views, traceable=traceable, read_text=store.get_verified_document_text,
-        )
+        _add_presales_views(config, store, run, views, traceable)
         path = workbook_mod.export_workbook(
             out_path, run=run, receipt=views["receipt"], entities=views["entities"],
             opportunities=views["opportunities"], claims=views["claims"],
             documents=views["documents"], scores=views["scores"], gaps=views["gaps"],
             observations=views["observations"], tasks=views["tasks"], config=config,
-            information_profiles=profiles)
+            information_profiles=views["information_profiles"],
+            presales_assessments=views["presales_assessments"])
         return str(path)
     finally:
         store.close()

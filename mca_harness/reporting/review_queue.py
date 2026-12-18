@@ -104,6 +104,10 @@ class ReviewSources:
                     self.hits[obs.opportunity_id, obs.observation_id].add(url)
                     self.hits[obs.opportunity_id, ""].add(url)
 
+    def document_target(self, document_id: str) -> str:
+        """Resolve a frozen document by identifier, with the review privacy checks."""
+        return _public_target(self.documents.get(document_id, ""))
+
     def target(self, key: str, lead: ReviewLead) -> str:
         """Return an encoded public destination or an empty string for plain text."""
         url = lead.url

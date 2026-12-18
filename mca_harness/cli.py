@@ -100,7 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-react", dest="react", action="store_false",
                        help="本批关闭 ReAct，回退启发式；可与 --llm 组合使用普通 LLM planner")
     p_run.add_argument("--read-ranking", choices=("baseline", "rules"),
-                       help="普通回读排序。rules 启用同主体和缺口排序试验，默认 baseline")
+                       help="普通回读默认 rules 混合排序，baseline 使用原顺序")
     p_run.add_argument("--academic-engine", choices=("native", "langgraph"),
                        help="学术对象编排引擎。首次运行时选择，默认 native")
     p_run.add_argument("--react-planning-output", choices=("json", "structured"),

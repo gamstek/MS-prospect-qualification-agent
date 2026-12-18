@@ -104,6 +104,7 @@ def _radar_evidence(
     score = reader.scores.get(key)
     by_id = {claim.claim_id: claim for claim in claims}
     levels: dict[Dimension, int | None] = dict.fromkeys(DIMENSIONS)
+    fact_counts: dict[Dimension, int] = {}
     if score and score.track == opportunity.track and score.run_id == reader.run.run_id:
         for dim in DIMENSIONS:
             row = score.dimensions.get(dim.value)
@@ -113,6 +114,8 @@ def _radar_evidence(
                 conflicts.add(dim)
             if dim not in conflicts:
                 levels[dim] = _verified_anchor(row, by_id, reader)
+                if levels[dim] is not None:
+                    fact_counts[dim] = len(set(row.claim_ids))
     covered = sum(
         reader.config.rubric.weight(opportunity.track.value, dim.value)
         for dim, level in levels.items()
@@ -125,6 +128,8 @@ def _radar_evidence(
         attempted=receipt["attempted"],
         registered=receipt["total"],
         simulated=receipt["fixture_attempted"],
+        fact_counts=fact_counts,
+        probe_auditable=reader.card_activity[key].auditable,
     )
 
 
@@ -220,8 +225,9 @@ def insert_report_intro(markdown: str, charts: Sequence[str]) -> str:
         "无法估分时虚线向内折返，不画点，表中用横线表示。预估不影响正式评分或排序。"
         "冲突维度保留提示，不绘制已核档位。"
         "加权证据覆盖率为已核维度的权重之和。"
-        "同一原件可支持多个维度，同卡支持数只统计与该卡核验问题匹配的证据，每维按卡去重。"
-        "实查按已启动外部首查的 Q 卡计数，模拟另列。"
+        "“依据 / 待查”列按维度统计已核档位引用的不同事实，缺档时列出待核内容。"
+        "详报中的同卡支持须匹配该卡的核验问题，跨卡引用仍可作为评分依据。"
+        "Q 卡实查按外部首查启动回执计数，模拟另列，缺少回执时标明。"
     )
     intro = "\n\n".join((*charts, caption))
     return f"{title}\n\n{intro}\n\n{content.lstrip()}"

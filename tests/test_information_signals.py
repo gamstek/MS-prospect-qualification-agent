@@ -10,6 +10,7 @@ from mca_harness.reporting.information_signals import (
     document_scope,
     extract_signals,
     review_guidance,
+    review_keys,
 )
 from mca_harness.reporting.information_types import InformationSignal
 
@@ -59,6 +60,40 @@ def _dimensions(signals: tuple[InformationSignal, ...]) -> set[Dimension]:
 
 
 class InformationSignalsTests(unittest.TestCase):
+    def test_adjacent_lab_cannot_supply_another_teams_review_estimates(self) -> None:
+        doc = replace(_PAPER, doc_type=DocType.NEWS)
+        other = (
+            "示例大学示例甲教授介绍会议。示例大学示例乙课题组制备了钛合金试样。"
+            "试样排队等候上机。示例乙教授团队获批设备购置费30万元。"
+        )
+        target = "示例大学示例甲课题组制备了三批陶瓷试样，并用XRD完成了表征。"
+        self.assertFalse(_extract(other, _SCHOLAR, doc))
+        rows = _extract(other + target, _SCHOLAR, doc)
+        self.assertEqual(_dimensions(rows), {Dimension.DIRECTION, Dimension.INTEGRATION})
+        self.assertEqual({row.excerpt for row in rows}, {target})
+        for prefix in ("同校", "该校", "我院"):
+            with self.subTest(prefix=prefix):
+                text = other.replace("示例大学示例乙", prefix + "示例乙")
+                self.assertFalse(_extract(text, _SCHOLAR, doc))
+        pronoun = "我们课题组完成了陶瓷样品测试。"
+        rows = _extract("示例大学示例甲主持。" + pronoun, _SCHOLAR, doc)
+        self.assertIn(pronoun, {row.excerpt for row in rows})
+
+    def test_manual_sample_handling_and_equipment_fee_are_independent_leads(self) -> None:
+        manual = "每批试样均需逐件手动装样。"
+        fee = "课题组获批设备购置费30万元。"
+        results = _extract(manual + fee, _SCHOLAR, _PAPER)
+        self.assertEqual(
+            {(s.dimension, s.excerpt) for s in results},
+            {(Dimension.PAIN, manual), (Dimension.PURCHASING_POWER, fee)},
+        )
+        self.assertEqual(review_keys(Dimension.PAIN, manual), ("PAIN-RULE-ONLY",))
+        self.assertEqual(review_keys(Dimension.PAIN, "试样无需逐件手动装样。"), ())
+        self.assertEqual(review_keys(Dimension.PAIN, "试样逐件手动装样，余量充足。"), ())
+        self.assertEqual(review_keys(Dimension.WILLINGNESS, fee), ())
+        self.assertTrue(review_keys(Dimension.WILLINGNESS, "课题组拟购置衍射仪。"))
+        self.assertFalse(_extract("每批试样均制备三份。", _SCHOLAR, _PAPER))
+
     def test_review_guidance_and_document_scope(self) -> None:
         for dimension in Dimension:
             reason, next_step = review_guidance(dimension)
