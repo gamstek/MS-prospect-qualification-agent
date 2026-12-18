@@ -10,28 +10,55 @@ from urllib.parse import urlsplit
 
 from .. import util
 from ..academic_papers import (
-    indexed_author_affiliation_matches, is_indexed_paper,
-    PAPER_NEED_LEAD, describe_paper_methods, paper_identity, paper_manual_review_rows, paper_need_quote,
-    paper_original_review_rows, paper_task_material,
+    PAPER_NEED_LEAD,
+    describe_paper_methods,
+    indexed_author_affiliation_matches,
+    is_indexed_paper,
+    paper_identity,
+    paper_manual_review_rows,
+    paper_need_quote,
+    paper_original_review_rows,
+    paper_task_material,
 )
 from ..decision.pilot import BOTTLENECK_FACTS, MATERIAL_TASK_FACTS, build_pilot_plan
 from ..decision.workflow import ORIGINAL_LEVELS, bound_procurement, scope_claims, workflow_enabled
-from ..domain import AccessLevel, ClaimStatus, Dimension, DocType, ObsStatus, RC, Support, Tier, Track, WindowStatus
+from ..domain import (
+    RC,
+    AccessLevel,
+    ClaimStatus,
+    Dimension,
+    DocType,
+    ObsStatus,
+    Support,
+    Tier,
+    Track,
+    WindowStatus,
+)
 from ..errors import StoreError
 from ..evidence.verifier import citation_issue
 from ..experiment_review import experiment_review, find_experiment_focus
 from ..operation_timeline import STAGE_LABELS
 from ..runtime.affiliation_conflict import (
-    AFFILIATION_SCOPE, academic_affiliation_candidates, classify_academic_affiliation,
+    AFFILIATION_SCOPE,
+    academic_affiliation_candidates,
+    classify_academic_affiliation,
 )
 from ..tools.connectors.academic_portal import campus_root
 from ..tools.connectors.procurement import labelled_lot_refs
+from .information_types import LEVEL_LABELS, InformationProfile, ReviewLead
+from .presales import COMPLIANCE_LABELS, PresalesAssessment, build_presales_assessments
 from .publish import reader_source_target
 from .report import (
-    _closed_window_action, _fmt_num, _is_hard_risk, _plain_text,
-    _risk_code, _risk_text, _tiered_scores, _window_deadline_text,
+    _closed_window_action,
+    _fmt_num,
+    _is_hard_risk,
+    _plain_text,
+    _risk_code,
+    _risk_text,
+    _tiered_scores,
+    _window_deadline_text,
 )
-
+from .review_queue import ReviewSources, highlights, level_label, review_text, scoring_status
 
 _TOPICS = {
     "association": (Dimension.DIRECTION,),
@@ -56,7 +83,9 @@ _CONTRIBUTION = re.compile(r"^作者贡献.{0,10}[：:]")
 _RESEARCH_FIELDS = re.compile(r"研究方向|研究领域|研究侧重|理论模拟|理论研究|理论建模|理论机制|计算|拓扑|磁性|模型|模拟")
 _MEASUREMENT = re.compile(r"低温测量|红外测量|拉曼测量|XRD\s*测量|衍射测量|输运测量|力学测试|测厚|质检测量")
 _INTERNAL_KEY = re.compile(r"\b(?:(?:QT|ED|OBS|O-ACA|O-IND|C-O-ACA|C-O-IND)-[A-Za-z0-9-]+|[a-f0-9]{64})\b")
-_PAGE = re.compile(r"^(?:(?:PDF\s*)?(?:第\s*)?(\d+)\s*页|(?:p(?:age)?\.?\s*)(\d+)(?!\d))", re.I)
+_PAGE = re.compile(
+    r"^(?:(?:PDF\s*)?(?:第\s*)?(\d+)\s*页|(?:p(?:age)?\.?\s*)(\d+)(?!\d))", re.IGNORECASE
+)
 _UNSET = {None, "", "—", "待核", "待定位", "unknown", "pending"}
 _PROCUREMENT_FACT = "willingness.procurement_event"
 _FUNDING_FACTS = {
@@ -66,6 +95,10 @@ _FUNDING_FACTS = {
 _CARD_COVERAGE_LABELS = {
     "verified": "有支持证据", "no_support": "已查，未获支持证据", "unavailable": "来源受限",
     "pending": "待核验", "not_applicable": "当前机会不适用",
+}
+_FIRST_PROBE_LABELS = {
+    "pending": "待首查", "prerequisite": "缺首查前置条件", "no_source": "待首查 · 无可用入口",
+    "fixture": "离线模拟核验",
 }
 
 
@@ -172,6 +205,8 @@ def _named_document_link(document, locator=""):
 class _ReaderReport:
     def __init__(self, run, config, views, track, traceable, read_document, *,
                  read_affiliation_document=None):
+        from .card_activity import report_card_activity
+
         self.run = run
         self.config = config
         self.track = track
@@ -184,6 +219,8 @@ class _ReaderReport:
         self.order.extend(sorted(self.opportunities.keys() - self.scores.keys()))
         self.documents = views["documents"]
         self.traceable = traceable
+        self._assessment_views = views
+        self._presales: Mapping[str, PresalesAssessment] | None = None
         self.read_document = read_document
         self.read_affiliation_document = read_affiliation_document or read_document
         self.paper_methods = {}
@@ -191,6 +228,14 @@ class _ReaderReport:
         self.facts = defaultdict(list)
         self.claims = {}
         self.observations = views["observations"]
+        profiles = views.get("information_profiles", {})
+        self.information_profiles: Mapping[str, InformationProfile] = (
+            profiles if isinstance(profiles, Mapping) else {}
+        )
+        self.review_sources = (
+            ReviewSources(self.documents.values(), self.observations)
+            if self.information_profiles else None
+        )
         observations_by_opportunity = defaultdict(list)
         for observation in self.observations:
             observations_by_opportunity[observation.opportunity_id].append(observation)
@@ -212,7 +257,7 @@ class _ReaderReport:
         self.tasks = views.get("tasks", ())
         self.research_comparisons = defaultdict(list)
         self.review_need_leads = defaultdict(list)
-        self.q_card_coverage = {}
+        recorded = {}
         for event in views.get("events", ()):
             payload = event.get("payload") or {}
             if not isinstance(payload, Mapping):
@@ -226,12 +271,263 @@ class _ReaderReport:
                     if isinstance(lead, Mapping) and lead.get("document_id") in read_ids
                 )
             if (event.get("event_type") == "q_card_coverage"
+                    and event.get("run_id", run.run_id) == run.run_id
                     and event.get("opportunity_id") in self.opportunities):
-                self.q_card_coverage[event["opportunity_id"]] = payload
+                recorded[event["opportunity_id"]] = payload
+        self.card_activity = report_card_activity(
+            run, config, views, self.opportunities, self.entities, traceable, recorded,
+        )
+        self.q_card_coverage = {
+            key: activity.receipt for key, activity in self.card_activity.items()
+        }
+        self.historical_card_coverage = {
+            key: value for key, value in recorded.items()
+            if key not in self.card_activity or not self.card_activity[key].auditable
+        }
+
+    def _semantic_disclosure(self, key: str, *, detailed: bool) -> list[str]:
+        """Show scoped machine interpretations and their original sources for human review."""
+        from ..runtime.semantic_claims import AXIS_CHECKS
+
+        score = self.scores.get(key)
+        rows = []
+        for claim in self.claims.values():
+            if claim.opportunity_id != key or claim.run_id != self.run.run_id:
+                continue
+            reasons = set(claim.reasons)
+            if not reasons.intersection({
+                "AXIS_SEMANTIC_REVIEWED", "AXIS_SEMANTIC_PENDING", "AXIS_SEMANTIC_CONFLICT",
+                "WORKFLOW_EQUIVALENCE_SUPPORTED", "WORKFLOW_EQUIVALENCE_REVIEWABLE",
+            }):
+                continue
+            dimension = claim.dimension
+            item = score.dimensions.get(dimension.value) if score else None
+            source = self.documents.get(claim.document_id)
+            if source is None or source.run_id != self.run.run_id:
+                continue
+            cited = item and item.anchor is not None and claim.claim_id in item.claim_ids
+            if claim.status != ClaimStatus.ACCEPTED:
+                status = "待人工判断，未计分"
+            elif self.traceable is not None and claim.claim_id not in self.traceable:
+                status = "出处待复查"
+            elif cited:
+                status = f"评分已引用，维度 {item.anchor} 档"
+            else:
+                status = "评分未引用"
+            link = _claim_link(source, claim) or "原件链接待核"
+            line = f"- **{dimension.value_cn} · {status}** {link}"
+            if detailed:
+                fact = review_text(claim.fact, 160) or "请查阅原件"
+                quote = review_text(claim.quote, 240) or "请查阅原件"
+                location = review_text(claim.locator, 60)
+                if location:
+                    line += f" · {_text(location)}"
+                label = "系统解读" if claim.status == ClaimStatus.ACCEPTED else "待核解读"
+                caution = "原文含否定或中止条件。" if "AXIS_SEMANTIC_CONFLICT" in reasons else ""
+                line += (
+                    f"\n  - 原文摘录「{_text(quote)}」"
+                    f"\n  - {label}「{_text(fact)}」"
+                    f"\n  - 复核要点　{caution}{AXIS_CHECKS[dimension]}。"
+                )
+            rows.append(line)
+        if not rows:
+            return []
+        return [
+            "**七维语义判断 · 请人工复核**", "",
+            "以下资料含系统对原文的语义判断。请结合原件及上下文决定采纳、退回或补证。"
+            "机器评分仅供售前筛选，待核项不作零分或反证。", "",
+            *dict.fromkeys(rows), "",
+        ]
 
     def q_card_coverage_lines(self, key: str, *, detailed: bool = False) -> list[str]:
-        """Display the latest ledger receipt for the opportunity's research cards."""
-        coverage = self.q_card_coverage.get(key) or {}
+        """Append review material only at the shared post-draft publication step."""
+        lines = self.presales_lines(key, detailed=detailed)
+        lines.extend(self._card_progress_lines(key, detailed=detailed))
+        lines.extend(self._semantic_disclosure(key, detailed=detailed))
+        profile = self.information_profiles.get(key)
+        if (
+            not isinstance(profile, InformationProfile)
+            or profile.opportunity_id != key
+            or not self.review_sources
+        ):
+            return lines
+        maturity = _text(review_text(profile.maturity, 80) or "待核")
+        levels = "、".join(
+            f"{dim.value_cn} {level_label(profile.levels.get(dim, 0), short=True)}"
+            for dim in Dimension
+        )
+        lines.extend([
+            (
+                f"**信息覆盖** {profile.covered}/{len(Dimension)} 维，"
+                f"加权 {profile.coverage_percent}%。**冻结业务成熟度** {maturity}"
+            ),
+            "",
+            f"**信息证据等级（L0–L5）** {levels}。",
+            "",
+        ])
+        if detailed:
+            legend = "、".join(level_label(i) for i in range(len(LEVEL_LABELS)))
+            lines.extend([f"{legend}。信息等级仅供复核，不改变业务评分与准入。", ""])
+        score = self.scores.get(key)
+        for lead in profile.leads:
+            if lead.level == 0 and scoring_status(lead, score) == "冻结评分已引用":
+                lines.extend([
+                    (
+                        f"**冻结引用需复查 · {lead.dimension.value_cn}** "
+                        f"{_text(review_text(lead.reason, 90))} 图中仍显示原批次的档位。"
+                    ),
+                    "",
+                ])
+        chosen = highlights(profile, score, self.review_sources)
+        for separate, title in ((False, "人工复核"), (True, "独立范围（不计入本机会）")):
+            group = [lead for lead in chosen if lead.separate == separate]
+            if group:
+                lines.extend([f"**{title}**", ""])
+                for lead in group if detailed else group[:1]:
+                    lines.append(self._review_line(key, lead, detailed=detailed))
+                lines.append("")
+        if detailed and chosen:
+            lines.extend(["全部线索及来源见导出表「人工复核」。", ""])
+        return lines
+
+    @property
+    def presales(self) -> Mapping[str, PresalesAssessment]:
+        """Read the projection lazily, independently of model brief construction."""
+        if self._presales is None:
+            supplied = self._assessment_views.get("presales_assessments")
+            if isinstance(supplied, Mapping):
+                self._presales = supplied
+            elif self.information_profiles and self.traceable is not None:
+                self._presales = build_presales_assessments(
+                    self.run, self.config, self._assessment_views, traceable=self.traceable or (),
+                )
+            else:
+                self._presales = {}
+        return self._presales
+
+    def presales_queue_lines(self, *, limit: int | None = None) -> list[str]:
+        """Render the ordered research actions separately from formal score ranks."""
+        lines = []
+        for track in self.tracks:
+            entries = sorted(
+                (
+                    a for key, a in self.presales.items()
+                    if key in self.opportunities and a.track == track
+                    and a.research_order is not None
+                ),
+                key=lambda a: a.research_order,
+            )
+            if entries:
+                lines.extend([f"**{track.value_cn}研究行动队列**", ""])
+                lines.extend(
+                    f"- 第 {a.research_order} 位 · {self.label(a.opportunity_id)} · "
+                    f"{a.action_label}。{a.next_question}"
+                    for a in entries[:limit]
+                )
+                lines.append("")
+        return lines
+
+    def presales_lines(self, key: str, *, detailed: bool = False) -> list[str]:
+        """Render one assessment for the brief and both detailed report paths."""
+        row = self.presales.get(key)
+        if row is None:
+            return []
+        action = (
+            f"**售前行动 · {row.action_label}** {row.reason} **下一步** {row.next_question}"
+        )
+        if row.next_original:
+            action += f" **下份原件** {row.next_original}"
+        if row.deadline:
+            deadline = _text(review_text(row.deadline, 60))
+            timezone = _text(review_text(row.deadline_tz, 60))
+            action += f" **记录截止** {deadline}（{timezone}）"
+        checked = (
+            f"**已核分数** {_fmt_num(row.verified_total)}/100"
+            if row.verified_total is not None
+            else f"**已核区间** {_fmt_num(row.lower)}–{_fmt_num(row.upper)}/100"
+        )
+        qualification = (
+            "已核执行主体" if row.scope_verified else "对象级研究线索，执行主体待核"
+        )
+        strength = (
+            f"可评部分 {row.match_strength:.1f}/100"
+            if row.match_strength is not None else "暂不出分，需方向有档且至少两维有档"
+        )
+        coverage = (
+            f"覆盖 {row.available_weight}%，其中 {row.verified_weight}% 已核，"
+            f"另 {row.available_weight - row.verified_weight}% 为待核预估"
+        )
+        interval_note = (
+            "。区间由缺项在 0–5 档内取值得到" if row.verified_total is None else ""
+        )
+        lines = [
+            action, "",
+            f"{checked}{interval_note}。**合规** {COMPLIANCE_LABELS[row.compliance]}。"
+            f"**窗口** {row.window.value_cn}。", "",
+            f"**研究初评** {strength}，{coverage}。{qualification}。", "",
+        ]
+        if detailed and row.representative and len(self.order) > 1:
+            lines.extend(["**代表机会** 本对象的代表记录。", ""])
+        if row.research_order is not None:
+            lines.extend([f"**本轨研究次序** 第 {row.research_order} 位。", ""])
+        if row.review_upgrades:
+            dims = "、".join(dim.value_cn for dim in row.review_upgrades)
+            lines.extend([f"**高于已核值的待核线索** {dims}，沿用已核档位。", ""])
+        if row.axes and (detailed or row.match_strength is None):
+            sources = self.review_sources or ReviewSources(
+                self.documents.values(), self.observations,
+            )
+            for axis in row.axes:
+                status = {
+                    "estimated": "待核预估",
+                    "verified": "已核反证" if axis.anchor == 0 else "已核",
+                }[axis.status]
+                urls = [sources.document_target(doc_id) for doc_id in axis.document_ids]
+                links = [
+                    f"[来源 {idx}](<{url}>)" for idx, url in enumerate(
+                        dict.fromkeys(url for url in (*urls, axis.source_url) if url), 1
+                    )
+                ] if detailed else []
+                line = f"- {axis.dimension.value_cn} {axis.anchor} 档（{status}）"
+                if axis.locator and detailed:
+                    line += f" · {_text(review_text(axis.locator, 60))}"
+                lines.append(" · ".join([line, *links]))
+            lines.append("")
+        return lines
+
+    def _review_line(self, key: str, lead: ReviewLead, *, detailed: bool) -> str:
+        """Quote one passage, keeping its attribution and verification needs together."""
+        kind = review_text(lead.source_kind, 28) or "来源待核"
+        location = review_text(lead.locator, 60 if detailed else 24)
+        target = self.review_sources.target(key, lead) if self.review_sources else ""
+        source = _text(kind)
+        if target:
+            if lead.document_id:
+                source = _document_link(self.documents[lead.document_id], kind, location)
+            else:
+                source = f"[{source}](<{target}>)"
+        excerpt = review_text(lead.excerpt, 140 if detailed else 46)
+        reason = review_text(lead.reason, 85 if detailed else 32)
+        action = review_text(lead.next_step, 85 if detailed else 32)
+        status = scoring_status(lead, self.scores.get(key))
+        estimate = self.information_profiles[key].estimate_for(lead)
+        proposal = (
+            f" **预估 {estimate.anchor} 档（待复核）** {_text(review_text(estimate.basis, 90))}。"
+            if estimate else ""
+        )
+        return (
+            f"- **{lead.dimension.value_cn} · {status}** {level_label(lead.level)} · "
+            f"{source} · {_text(location or '位置待核')}。"
+            f"「{_text(excerpt or '摘录待核')}」{proposal}"
+            f" **待核原因** {_text(reason or '需核对适用范围')} "
+            f"**下一步** {_text(action or '回查对应原件')}"
+        )
+
+    def _card_progress_lines(self, key: str, *, detailed: bool) -> list[str]:
+        """Show the same first-probe audit as the radar, identifying legacy-only data."""
+        activity = self.card_activity.get(key)
+        historical = self.historical_card_coverage.get(key)
+        coverage = historical or self.q_card_coverage.get(key) or {}
         cards = coverage.get("cards") or ()
         if not isinstance(cards, (list, tuple)):
             return []
@@ -241,17 +537,58 @@ class _ReaderReport:
             return []
         attempted = coverage.get("attempted")
         if type(attempted) is not int or not 0 <= attempted <= len(rows):
-            attempted = sum(type(row.get("observations")) is int and row["observations"] > 0
+            attempted = sum(type(row.get("requests")) is int and row["requests"] > 0
                             for row in rows)
-        verified = sum(row.get("status") == "verified" for row in rows)
-        lines = [f"**Q 卡核验进度** 登记 {len(rows)} 张，已实查 {attempted} 张，"
-                 f"其中 {verified} 张取得支持证据。", ""]
+        rebuttals = activity.rebuttals if activity is not None else frozenset()
+        verified = sum(row.get("status") == "verified" and row.get("support_dimensions") != []
+                       for row in rows)
+        first_probe_counts = {state: sum(row.get("first_probe_status") == state for row in rows)
+                              for state in _FIRST_PROBE_LABELS}
+        proof = (f"有支持证据 {verified} 张" if any("first_probe_status" in row for row in rows)
+                 else f"其中 {verified} 张取得支持证据")
+        totals = [f"登记 {len(rows)} 张"]
+        if historical or (activity and activity.auditable):
+            totals.append(f"已实查 {attempted} 张")
+        totals.append(proof)
+        if rebuttals:
+            totals.append(f"有已核反证 {len(rebuttals)} 张")
+        totals.extend(f"{label} {first_probe_counts[state]} 张"
+                      for state, label in _FIRST_PROBE_LABELS.items() if first_probe_counts[state])
+        source = "按本机会外部传输启动回执统计。"
+        if historical:
+            source = "历史 Q 卡回执记载（缺少可关联的任务或传输审计，原统计未复核）"
+            if activity:
+                sent, total = activity.receipt["attempted"], activity.receipt["total"]
+                source = f"按传输回执可核实 {sent} / {total} 张。" + source
+        elif activity and not activity.auditable:
+            source = "缺少首查回执，实查数量待核。"
+        lines = ["**Q 卡核验进度** " + source + "，".join(totals) + "。", ""]
         if detailed:
             lines.extend(["| Q 卡 | 核验事项 | 状态 | 说明 |", "| --- | --- | --- | --- |"])
             for row in rows:
                 title = _text(util.public_event_text(row.get("task"), 120) or "核验事项待补充")
                 status = _CARD_COVERAGE_LABELS.get(str(row.get("status") or ""), "状态待核")
-                reason = _text(util.public_event_text(row.get("reason"), 180) or "—")
+                reasons = [row.get("reason")]
+                positive = row.get("status") == "verified" and row.get("support_dimensions") != []
+                if row.get("status") == "verified" and not positive:
+                    status, reasons = "未列正向支持", ["旧回执未列出正向支持维度。"]
+                if row["card_id"] in rebuttals:
+                    status = f"{status} / 有已核反证" if positive else "有已核反证"
+                    reasons = (reasons if positive else []) + ["本卡原件中有已核反证。"]
+                first_probe = _FIRST_PROBE_LABELS.get(str(row.get("first_probe_status") or ""))
+                if not historical and row.get("first_probe_status") == "sent":
+                    status = "已实查 / " + status.removeprefix("已查，")
+                    reasons.insert(0, row.get("first_probe_reason"))
+                elif first_probe:
+                    if positive or row["card_id"] in rebuttals:
+                        status = f"{status} / {first_probe}"
+                        reasons.append(row.get("first_probe_reason"))
+                    else:
+                        status = first_probe
+                        if row.get("first_probe_reason"):
+                            reasons = [row["first_probe_reason"]]
+                explanation = " ".join(util.public_event_text(item, 180) for item in reasons)
+                reason = _text(explanation or "—")
                 lines.append(f"| {row['card_id']} | {title} | {status} | {reason} |")
             lines.append("")
         return lines
@@ -595,16 +932,16 @@ class _ReaderReport:
                 since = _text(diagnosis.current_since)
                 start = f"自 {since} 年起" if re.fullmatch(r"\d{4}", since) else f"自 {since} 起" if since else ""
                 old_end = f"至 {until} 年" if re.fullmatch(r"\d{4}", until) else f"至 {until}"
-                return [f"**任职变更** 官方资料记载其在输入单位{old_end}任职，{start}在{site}任职。"
-                        f"本次仍按{supplied}口径评估。{f' {origin}' if origin else ''}", ""]
-            return [f"**现任单位线索** 官方资料列出的现任单位为{site}。与输入记录的历史关系仍待核实。"
-                    f"本次沿用{supplied}。{f' {origin}' if origin else ''}", ""]
+                return [(f"**任职变更** 官方资料记载其在输入单位{old_end}任职，{start}在{site}任职。"
+                        f"本次仍按{supplied}口径评估。{f' {origin}' if origin else ''}"), ""]
+            return [(f"**现任单位线索** 官方资料列出的现任单位为{site}。与输入记录的历史关系仍待核实。"
+                    f"本次沿用{supplied}。{f' {origin}' if origin else ''}"), ""]
         origin = _named_document_link(diagnosed[0]) if include_source else ""
-        return ["**任职待核** 已回读同名官方资料，当前单位或任职时段仍待核实。"
-                f"本次沿用输入单位。{f' {origin}' if origin else ''}", ""]
+        return [("**任职待核** 已回读同名官方资料，当前单位或任职时段仍待核实。"
+                f"本次沿用输入单位。{f' {origin}' if origin else ''}"), ""]
 
     def overview(self, keys, *, summary=False):
-        lines = []
+        lines = self.presales_queue_lines(limit=5) if summary else []
         for key in keys:
             lines.extend(self.heading(key))
             opp = self.opportunities[key]
@@ -614,7 +951,10 @@ class _ReaderReport:
             plans = self.evidence(key, "intent")
             demands = self.evidence(key, "need")
             funding = self.funding(key)
-            if stop := self.exclusion(key):
+            assessment = self.presales.get(key)
+            if assessment and (score or assessment.action != "identify"):
+                decision = f"{assessment.action_label}。{assessment.reason}"
+            elif stop := self.exclusion(key):
                 decision = stop
             elif workflow and workflow.need.status == "passed" and workflow.pilot:
                 tier = "列入优先跟进名单，" if score and score.tier == Tier.PRIORITY else ""
@@ -710,6 +1050,7 @@ class _ReaderReport:
         if Track.INDUSTRY in self.tracks:
             lines.extend(["产业方向按法人、实施基地和具体项目核对。年报用于确认主营业务和经营规模，项目及采购文件用于核实执行单位、建设标的和投入安排，检测或放行记录用于评估实际工作负荷。", ""])
         lines.extend(["评估依次考察执行主体、建设意愿和可验证需求。试点建议由同一执行单位和项目下的工序记录、实施权限及验收条件共同支撑。", ""])
+        lines.extend(self.presales_queue_lines())
         for key in self.order:
             if coverage := self.q_card_coverage_lines(key, detailed=True):
                 lines.extend([*self.heading(key), *coverage])
@@ -829,8 +1170,13 @@ class _ReaderReport:
                     links = " · ".join(link for claim in sources
                                        if (link := _claim_link(self.documents.get(claim.document_id), claim)))
                     if links:
-                        lines.extend(["**论文署名与归属证据** 署名记录可用于交叉核对任职单位。样品制备和测量责任应结合方法、作者贡献及具体实验记录确认。"
-                                      f" {links}", ""])
+                        lines.extend([
+                            (
+                                "**论文署名与归属证据** 署名记录可用于交叉核对任职单位。"
+                                f"样品制备和测量责任应结合方法、作者贡献及具体实验记录确认。 {links}"
+                            ),
+                            "",
+                        ])
                 if not (identity or areas or experiments or theory):
                     lines.extend([self.finding(claim) for claim in self.distinct_findings(facts, limit=2)])
                 if papers := self.paper_detail(key, "\n".join(lines)):
@@ -1032,8 +1378,8 @@ class _ReaderReport:
             return []
         technique = f"，以论文记载的 {_text(focus.technique)} 表征为核查入口" if focus.technique else ""
         source = _link(self.documents[focus.document_id].url, "核对论文方法和分工")
-        lines = [f"**代表性样品及流程核查** 建议选取同一批 {_text(focus.sample)} 样品{technique}。"
-                 f"以制样、送测、实验及结果回传的时间记录为依据，判断实际等待环节与责任单位。{' ' + source if source else ''}", ""]
+        lines = [(f"**代表性样品及流程核查** 建议选取同一批 {_text(focus.sample)} 样品{technique}。"
+                 f"以制样、送测、实验及结果回传的时间记录为依据，判断实际等待环节与责任单位。{' ' + source if source else ''}"), ""]
         outcomes = {
             "unavailable": "来源未给出可用结果。",
             "no_match": "未检得相关记录。",
@@ -1047,8 +1393,13 @@ class _ReaderReport:
             lines.extend(["**现有运行资料的适用性**", ""])
             for item in review["observations"]:
                 read_note = "已回读的原件仍不足以确定受阻环节。" if item.get("read_document_ids") else ""
-                lines.extend([f"从{routes[item['phase']]}查得的情况。{outcomes[item['state']]}{read_note}"
-                              f" 观察记录 `{_text(item['observation_id'])}`。", ""])
+                lines.extend([
+                    (
+                        f"从{routes[item['phase']]}查得的情况。{outcomes[item['state']]}{read_note}"
+                        f" 观察记录 `{_text(item['observation_id'])}`。"
+                    ),
+                    "",
+                ])
         if timeline := review["timeline"]:
             lines.extend([f"**批次 {_text(timeline['batch'])} 的原件记录**", ""])
             for stage, entry in timeline["known"].items():
@@ -1132,10 +1483,70 @@ class _ReaderReport:
             lines.extend(["**试点可行性判断** 建议先取得可重复的运行基线，并由实际使用单位确认样品范围、数据授权和验收责任。首轮验证可比较周转时间、人工处理量及复检或报告退回次数，目标值根据基线与使用方商定。", ""])
         return lines or ["需求要从实际实验或检测环节核实。"]
 
+    def verification_questions(self, key: str) -> list[str]:
+        """List internal questions for unresolved dimensions of this opportunity only.
+
+        Args:
+            key: Opportunity ID in the frozen report.
+
+        Returns:
+            Markdown lines for the detailed report. This step does not contact
+            anyone, request documents or change any evidence or score.
+        """
+        score = self.scores.get(key)
+        opp = self.opportunities[key]
+        entity = self.entities.get(opp.entity_id)
+        if (
+            not score
+            or not entity
+            or score.opportunity_id != key
+            or score.track != opp.track
+            or entity.track != opp.track
+            or not (score.run_id == opp.run_id == entity.run_id == self.run.run_id)
+            or self.exclusion(key)
+            or opp.window_status == WindowStatus.CLOSED_PENDING_RESULT
+            or util.deadline_state(opp.window_deadline, self.run.cutoff_date) == "expired"
+        ):
+            return []
+        heading = "**售前待核问题（仅供内部复核）**"
+        if entity.identity_status == "ambiguous":
+            return [heading, "", "- 哪份任职或登记原件可以排除同名主体？", ""]
+        academic = opp.track == Track.ACADEMIC
+        questions = {
+            Dimension.DIRECTION: (
+                "代表性实验中，课题组和共享平台各自承担了哪些制样或测试步骤？"
+                if academic else "哪座基地、哪个部门实际承担这批材料的试制或质检？"
+            ),
+            Dimension.PAIN: (
+                "同类样品每周有多少批，送样到上机通常等待多久，哪些需要复测？"
+                if academic else "同类批次从送检到放行耗时多久，等待或返工集中在哪一步？"
+            ),
+            Dimension.PURCHASING_POWER: (
+                "哪份课题任务书列有设备费，金额、执行期和预算归口分别是什么？"
+                if academic else "本基地是否有获批的设备专项，核定金额和预算归口是什么？"
+            ),
+            Dimension.AUTOMATION: "哪些步骤已用设备或软件自动执行，有无脱敏运行记录？",
+            Dimension.WILLINGNESS: "本项目有无正式建设或采购文件，最新进度和有效期限如何？",
+            Dimension.INTEGRATION: "在用仪器怎样接收样品编号、导出结果，支持哪些接口和格式？",
+            Dimension.COMPLIANCE: "谁能授权使用试点数据，部署地点、访问和留存有哪些限制？",
+        }
+        rows = []
+        for dim, question in questions.items():
+            result = score.dimensions.get(dim.value)
+            if result and RC.R_CONFLICT in result.notes:
+                question = "冲突原件的适用单位、项目范围和生效时间分别是什么？"
+            elif result and result.anchor is not None:
+                continue
+            rows.append(f"- **{dim.value_cn}** {question}")
+        return [heading, "", *rows, ""] if rows else []
+
     def follow_up(self, keys, *, detailed=False):
         lines = []
         for key in keys:
             lines.extend(self.heading(key))
+            if assessment := self.presales.get(key):
+                lines.extend([f"- **{assessment.action_label}** {assessment.next_question}", ""])
+                continue
             if stop := self.exclusion(key):
                 lines.extend([stop, ""])
                 continue
@@ -1173,6 +1584,8 @@ class _ReaderReport:
             if roles:
                 lines.append(f"- **已知责任方** 可与{'、'.join(_text(role) for role in dict.fromkeys(roles))}核对使用职责或预算安排。")
             lines.append("")
+            if detailed:
+                lines.extend(self.verification_questions(key))
         for conflict in self.conflicts:
             if conflict.opportunity_id in keys:
                 links = dict.fromkeys(_claim_link(self.documents.get(claim.document_id), claim)
@@ -1200,7 +1613,24 @@ def render_reader_report(*, run, config, views, track=None, kind="report", trace
     title = f"{subject}｜自主实验室客户评估（{suffix}）" if subject else f"自主实验室客户评估（{suffix}）"
     if kind == "summary":
         keys = report.order[:5]
-        sections = (("评估结论", report.overview(keys, summary=True)), ("主要依据及业务含义", report.brief_basis(keys)),
+        overview = report.overview(keys, summary=True)
+        remaining = [
+            lead
+            for key in report.order[5:]
+            if isinstance(profile := report.information_profiles.get(key), InformationProfile)
+            and profile.opportunity_id == key
+            for lead in profile.leads
+            if lead.level == 0 and scoring_status(lead, report.scores.get(key)) == "冻结评分已引用"
+        ]
+        if remaining:
+            overview.extend([
+                "",
+                (
+                    f"**冻结引用需复查** 简报未展开的机会中另有 {len(remaining)} 条引用需复查。"
+                    "请查看详细版或人工复核表中的疑点。"
+                ),
+            ])
+        sections = (("评估结论", overview), ("主要依据及业务含义", report.brief_basis(keys)),
                     ("后续核实与推进条件", report.follow_up(keys)),
                     ("详细报告", ["[查看详细版](report.md)"]))
     else:

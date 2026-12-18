@@ -55,6 +55,8 @@ def classify_failure(*, status: str, stop_reason: str = "", error: str = "",
     if value == "degraded":
         return RETRY_SAME, "上游限流/超时，可原样重试一次"
     if value == "blocked":
+        if stop == "SEARCH_ADMISSION_DENIED":
+            return SWITCH_SOURCE, "本地准入未通过，尚未发送，可尝试该卡的其他入口"
         if stop in _STRUCTURAL_STOPS:
             return GIVE_UP, "来源在配额/授权/策略上不可用，重试无意义，换来源或换卡"
         return SWITCH_SOURCE, "该来源拒绝访问，换来源"
@@ -78,6 +80,13 @@ def attempts_by_card(tasks: Iterable[Any]) -> dict[str, int]:
             continue
         counts[card_id] = counts.get(card_id, 0) + 1
     return counts
+
+
+def unavailable_search_sources(
+    refused_providers: frozenset[str], sources: Mapping[str, Mapping[str, Any]],
+) -> set[str]:
+    """Exclude provider-backed sources only after a confirmed transport refusal."""
+    return {source for source, meta in sources.items() if meta.get("provider") in refused_providers}
 
 
 def build_card_states(tasks: Sequence[Any], observations: Sequence[Any], *,

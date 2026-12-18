@@ -787,6 +787,28 @@ class TrackReportTests(unittest.TestCase):
 # summary
 # --------------------------------------------------------------------------- #
 class ReaderReportTests(unittest.TestCase):
+    def test_q_card_receipt_distinguishes_unsent_cards_and_keeps_local_proof(self):
+        view = build_view()
+        view["documents"] = {doc.document_id: doc for doc in view["documents"]}
+        academic, _ = view["opportunities"]
+        view["events"] = [{"event_type": "q_card_coverage",
+            "opportunity_id": academic.opportunity_id,
+            "payload": {"attempted": 0, "cards": [
+                {"card_id": "Q24", "task": "核接口", "status": "unavailable",
+                 "first_probe_status": "no_source", "first_probe_reason": "暂无可用来源"},
+                {"card_id": "Q15", "task": "核标包", "status": "pending",
+                 "first_probe_status": "prerequisite", "first_probe_reason": "缺标包号"},
+                {"card_id": "Q28", "task": "核运行基线", "status": "verified",
+                 "reason": "已有原文支持", "first_probe_status": "pending",
+                 "first_probe_reason": "尚未发出请求"},
+            ]}}]
+        detail = render_reader_report(run=view["run"], config=view["config"], views=view,
+                                      track="academic")
+        self.assertIn("已实查 0 张，有支持证据 1 张", detail)
+        self.assertIn("| Q24 | 核接口 | 待首查 · 无可用入口 | 暂无可用来源 |", detail)
+        self.assertIn("| Q15 | 核标包 | 缺首查前置条件 | 缺标包号 |", detail)
+        self.assertIn("| Q28 | 核运行基线 | 有支持证据 / 待首查 | 已有原文支持 尚未发出请求 |", detail)
+
     def test_q_card_coverage_preserves_path_order_and_distinguishes_missing_evidence(self):
         view = build_view()
         view["documents"] = {doc.document_id: doc for doc in view["documents"]}

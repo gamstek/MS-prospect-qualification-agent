@@ -8,7 +8,9 @@ from pathlib import Path
 
 from mca_harness import app
 from mca_harness.decision import scoring, tiers
-from mca_harness.domain import AccessLevel, DocType, Support, Tier, WindowStatus
+from mca_harness.domain import (
+    AccessLevel, ClaimProposal, Dimension, DocType, Support, Tier, WindowStatus,
+)
 from mca_harness.evidence.gap import build_gaps
 from mca_harness.evidence.issuer_facts import issuer_automation_mention_proposal
 from mca_harness.evidence.procurement import official_lot_event
@@ -99,6 +101,38 @@ class IndustryWorkflowTests(unittest.TestCase):
         self.assertIsNone(issuer_automation_mention_proposal(
             report, another, self.entity, opportunity,
         ))
+
+    def test_ordinary_production_process_cannot_support_weak_automation(self) -> None:
+        issuer = self.entity.canonical_name
+        opportunity = replace(self.opp, opportunity_type="research_task", execution_unit=issuer)
+        report = make_doc(source_id="S11", doc_type=DocType.ANNUAL_REPORT, publisher=issuer,
+                          url="https://static.cninfo.com.cn/finalpage/2026-04-21/fixture.pdf")
+        sentence = f"{issuer}的连续制备工艺流程较短，已实现大批量生产。"
+        proposal = ClaimProposal(
+            judgment_key="AUT-MENTION", dimension=Dimension.AUTOMATION, fact=sentence,
+            quote=sentence, locator="主要产品技术", document_id=report.document_id,
+            source_id=report.source_id, applicable_unit=issuer, fact_class="automation.mention",
+        )
+        verdict = verify_claim(proposal, VerifyContext(
+            run_id=opportunity.run_id, cutoff=date.fromisoformat(CUTOFF), config=CFG,
+            store=None, entity=self.entity, opportunity=opportunity,
+            documents={report.document_id: report},
+            texts={report.document_id: f"{issuer} 2025年年度报告\n{sentence}"},
+        ))
+        self.assertFalse(verdict.accepted)
+        self.assertIsNone(verdict.claim.validated_anchor)
+        self.assertIn("工艺和产能描述", " ".join(verdict.claim.reasons))
+
+        with_system = f"{issuer}已用MES系统归档生产记录。"
+        valid = replace(proposal, fact=with_system, quote=with_system)
+        verdict = verify_claim(valid, VerifyContext(
+            run_id=opportunity.run_id, cutoff=date.fromisoformat(CUTOFF), config=CFG,
+            store=None, entity=self.entity, opportunity=opportunity,
+            documents={report.document_id: report},
+            texts={report.document_id: f"{issuer} 2025年年度报告\n{with_system}"},
+        ))
+        self.assertTrue(verdict.needs_review)
+        self.assertIsNone(verdict.claim.validated_anchor)
 
     def test_intent_advances_without_material_task_before_formal_need(self) -> None:
         for claims, statuses, gap_code in (

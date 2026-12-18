@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import os
+import re
 import threading
 import time
 from typing import Any, Mapping
@@ -19,7 +20,7 @@ from urllib.parse import urlencode
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
 from ..academic_funding import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
-from ..academic_identity import author_metadata_lines
+from ..academic_identity import author_metadata_lines, author_name_keys
 from ..reader import strip_markup
 from .base import (
     BaseConnector,
@@ -105,23 +106,34 @@ class CrossrefConnector(BaseConnector):
             return self._failure(request, sources, ObsStatus.DEGRADED,
                                  f"Crossref 响应无法解析: {exc}", started, latency=latency)
         items = []
+        audit = request.to_dict()
+        relation_audit: dict = {}
+        author, institution = self._identity_filters(request)
         for rank, work in enumerate(works, start=1):
             affiliation_status = self._author_affiliation_status(work, request)
             if affiliation_status is None:
+                if request.card_id == "Q02" and author and institution:
+                    from ...runtime.academic_relations import retain_relationship_candidate
+
+                    candidate = self._parse_work(work, primary, rank, ctx)
+                    if candidate is not None:
+                        retain_relationship_candidate(relation_audit, candidate, author)
                 continue
             item = self._parse_work(work, primary, rank, ctx)
             if item is not None:
                 if affiliation_status:
                     item.identifiers["author_affiliation_status"] = affiliation_status
                 items.append(item)
+        if relation_audit:
+            audit["discovery_routes"] = {primary: relation_audit}
         if not items:
             per_source = {sid: source_status(sid, ObsStatus.EMPTY, count=0) for sid in sources}
-            return self.empty(per_source=per_source, request=request.to_dict())
+            return self.empty(per_source=per_source, request=audit)
         per_source = {
             sid: source_status(sid, ObsStatus.OK, count=len(items), latency_ms=latency)
             for sid in sources
         }
-        return self.ok(items=items, per_source=per_source, request=request.to_dict())
+        return self.ok(items=items, per_source=per_source, request=audit)
 
     # -- read ------------------------------------------------------------- #
     def read(self, request: ReadRequest, ctx: ConnectorContext) -> ToolResult:
@@ -284,15 +296,20 @@ class CrossrefConnector(BaseConnector):
         return " ".join(cleaned.split())
 
     @staticmethod
-    def _norm_name(value: Any, *, cjk: bool) -> str:
-        return "".join(char for char in util.nfkc(str(value or "")).casefold()
-                       if char.isalpha() and util.has_cjk(char) == cjk)
-
-    @classmethod
-    def _name_matches(cls, target: str, candidate: str) -> bool:
+    def _name_matches(target: str, candidate: str) -> bool:
         cjk = util.has_cjk(target)
-        target_norm = cls._norm_name(target, cjk=cjk)
-        return bool(target_norm) and target_norm == cls._norm_name(candidate, cjk=cjk)
+        target_chars = "".join(
+            char for char in util.nfkc(target).casefold()
+            if char.isalpha() and util.has_cjk(char) == cjk
+        )
+        candidate_chars = "".join(
+            char for char in util.nfkc(candidate).casefold()
+            if char.isalpha() and util.has_cjk(char) == cjk
+        )
+        return bool(
+            (target_chars and target_chars == candidate_chars)
+            or author_name_keys(target) & author_name_keys(candidate)
+        )
 
     @classmethod
     def _author_affiliation_status(cls, work: Mapping[str, Any],
@@ -301,7 +318,7 @@ class CrossrefConnector(BaseConnector):
         if not author:
             return ""
         affiliation_labels: list[str] = []
-        matched_author = False
+        matched_count = 0
         for raw_author in (work.get("author") or []):
             if not isinstance(raw_author, Mapping):
                 continue
@@ -311,16 +328,18 @@ class CrossrefConnector(BaseConnector):
             if not any(cls._name_matches(author, candidate)
                        for candidate in (f"{given} {family}", f"{family} {given}", name)):
                 continue
-            matched_author = True
+            matched_count += 1
             affiliation_labels.extend(str(value.get("name") or "")
                                       for value in (raw_author.get("affiliation") or [])
                                       if isinstance(value, Mapping) and value.get("name"))
-        if not matched_author:
+        if matched_count != 1:
             return None
         if not institution:
             return ""
-        target = util.norm_for_match(institution)
-        if any(target in util.norm_for_match(label) for label in affiliation_labels):
+        target = util.norm_for_match(institution).casefold()
+        if any(target == util.norm_for_match(part).casefold()
+               for label in affiliation_labels
+               for part in (label, *re.split(r"[,，;；\n]", label))):
             return "matched"
         # Crossref often omits affiliations or supplies them in another script.
         # Keep those author hits as leads for the document verifier.
@@ -380,7 +399,7 @@ class CrossrefConnector(BaseConnector):
 
     def _parse_work(self, work: Mapping[str, Any], source_id: str, rank: int,
                     ctx: ConnectorContext) -> Any:
-        info = _work_info(work)
+        info = _work_info(work, include_positions=True)
         if not info["title"]:
             return None
         declared = declared_access_level(ctx, source_id, default=AccessLevel.METADATA)
@@ -475,7 +494,7 @@ def _first(value: Any) -> str:
     return str(value or "")
 
 
-def _work_info(work: Mapping[str, Any]) -> dict:
+def _work_info(work: Mapping[str, Any], *, include_positions: bool = False) -> dict:
     doi = str(work.get("DOI") or "")
     title = util.norm_text(strip_markup(_first(work.get("title"))))
     publisher = str(work.get("publisher") or _first(work.get("container-title")) or "")
@@ -493,7 +512,7 @@ def _work_info(work: Mapping[str, Any]) -> dict:
         "dataset", "component", "peer-review", "standard"} else DocType.OTHER
     url = str(work.get("URL") or "") or (f"https://doi.org/{doi}" if doi else "")
     authorships: list[dict] = []
-    for author in work.get("author") or []:
+    for byline_position, author in enumerate(work.get("author") or [], start=1):
         if not isinstance(author, Mapping):
             continue
         name = " ".join(
@@ -505,7 +524,18 @@ def _work_info(work: Mapping[str, Any]) -> dict:
         if name:
             units = [str(value["name"]) for value in author.get("affiliation") or ()
                      if isinstance(value, Mapping) and value.get("name")]
-            authorships.append({"name": name, "institutions": util.distinct_ordered(units)})
+            row = {
+                "name": util.public_event_text(name, 140),
+                "institutions": [util.public_event_text(unit, 220)
+                                 for unit in util.distinct_ordered(units)[:12]],
+            }
+            if include_positions:
+                row["byline_position"] = byline_position
+            if author.get("sequence") in ("first", "additional"):
+                row["author_position"] = author["sequence"]
+            if author.get("ORCID"):
+                row["orcid"] = util.public_event_text(author["ORCID"], 140)
+            authorships.append(row)
     return {
         "title": title,
         "url": url,

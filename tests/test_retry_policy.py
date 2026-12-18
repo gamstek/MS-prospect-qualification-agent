@@ -7,16 +7,19 @@ from types import SimpleNamespace
 from unittest import mock
 
 from mca_harness import domain
+from mca_harness.runtime.async_runtime import CancellationToken
 from mca_harness.runtime.context import build_planning_context
 from mca_harness.runtime.planner import HeuristicPlanner, LlmConfig
 from mca_harness.runtime.policy import PolicyEnforcer
 from mca_harness.runtime.react import ReActPlanner
 from mca_harness.runtime.retry_policy import (
     GIVE_UP, RETRY_NEW_QUERY, RETRY_SAME, SWITCH_SOURCE,
-    attempts_by_card, build_card_states, classify_failure,
+    attempts_by_card, build_card_states, classify_failure, unavailable_search_sources,
 )
 from mca_harness.runtime.runner import ResearchRunner
-from mca_harness.tools.base import ExecutionResult
+from mca_harness.runtime.scheduling import RequestScope, Scheduling, request_scope
+from mca_harness.tools.base import ExecutionResult, HttpRequest, HttpResponse, scheduled_transport
+from mca_harness.tools.web_search import BochaSearchProvider, SearchAuthError
 
 from tests.test_acceptance import AcceptanceBase, legacy_q_config
 
@@ -110,6 +113,42 @@ class CardStateTests(unittest.TestCase):
 
 
 class PolicyRetryGateTests(AcceptanceBase):
+    def test_only_a_provider_response_disables_its_peers(self) -> None:
+        _, opportunity = self.add_entity()
+        run_id, oid = self.run.run_id, opportunity.opportunity_id
+        scope = RequestScope(self.ledger, run_id, oid, "QT-mixed", Scheduling(),
+                             CancellationToken(), lambda: None)
+        responses = iter((200, 403, 403))
+
+        def send(request: HttpRequest) -> HttpResponse:
+            return HttpResponse(next(responses), b'{"data":{"webPages":{"value":[]}}}',
+                                url=request.url)
+
+        transport = scheduled_transport(send)
+        provider = BochaSearchProvider(api_key="fixture", transport=transport)
+        sources = {"S29": {"provider": "bocha"}, "S27": {"provider": "bocha"}, "S03": {}}
+        binding = request_scope.set(scope)
+        try:
+            self.assertFalse(provider.search("测试查询"))
+            transport(HttpRequest("https://example.com/catalog"))
+            scope.log("tool_request_released", {"reason": "SEARCH_ADMISSION_DENIED"})
+            counts, refused = self.ledger.external_request_activity(run_id, oid)
+            self.assertEqual(counts, {"QT-mixed": 2})
+            self.assertEqual(unavailable_search_sources(refused, sources), set())
+
+            with self.assertRaises(SearchAuthError) as upstream:
+                provider.search("测试查询")
+            self.assertEqual(upstream.exception.status, 403)
+            counts, refused = self.ledger.external_request_activity(run_id, oid)
+            self.assertEqual(unavailable_search_sources(refused, sources), {"S29", "S27"})
+            self.assertEqual(counts, {"QT-mixed": 3})
+            with self.assertRaises(SearchAuthError) as preflight:
+                provider.search("配额已停用")
+            self.assertIsNone(preflight.exception.status)
+            self.assertEqual(self.ledger.external_request_activity(run_id, oid)[0], counts)
+        finally:
+            request_scope.reset(binding)
+
     def _proposal(self, card_id: str = "Q04") -> domain.ActionProposal:
         return domain.ActionProposal(action=domain.ActionName.SEARCH, card_id=card_id,
                                      target_gap="核实共享仪器", tool="search_records",

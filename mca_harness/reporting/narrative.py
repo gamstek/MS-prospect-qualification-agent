@@ -588,6 +588,8 @@ class _ReportWriter:
                         lines.extend([f"**{title}** {entries[0][1]}", ""])
                 if key and topics == _NEED and (leads := reader.paper_need_paragraphs(key)):
                     lines.extend(["**文献提示的需求方向（待现场核实）**", "", *leads, ""])
+                if key and topics[0][0] == "followup":
+                    lines.extend(reader.verification_questions(key))
         lines.extend(["## 证据回查", "", "- [查看简洁版](summary.md)",
                       "- [完整证据、原文定位与评分记录](analysis.json)"])
         return "\n".join(lines).rstrip() + "\n"

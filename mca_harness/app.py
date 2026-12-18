@@ -16,6 +16,7 @@ import sys
 import tempfile
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field, replace
+from datetime import timedelta, timezone
 from importlib import import_module
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
@@ -95,8 +96,10 @@ def _input_digest(inputs: Sequence[Any], text: str | None) -> str:
     return util.digest_obj(rows)
 
 
-def _renumber_entities(groups: Sequence[tuple[Sequence[Entity], Sequence[Opportunity]]]) -> tuple[list[Entity], dict[str, str]]:
-    """Assign stable sequential ids per track; return id map old -> new.
+def _renumber_entities(
+    groups: Sequence[tuple[Sequence[Entity], Sequence[Opportunity]]],
+) -> tuple[list[Entity], dict[tuple[int, str], str]]:
+    """Map each (input group, local ID) to a stable batch-wide ID per track.
 
     Ingest may already allocate ids, but two inputs of the same track would
     collide, so the batch owner re-numbers in input order and remaps the
@@ -104,27 +107,29 @@ def _renumber_entities(groups: Sequence[tuple[Sequence[Entity], Sequence[Opportu
     """
     counters: dict[str, int] = {}
     out: list[Entity] = []
-    id_map: dict[str, str] = {}
-    for entities, _ in groups:
+    id_map: dict[tuple[int, str], str] = {}
+    for group, (entities, _) in enumerate(groups):
         for entity in entities:
             prefix = "ACA" if entity.track is Track.ACADEMIC else "IND"
             counters[prefix] = counters.get(prefix, 0) + 1
             new_id = util.format_seq_id(f"E-{prefix}", counters[prefix])
-            id_map[entity.entity_id] = new_id
+            id_map[group, entity.entity_id] = new_id
             entity.entity_id = new_id
             out.append(entity)
     return out, id_map
 
 
-def _rebuild_opportunities(groups: Sequence[tuple[Sequence[Entity], Sequence[Opportunity]]],
-                           entities: Sequence[Entity], id_map: Mapping[str, str],
-                           run_id: str, now: str) -> list[Opportunity]:
+def _rebuild_opportunities(
+    groups: Sequence[tuple[Sequence[Entity], Sequence[Opportunity]]],
+    entities: Sequence[Entity], id_map: Mapping[tuple[int, str], str],
+    run_id: str, now: str,
+) -> list[Opportunity]:
     seeds = {e.entity_id: e for e in entities}
     rebuilt: list[Opportunity] = []
     per_entity_counter: dict[str, int] = {}
-    for _, templates in groups:
+    for group, (_, templates) in enumerate(groups):
         for template in templates:
-            new_entity_id = id_map.get(template.entity_id)
+            new_entity_id = id_map.get((group, template.entity_id))
             if new_entity_id is None or new_entity_id not in seeds:
                 continue
             entity = seeds[new_entity_id]
@@ -185,10 +190,7 @@ def _merge_receipts(run_id: str, run: Run, receipts: Sequence[dict]) -> dict:
                     break
         if receipt.get("closure_ok") is False:
             closed = False
-    merged["closure_ok"] = closed and (
-        merged["raw_rows"] == merged["valid_entities"] + merged["duplicate_rows"]
-        + merged["clarify_rows"] + merged["unsupported_rows"]
-    )
+    merged["closure_ok"] = closed
     merged["sampling_note"] = (
         f"首批抽样配置：阈值 {run.budget.get('sampling_threshold')}、首查 {run.budget.get('first_check')}、"
         f"低公开度配额 {run.budget.get('low_publicity_quota')}、随机种子 {run.seed}；"
@@ -198,7 +200,7 @@ def _merge_receipts(run_id: str, run: Run, receipts: Sequence[dict]) -> dict:
 
 
 def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
-               track: str = "auto", cutoff: str = "2026-11-25", material_scope: Sequence[str] = (),
+               track: str = "auto", cutoff: str | None = None, material_scope: Sequence[str] = (),
                run_id: str | None = None, out_dir: str | Path | None = None,
                run_name: str | None = None, seed: int | None = None, sampling_enabled: bool = True,
                first_check: int | None = None, max_objects: int | None = None) -> dict:
@@ -207,14 +209,19 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
     ``track`` is ``academic`` / ``industry`` / ``auto`` (detect per input) or
     ``both`` when the caller passes one file per track. ``run_name`` names a
     new directory independently of the ledger's ``run_id``.
+    If omitted, the cutoff is the Shanghai calendar date at intake. Resumes
+    use the saved run.
     """
+    started = util.utc_now()
+    if cutoff is None:
+        cutoff = started.astimezone(timezone(timedelta(hours=8))).date().isoformat()
     config = load_rules(require_device_table=False)
     if not inputs and not text:
         raise InputError("至少需要一份名单（文件或粘贴文本）", detail={})
     digest = _input_digest(list(inputs), text)
     runs = Path(out_dir) if out_dir else runs_root()
     if run_id is None:
-        stamp = util.utc_now().strftime("%Y%m%d-%H%M%S")
+        stamp = started.strftime("%Y%m%d-%H%M%S")
         run_id = f"R-{stamp}-{digest[:6]}"
     if run_name is None:
         run_dir = util.ensure_dir(runs / run_id)
@@ -321,6 +328,7 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
         _record(result, declared, "pasted")
 
     entities, id_map = _renumber_entities(groups)
+    valid_before_limit = len(entities)
     if max_objects:
         entities = entities[: int(max_objects)]
     opportunities = _rebuild_opportunities(groups, entities, id_map, run_id, _now())
@@ -360,6 +368,21 @@ def create_run(*, inputs: Sequence[str | Path] = (), text: str | None = None,
                   f"{sampling.low_publicity_quota}）"),
     }
     receipt["sampling_note"] = plan.note
+    limited_out = valid_before_limit - len(entities)
+    if limited_out:
+        receipt["limited_out_rows"] = limited_out
+        receipt["sampling_note"] = (
+            f"按对象上限保留 {len(entities)} 个，另有 {limited_out} 个未评估。{plan.note}"
+        )
+    accounted_rows = (
+        len(entities) + limited_out + receipt["duplicate_rows"]
+        + receipt["clarify_rows"] + receipt["unsupported_rows"]
+    )
+    receipt["closure_ok"] = (
+        receipt["closure_ok"] and receipt["raw_rows"] == accounted_rows
+        and len(entities) == len(sampled_ids) + len(receipt["not_sampled"])
+        and sampled_ids == {opportunity.entity_id for opportunity in opportunities}
+    )
     store.save_receipt(run_id, receipt)
     store.update_run(run)
     store.log_event(run_id, "intake", "run_created", {
@@ -514,7 +537,8 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
     react_requested = bool(use_react if explicit_react else agent_cfg.get("react_enabled", False))
     if read_ranking is None:
         previous_ranking = previous_runtime.get("read_ranking") if resume else None
-        read_ranking = previous_ranking or os.environ.get("MCA_READ_RANKING", "baseline")
+        default_ranking = "baseline" if resume else "rules"
+        read_ranking = previous_ranking or os.environ.get("MCA_READ_RANKING", default_ranking)
     read_ranking = read_ranking.strip().lower()
     try:
         if read_ranking not in {"baseline", "rules"}:
@@ -812,14 +836,17 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
         cancel_token.check()
     config, store, run = _open_run(run_dir)
     reports_dir = Path(run_dir) / "reports"
+    generation: dict[str, Any] = {}
     from .reporting.rejections import write_rejected_candidates
     try:
         with tempfile.TemporaryDirectory(prefix=".mca-reports-", dir=Path(run_dir)) as tmp:
             staging = Path(tmp) / "rendered"
             staging.mkdir()
             try:
-                manifest = _render_report_files(config, store, run, staging, reports_dir, strict=strict,
-                                                cancel_token=cancel_token)
+                manifest = _render_report_files(
+                    config, store, run, staging, reports_dir,
+                    strict=strict, cancel_token=cancel_token, generation=generation,
+                )
             except McaError as error:
                 if error.detail.pop("brief_ready", False) and not (reports_dir / "manifest.json").is_file():
                     if cancel_token is not None:
@@ -859,14 +886,18 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
                         now=manifest["generated_at"])
         return {"run_id": run.run_id, "reports_dir": str(reports_dir), "files": manifest["files"],
                 "snapshot_id": manifest["snapshot_id"], "manifest": manifest}
-    except McaError as error:
+    except Exception as error:
+        # Preserve attempts even if drafting, validation, cancellation or publication fails.
+        detail = error.detail if isinstance(error, McaError) else {}
+        phase = "report_service" if isinstance(error, ConfigError) else "reporting"
         with suppress(Exception):
             store.log_event(run.run_id, "reporting", "reports_failed", {
-                "phase": error.detail.get("phase") or ("report_service" if isinstance(error, ConfigError) else "reporting"),
-                "error_code": error.code,
-                "http_status": error.detail.get("http_status"),
-                "topics": error.detail.get("topics", []),
-                "summary_published": bool(error.detail.get("summary_file")),
+                "phase": detail.get("phase") or phase,
+                "error_code": error.code if isinstance(error, McaError) else type(error).__name__,
+                "http_status": detail.get("http_status"),
+                "topics": detail.get("topics", []),
+                "summary_published": bool(detail.get("summary_file")),
+                **({"detailed_report_generation": generation} if generation else {}),
             }, now=_now())
         raise
     finally:
@@ -976,8 +1007,24 @@ def _publication_evidence(config: Config, store: Store, views: Mapping[str, Any]
     return issues + original_issues, traceable
 
 
+def _add_presales_views(
+    config: Config, store: Store, run: Run, views: dict[str, Any], traceable: set[str],
+) -> None:
+    """Derive the same opportunity assessments for publication and standalone export."""
+    from .reporting.information import build_information_profiles
+    from .reporting.presales import build_presales_assessments
+
+    views["information_profiles"] = build_information_profiles(
+        run, config, views, traceable=traceable, read_text=store.get_verified_document_text,
+    )
+    views["presales_assessments"] = build_presales_assessments(
+        run, config, views, traceable=traceable,
+    )
+
+
 def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
-                          reports_dir: Path, *, strict: bool, cancel_token: CancellationToken | None = None) -> dict:
+                         reports_dir: Path, *, strict: bool, generation: dict[str, Any],
+                         cancel_token: CancellationToken | None = None) -> dict:
     if not config.policy.permitted("report_publish"):
         raise PolicyDenied("本批 policy.permissions.report_publish=false，禁止发布报告",
                            detail={"reason_code": "P_REPORT_PUBLISH_DENIED"})
@@ -998,6 +1045,7 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         raise ContractError("报告可追溯性检查未通过：" + "; ".join(issues[:5]),
                             detail={"phase": "report_evidence", "issues": issues[:20]})
 
+    _add_presales_views(config, store, run, views, traceable)
     generated_at = _now()
     radar_charts, images = stage_q_card_radars(
         staging, run, config, views, snapshot_id=snapshot.snapshot_id, traceable=traceable,
@@ -1017,9 +1065,13 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
 
     try:
         with zhipu_report_writer(config, cancel_token) as writer:
-            comprehensive = writer.render(run, config, views, traceable=traceable,
-                                          read_document=store.get_verified_document_text)
-            generation = {"provider": "zhipu", "model": writer.model, "calls": writer.calls}
+            try:
+                comprehensive = writer.render(
+                    run, config, views, traceable=traceable,
+                    read_document=store.get_verified_document_text,
+                )
+            finally:
+                generation.update(provider="zhipu", model=writer.model, calls=writer.calls)
     except McaError as error:
         error.detail["brief_ready"] = not issues and summary_validation.get("ok") is True
         raise
@@ -1033,7 +1085,9 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
         workbook_path, run=run, receipt=views["receipt"], entities=views["entities"],
         opportunities=views["opportunities"], claims=views["claims"],
         documents=views["documents"], scores=views["scores"], gaps=views["gaps"],
-        observations=views["observations"], tasks=views["tasks"], config=config)
+        observations=views["observations"], tasks=views["tasks"], config=config,
+        information_profiles=views["information_profiles"],
+        presales_assessments=views["presales_assessments"])
     paths["workbook"] = str(exported)
 
     # publication gate: reports must be structurally valid and only cite
@@ -1057,6 +1111,41 @@ def _render_report_files(config: Config, store: Store, run: Run, staging: Path,
     paths["journal"] = str(journal_path)
 
     metrics = _publication_metrics(views, run, generated_at, traceable_claim_ids=traceable)
+    from .reporting.retrieval_funnel import build_retrieval_funnel
+    metrics["retrieval_funnel"] = build_retrieval_funnel(
+        run, config, views, traceable=traceable, read_text=store.get_verified_document_text,
+    )
+    # Only counts and levels belong in metrics. Unverified passages stay in the review queue.
+    metrics["information_profiles"] = {
+        key: {
+            "levels": {dim.value: level for dim, level in profile.levels.items()},
+            "covered_dimensions": profile.covered,
+            "coverage_percent": profile.coverage_percent,
+            "review_rows": len(profile.leads),
+            "separate_rows": sum(lead.separate for lead in profile.leads),
+            "maturity": profile.maturity,
+        }
+        for key, profile in views["information_profiles"].items()
+    }
+    metrics["presales_assessments"] = {
+        key: {
+            "verified_weight": row.verified_weight,
+            "available_weight": row.available_weight,
+            "information_weight": row.information_weight,
+            "match_strength": row.match_strength,
+            "lower": row.lower,
+            "upper": row.upper,
+            "verified_total": row.verified_total,
+            "scope_verified": row.scope_verified,
+            "compliance": row.compliance,
+            "window": row.window.value,
+            "business_tier": row.business_tier.value if row.business_tier else None,
+            "action": row.action,
+            "research_order": row.research_order,
+            "representative": row.representative,
+        }
+        for key, row in views["presales_assessments"].items()
+    }
     metrics_path = staging / "metrics.json"
     util.save_json(metrics_path, metrics)
     paths["metrics"] = str(metrics_path)
@@ -1121,16 +1210,19 @@ def export_workbook(run_dir: str | Path, out_path: str | Path) -> str:
             raise PolicyDenied("本批 policy.permissions.report_publish=false，禁止导出候选工作簿",
                                detail={"reason_code": "P_REPORT_PUBLISH_DENIED"})
         _, views = _frozen_publication_views(config, store, run)
-        issues, _ = _publication_evidence(config, store, views, cutoff=run.cutoff_date)
+        issues, traceable = _publication_evidence(config, store, views, cutoff=run.cutoff_date)
         if issues:
             raise ContractError("工作簿可追溯性检查未通过：" + "; ".join(issues[:5]),
                                 detail={"issues": issues[:20]})
         from .reporting import workbook as workbook_mod
+        _add_presales_views(config, store, run, views, traceable)
         path = workbook_mod.export_workbook(
             out_path, run=run, receipt=views["receipt"], entities=views["entities"],
             opportunities=views["opportunities"], claims=views["claims"],
             documents=views["documents"], scores=views["scores"], gaps=views["gaps"],
-            observations=views["observations"], tasks=views["tasks"], config=config)
+            observations=views["observations"], tasks=views["tasks"], config=config,
+            information_profiles=views["information_profiles"],
+            presales_assessments=views["presales_assessments"])
         return str(path)
     finally:
         store.close()

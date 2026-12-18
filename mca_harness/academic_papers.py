@@ -9,7 +9,7 @@ from . import util
 from .config import Config
 from .domain import (
     AccessLevel, CitationExcerpt, ClaimProposal, Dimension, DocType, DocumentVersion,
-    Entity, Opportunity, ToolObservation, Track,
+    Entity, ObservationItem, Opportunity, ToolObservation, Track,
 )
 
 
@@ -25,6 +25,12 @@ _THEORY = re.compile(r"理论预测|第一性原理|数值模拟|\b(?:we propose
                      r"first[- ]principles calculations?|first[- ]principles computations?|effective model|"
                      r"numerical simulations?|density functional theory|symmetry analysis)\b", re.I)
 _EXP_LEAD = re.compile(r"\b(?:femtosecond excit\w+|experimental evidence)\b|实验迹象", re.I)
+_METHOD_LEAD = re.compile(
+    r"\b(?:cyclic voltammetry|galvanostatic (?:charge|cycling)|electrochemical impedance|"
+    r"thermogravimetric analysis|differential scanning calorimetry|nanoindentation|"
+    r"(?:SEM|TEM|HRTEM|STEM|EDS|EDX) (?:images?|micrographs?|analysis|mapping))\b"
+    r"|循环伏安|恒流充放电|电化学阻抗|热重分析|差示扫描量热|纳米压痕", re.I,
+)
 _FORMULA = re.compile(r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?\d*){2,8}(?![A-Za-z0-9])")
 _PREPARATION = re.compile(r"制备|外延|\b(?:epitaxial growth|were (?:prepared|synthesi[sz]ed|grown)|film preparation|deposition)\b", re.I)
 _TEST_SITE = re.compile(r"(?:在.{2,60}(?:测量|表征)|协助.*(?:测试|表征))|\b(?:data were obtained at|tests? were conducted at|"
@@ -100,6 +106,40 @@ def paper_task_priority(item) -> int:
     return int(bool(signals))
 
 
+def paper_recovery_priority(item: ObservationItem) -> int:
+    """Rank exact original lookups without making byline position a task signal."""
+    from .tools.academic_identity import author_name_keys, indexed_author_rows
+
+    if (item.doc_type != DocType.PAPER or is_literature_review(item)
+            or (item.raw or {}).get("is_retracted") is True):
+        return 0
+    corpus = f"{item.title}\n{paper_abstract(item)}"
+    priority = paper_task_priority(item)
+    if _THEORY.search(corpus):
+        return priority
+    if _METHOD_LEAD.search(corpus):
+        return max(priority, 2)
+    info = item.identifiers or {}
+    if priority or item.source_id != "S03" or info.get("author_affiliation_status") != "matched":
+        return priority
+    names = author_name_keys(info.get("matched_author_name") or "")
+    units = {
+        util.norm_for_match(unit).casefold()
+        for unit in (info.get("matched_institution"), *info.get("matched_institution_names", ()))
+        if isinstance(unit, str) and unit.strip()
+    }
+    rows = indexed_author_rows(item, names, units)
+    if sum(
+        bool(author_name_keys(str(row.get("name") or "")) & names)
+        for row in (item.raw or {}).get("authorships") or () if isinstance(row, dict)
+    ) != 1:
+        return 0
+    return int(len(rows) == 1 and (
+        rows[0].get("author_position") in ("first", "last")
+        or rows[0].get("is_corresponding") is True
+    ))
+
+
 def paper_identity(item) -> str:
     identifiers = item.identifiers or {}
     doi = str(identifiers.get("doi") or "").strip().lower()
@@ -161,8 +201,12 @@ def paper_experiment_passages(original: str) -> list[tuple[str, str]]:
         if not (heading := re.match(r"【正文节：([^】]+)】\n", part)):
             continue
         title = heading[1]
+        contributions = re.search(r"contributions?|作者贡献|作者分工", title, re.I)
+        separator = r"\n+|(?<=[。！？])|(?<=[.!?])\s+"
+        if contributions:
+            separator = r"\n+|(?<=[。！？])|(?<![A-Z]\.)(?<=[.!?])\s+"
         sentences = [sentence.strip() for sentence in re.split(
-            r"\n+|(?<=[。！？])|(?<=[.!?])\s+", part[heading.end():]) if sentence.strip()]
+            separator, part[heading.end():]) if sentence.strip()]
         for sentence in sentences:
             if re.search(r"prepar|growth|制备|生长", title, re.I) and _PREPARATION.search(sentence):
                 specific = re.compile(r"epitaxial growth|外延生长", re.I)
@@ -176,9 +220,17 @@ def paper_experiment_passages(original: str) -> list[tuple[str, str]]:
                 text = sentence if len(sentence) <= 180 else sentence[max(0, match.start() - 50):]
                 key = "协作方" if re.search(r"assistance|协助", sentence, re.I) else "测试地点"
                 traces.setdefault(key, text)
-            if re.search(r"contributions?|作者贡献|作者分工", title, re.I) and _ROLE.search(sentence):
-                initial = re.match(r"^([A-Z]{2,4})\b", sentence)
-                person = authors.get(initial[1]) if initial else ""
+            if contributions:
+                person = ""
+                if role := re.fullmatch(r"([^:：]+)[:：]\s*(.+)", sentence):
+                    if author_header.split("、").count(role[1]) == 1:
+                        person = role[1]
+                elif re.search(r"\b(?:performed|supervised|prepared)\b", sentence) or _ROLE.search(
+                    sentence
+                ):
+                    initial = re.match(r"^((?:[A-Z]\.){2,4}|[A-Z]{2,4})(?=\s)", sentence)
+                    if initial:
+                        person = authors.get(initial[1].replace(".", ""))
                 if person:
                     traces.setdefault(f"作者贡献（{person}）", sentence)
     kinds = ("制备方法", "表征方法", "测试地点", "协作方")
@@ -214,13 +266,21 @@ def describe_paper_methods(document, original: str) -> list[str]:
 
 def indexed_paper_method_fact(document, text, entity, observations):
     """Use exact DOI affiliation and an actual method excerpt for collaboration evidence."""
+    from .tools.academic_institution import indexed_paper_author_matches
+
     ids = document.identifiers or {}
     if (document.doc_type != DocType.PAPER or document.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)
             or not ids.get("methods_available") or not ids.get("doi")):
         return None
     doi = paper_identity(document)
-    if not any(paper_identity(item) == doi and (item.identifiers or {}).get("author_affiliation_status") == "matched"
-               for observation in observations for item in observation.items if item.doc_type == DocType.PAPER):
+    if not any(
+        item.doc_type == DocType.PAPER
+        and (item.identifiers or {}).get("doi")
+        and paper_identity(item) == doi
+        and (item.raw or {}).get("authorships")
+        and indexed_paper_author_matches(item, entity)
+        for observation in observations for item in observation.items
+    ):
         return None
     for part in re.split(r"\n(?=【正文节：)", text):
         if not (heading := re.match(r"【正文节：([^】]+)】\n", part)) or not re.search(
@@ -272,7 +332,7 @@ def _paper_locator(document, offset, section):
 
 
 def _indexed_author_names(document, unit_keys, names, observations, config):
-    from .tools.academic_identity import author_name_keys
+    from .tools.academic_identity import author_name_keys, indexed_author_rows
 
     names_found, institution_aliases = set(), set()
     doi = paper_identity(document)
@@ -287,9 +347,14 @@ def _indexed_author_names(document, unit_keys, names, observations, config):
                 continue
             source = config.sources.get(item.source_id)
             if source is not None and source.connector == "openalex":
+                aliases = {util.norm_for_match(name).casefold()
+                           for name in ids.get("matched_institution_names", ())
+                           if isinstance(name, str)}
+                if ((item.raw or {}).get("authorships")
+                        and len(indexed_author_rows(item, matched, unit_keys | aliases)) != 1):
+                    continue
                 names_found.update(matched)
-                institution_aliases.update(util.norm_for_match(name).casefold()
-                                           for name in ids.get("matched_institution_names", ()) if isinstance(name, str))
+                institution_aliases.update(aliases)
     return names_found, institution_aliases
 
 

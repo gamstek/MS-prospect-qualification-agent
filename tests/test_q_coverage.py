@@ -101,17 +101,24 @@ class QCoverageTests(unittest.TestCase):
         claims = [claim, replace(claim, claim_id="C2", support=Support.BACKGROUND),
                   replace(claim, claim_id="C3", opportunity_id="O-other")]
         receipt = coverage_receipt(CFG, opp, entity, tasks=tasks, observations=observations,
-                                   claims=claims, stop_reason=RC.S_BUDGET)
+                                   claims=claims, stop_reason=RC.S_BUDGET,
+                                   sent_by_task={"T09": 1, "T10": 1},
+                                   unavailable_first_sources={"Q11": "当前没有可用的来源。"})
         by_card = {record["card_id"]: record for record in receipt["cards"]}
         self.assertEqual(receipt["attempted"], 2)
         self.assertEqual(by_card["Q09"]["status"], "verified")
         self.assertEqual(by_card["Q09"]["supporting_claims"], 1)
         self.assertEqual(by_card["Q09"]["observations"], 2)
         self.assertEqual(by_card["Q10"]["status"], "no_support")
+        self.assertEqual(by_card["Q10"]["first_probe_status"], "sent")
         self.assertEqual(by_card["Q11"]["status"], "unavailable")
+        self.assertEqual(by_card["Q11"]["first_probe_status"], "no_source")
+        self.assertEqual(by_card["Q11"]["requests"], 0)
         self.assertEqual(by_card["Q12"]["status"], "pending")
         self.assertIn("预算", by_card["Q12"]["reason"])
         self.assertEqual(by_card["Q13"]["status"], "pending")
+        self.assertEqual(by_card["Q13"]["first_probe_status"], "pending")
+        self.assertEqual(by_card["Q15"]["first_probe_status"], "prerequisite")
         self.assertIn("去重记录", by_card["Q13"]["reason"])
 
     def test_radar_counts_only_supported_dimensions_of_each_card_once(self) -> None:
@@ -148,3 +155,34 @@ class QCoverageTests(unittest.TestCase):
         self.assertGreater(totals[Dimension.AUTOMATION], 0)
         self.assertEqual({axis: value for axis, value in counts.items() if value},
                          {Dimension.PAIN: 1})
+
+    def test_direct_and_retained_reads_use_the_host_card(self) -> None:
+        opp = make_opp(track=Track.ACADEMIC)
+        entity = make_entity(track=Track.ACADEMIC)
+        tasks = [
+            QueryTask("T-paper", opp.run_id, opp.opportunity_id, "", "核论文", "read_document",
+                      params={"retrieval_depth": {"card_id": "Q02"}}),
+            QueryTask("T-methods", opp.run_id, opp.opportunity_id, "", "核操作", "read_document",
+                      params={"evidence_followup": {"card_id": "Q03"}}),
+        ]
+        observations = [
+            ToolObservation(
+                "OBS-paper", opp.run_id, opp.opportunity_id, "T-paper", "read_document",
+                status=ObsStatus.OK, document_ids=("D-paper",), request_count=2,
+            ),
+            ToolObservation(
+                "OBS-methods", opp.run_id, opp.opportunity_id, "T-methods", "read_document",
+                status=ObsStatus.OK, document_ids=("D-methods",), request_count=0,
+            ),
+        ]
+        claims = [
+            make_claim("C-paper", "direction.partial", 2,
+                       judgment_key="DIR-PARTIAL", document_id="D-paper"),
+            make_claim("C-methods", "automation.mention", 1,
+                       judgment_key="AUT-MENTION", document_id="D-methods"),
+        ]
+        result = coverage_receipt(CFG, opp, entity, tasks=tasks, observations=observations,
+                                   claims=claims, sent_by_task={"T-paper": 2})
+        verified = {row["card_id"] for row in result["cards"] if row["status"] == "verified"}
+        self.assertEqual(result["attempted"], 1)
+        self.assertEqual(verified, {"Q02", "Q03"})

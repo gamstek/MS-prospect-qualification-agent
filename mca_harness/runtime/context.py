@@ -67,6 +67,7 @@ class PlanningContext:
     current_scored_claim_ids: tuple[str, ...] = ()
     current_dimension_anchors: Mapping[str, int | None] = field(default_factory=dict)
     coverage_revisit_cards: tuple[str, ...] = ()
+    coverage_due_cards: tuple[str, ...] = ()
 
     def card_ids(self) -> list[str]:
         return [c.card_id for c in self.available_cards]

@@ -12,6 +12,7 @@ from ...domain import AccessLevel, DocType, ObsStatus
 from ..base import (HttpRequest, TransportError, aggregate_results, build_item, html_headers, make_result, source_status,
                     urllib_transport)
 from ..reader import decode_body, looks_like_challenge
+from ..web_search import SEARCH_ACCESS_STOPS
 from .bocha import BochaSearchConnector
 
 
@@ -208,7 +209,7 @@ class RegionalProjectsConnector(BochaSearchConnector):
                 result.status = ObsStatus.OK if result.items else ObsStatus.EMPTY
             results.append(result)
             steps[topic] = {**route, "status": result.status.value, "count": len(result.items), "error": result.error}
-            if grant_discovery and result.stop_reason in {"SEARCH_AUTH_REQUIRED", "SEARCH_QUOTA_EXHAUSTED"}:
+            if grant_discovery and result.stop_reason in SEARCH_ACCESS_STOPS:
                 break
         payload = {**request.to_dict(), "discovery_routes": {sid: {"provider": "regional_projects", "steps": steps}}}
         merged = aggregate_results(self.name, results, request=payload)

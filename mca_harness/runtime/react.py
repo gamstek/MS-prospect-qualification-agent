@@ -22,33 +22,64 @@ import json
 import re
 import sys
 from collections import Counter
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from .. import util
 from ..academic_papers import PAPER_NEED_LEAD, paper_need_quote, topic_only_abstract
-from ..domain import AccessLevel, ActionName, ActionProposal, ClaimProposal, ClaimStatus, DocType, Support, Track
+from ..domain import (
+    AccessLevel,
+    ActionName,
+    ActionProposal,
+    ClaimProposal,
+    ClaimStatus,
+    DocType,
+    Entity,
+    Support,
+    Track,
+)
 from ..errors import ConfigError
+from ..evidence.verifier import anchor_fact_classes
 from .academic_seeds import paper_funding_seeds
 from .async_runtime import CancellationToken, ModelBudgetExceeded, RunCancelled
 from .context import PlanningContext, ReadingContext
-from .context_budget import ContextBudget, TRUNCATION_MARKER, pack_planning_context, pack_reading_context
-from .planner import HeuristicPlanner, LlmConfig, LlmPlanner
-from .planning_output import (
-    PlanningOutput, matches_planning_schema, parse_planned_action, planning_tool,
+from .context_budget import (
+    TRUNCATION_MARKER,
+    ContextBudget,
+    pack_planning_context,
+    pack_reading_context,
 )
-from .reading_passages import execution_reread_passages
+from .planner import REWRITE_GUIDANCE, HeuristicPlanner, LlmConfig, LlmPlanner
+from .planning_output import (
+    PlanningOutput,
+    matches_planning_schema,
+    parse_planned_action,
+    planning_tool,
+)
+from .reading_citations import align_news_citation
+from .reading_passages import (
+    academic_news_original,
+    execution_reread_passages,
+    news_task_citation_issue,
+)
+from .semantic_claims import (
+    SEMANTIC_READING,
+    overlaps_assessed_quote,
+    parse_semantic_claims,
+)
 from .semantic_review import WORKFLOW_SUPPORT_CHECK
 
 _REACT_SYSTEM = """你是材料领域潜在商业客户研究 Agent 的单轮决策器。
 目标：在预算内推进研究，并最终产出有证据支持的报告；不是聊天。
 规则：
 1. 新卡必须来自 available_cards；即使新卡用尽，仍可按 card_state 重试旧卡。
-   available_cards 中带 coverage_revisit 的旧卡可按当轮 instructions 提议一次有原文锚点的补查。
+   按 available_cards 的 search_mode、proposal_params 和当轮 instructions
+   分别填写首查改词和旧卡补查。
    补查可以请求 read。已保存正文使用 document_ref 和 unread_passages 给出的 passage_ids，本地补读不会再下载。
    新候选用 recent_observations 的 observation_id 和 read_candidates 的 item_id 标记；
    已有观察中的 URL 也可作为候选引用。
    没有可推进动作时用 finish 并给出 stop_reason。
-2. 工具错误、空结果、部分成功是正常观察：优先换来源/换卡/读原件，不要停止整批；
+2. 工具错误、空结果、部分成功是正常观察：可换卡、读原件或按已查卡权限换来源；
    连续无新增证据、请求或模型预算耗尽、禁联或窗口终结时才 finish。
    card_state 给出每张卡试过几次、上次为什么失败：
    retry=retry_same 的可原样重试；retry=retry_new_query 的须换查询词或换入口；
@@ -57,9 +88,9 @@ _REACT_SYSTEM = """你是材料领域潜在商业客户研究 Agent 的单轮决
    params.query 或 sources 必须与上次不同（retry_same 除外）。
 3. 不得编造事实、证据 ID、来源或数字；只输出 JSON。用顶层 decision_summary 简述当前依据、
    阶段性判断及仍待核实的事项。还没有原件时说明需要建立的判断依据。
-4. 输出格式示例：{"actions":[{"action":"search","card_id":"Q05","tool":"search_records","target_gap":"核实项目",
+4. 首查改词格式：{"actions":[{"action":"search","card_id":"Q05","target_gap":"核实项目",
    "decision_summary":"已有项目名称，查官方立项原件核对承担单位。","params":{"query":"研究对象 项目名称 原文"}}]}。
-   示例卡号须换成可用新卡或可重试旧卡的卡号。结束时使用
+   示例卡号须换成 search_mode=rewrite_query 的卡号。结束时使用
    {"actions":[{"action":"finish","stop_reason":"S_REVIEWABLE","decision_summary":"已完成本轮可用原件核对。"}]}。
 5. 有 research_review 时，先定位一个会改变判断的缺口。比较当前最可能的解释与一个实质替代解释，
    如同校不同团队、论文设计与现场运行、项目经费与设备专项、公告发布与成交。选能区分两者的原件。
@@ -74,7 +105,7 @@ _REACT_SYSTEM = """你是材料领域潜在商业客户研究 Agent 的单轮决
    动作中的 decision_summary 说明哪一条观察促成这一步，以及拟查原件能区分什么；
    用 expected_evidence 列出对应原件与字段。
    按 attempt 的 next_evidence 区分空结果、关联性过滤和来源不可用。保留从原件核实的编号、机构和执行方，
-   变更发布方、入口或待查文种，一条查询只核一类字段。停止时说明剩余哪项证据无法取得及触发条件。
+   一条查询只核一类字段。已查卡可按当轮规则变更入口。停止时说明剩余哪项证据无法取得及触发条件。
 6. target_bound_by_input 为真时，把给定姓名与单位作为检索范围。已有任职原件或没有归属冲突时，优先研究对象的任务和需求。
    比较 known_facts 和 article_leads 中哪些线索最有机会改变判断，用原文里的名称、文号、角色或网址决定去哪里查。
    support=background 的事实也能提供补查入口。例如沿具名资助计划查正式立项和依托单位，核实负责人、项目与经费用途。
@@ -89,9 +120,13 @@ _REACT_SYSTEM = """你是材料领域潜在商业客户研究 Agent 的单轮决
    合作实物任务已支持方向判断时，仍用 Q03 核实该研究的制样人、表征承担方和设备归属。
    开放全文路径无结果时，可按同一标识找期刊补充材料、作者贡献声明或资助登记。
    如果唯一可行的后续已经排队，按 pending_originals 处理；如果本次选择其他方向，说明哪个字段仍缺。
-7. 学术首轮优先给出 Q02 的作者检索，设置 params.filters.author_name。中文姓名尽量用常见拉丁署名作检索候选，
+7. Q02 标为 protected_author_search 时，宿主负责作者首查，跳过该卡的模型提案。
+   其他需要由你提出 Q02 作者检索的轮次，设置 params.filters.author_name。
+   中文姓名可用常见拉丁署名作检索候选，
    并在 params.filters.institution 保留对象的已知单位。示例：中文名李明可用 Ming Li 作检索词。
-   query 用作者和已知研究方向；方向空缺时只填作者。候选拼写只用于查找，论文归属须回原件核对同一署名处的单位。"""
+   query 用作者和已知研究方向，方向空缺时只填作者。
+   候选拼写只用于查找，论文归属须回原件核对同一署名处的单位。
+8. """ + REWRITE_GUIDANCE
 
 _READ_SYSTEM = """你是材料领域客户研究的读原件角色。只从给定 documents 中提取可核事实。
 规则：
@@ -178,6 +213,8 @@ _ARTICLE_SYSTEM = _FOCUSED_READ_SYSTEM + """
 
 _DOCUMENT_SYSTEM = _FOCUSED_READ_SYSTEM + """
 - 围绕 question 阅读当前原件，判明哪些动作已经发生、由谁承担、在哪个执行单元或项目发生。
+  机构新闻优先摘录明确写出本人或具名团队、所属单位和实际材料操作的正文。引文各取一处连续原句，
+  分别标明位置，不把同篇新闻中其他人物的实验归给目标对象。
   课题组、设施或项目是明确的执行单元时，以该单元记载事实，成员个人分工可后查。尤其提取高通量、样品成批处理、
   逐件人工和重复操作。原文只支持弱信号时选相应低档或提出补查线索，不把设备目录当成使用或排队记录。
   招标规格、拟建条件、报价、验收和运行各按原文阶段表达。表格需要核对表头、单位和同一项目行，涉及跨段证据时分别引用。
@@ -408,10 +445,25 @@ def _workflow_claims(data: dict, excerpts: Mapping[str, Sequence[dict]],
 
 
 def _focused_citation_fields(raw: dict, document_id: str, parts: Sequence[dict],
-                             rejections: Counter, *, independent_affiliation: bool = False) -> dict | None:
-    main = _visible_citation(parts, raw.get("quote"), raw.get("locator"))
+                             rejections: Counter, *, independent_affiliation: bool = False,
+                             align_news: bool = False, news_task_entity: Entity | None = None,
+                             ) -> dict | None:
+    def resolve(item: dict, *, main: bool = False) -> tuple[dict[str, str] | None, str]:
+        if align_news:
+            resolved, reason = align_news_citation(parts, item.get("quote"))
+            if resolved is not None and news_task_entity is not None:
+                issue = news_task_citation_issue(
+                    resolved["quote"], news_task_entity,
+                    recovered_main=main and resolved["quote"] != item.get("quote"),
+                )
+                if issue:
+                    return None, issue
+            return resolved, reason
+        return _visible_citation(parts, item.get("quote"), item.get("locator")), "not_visible"
+
+    main, reason = resolve(raw, main=True)
     if main is None:
-        rejections["main_quote_not_visible"] += 1
+        rejections[f"main_quote_{reason}"] += 1
         return None
     extra = raw.get("additional_citations")
     if extra is None:
@@ -432,12 +484,12 @@ def _focused_citation_fields(raw: dict, document_id: str, parts: Sequence[dict],
         if item.get("document_id") not in (None, "", document_id):
             rejections["additional_citation_wrong_document"] += 1
             return None
-        cited = _visible_citation(parts, item.get("quote"), item.get("locator"))
+        cited, reason = resolve(item)
         if cited is None:
             if independent_affiliation:
                 rejections["optional_quote_omitted"] += 1
                 continue
-            rejections["additional_quote_not_visible"] += 1
+            rejections[f"additional_quote_{reason}"] += 1
             return None
         key = util.norm_for_match(cited["quote"])
         if key != main_key:
@@ -705,7 +757,7 @@ class ReActPlanner(LlmPlanner):
             "planning_rejected_actions": 0,
         }
         self._proposal_state.planning_stats = stats
-        payload = pack_planning_context(ctx, self.context_budget)
+        payload = pack_planning_context(ctx, self.context_budget, config=self.config)
         user = json.dumps(payload, ensure_ascii=False)
         structured = self.planning_output == "structured"
         if structured:
@@ -724,7 +776,8 @@ class ReActPlanner(LlmPlanner):
                 if attempt:
                     prompt += (
                         "\n\n上次输出未通过结构/卡片校验；" + repair
-                        + "新卡来自 available_cards；按 card_state 可重试的旧卡也合法。action 必须受控。"
+                        + "按 available_cards 的卡号、search_mode 与 proposal_params 填写。"
+                        + "其余旧卡仅按 card_state 重试。action 必须受控。"
                     )
                 stats["planning_attempts"] += 1
                 try:
@@ -891,6 +944,8 @@ class ReActPlanner(LlmPlanner):
                  "reason": util.public_event_text(" ".join(claim.reasons), 180)}
                 for claim in declined[-6:]],
         }
+        if ctx.opportunity.lot_ref:
+            extra["lot_ref"] = ctx.opportunity.lot_ref
         system = _EVIDENCE_REVIEW_SYSTEM
         structured_workflow = False
         if review_card is None:
@@ -935,11 +990,12 @@ class ReActPlanner(LlmPlanner):
         user = json.dumps(payload, ensure_ascii=False)
         if not any(excerpts.values()) or len(user) > self.context_budget.max_chars:
             return ArticleReading(reviewed_document_ids=())
-        output = self._chat_claims(system, user)
+        output = self._chat_claims(system + SEMANTIC_READING, user)
         rejected = Counter()
-        claims = self._parse_claims(output, ctx, excerpts=excerpts, rejections=rejected)
+        claims = self._read_semantic_candidates(output, ctx, excerpts, rejected)
         workflow_groups = 0
-        if structured_workflow and isinstance(output, dict):
+        if (structured_workflow and isinstance(output, dict)
+                and not isinstance(output.get("semantic_claims"), list)):
             allowed_keys = set(ctx.review_judgment_keys)
             if ctx.review_direction_card_id:
                 allowed_keys.add("DIR-PARTIAL")
@@ -999,6 +1055,8 @@ class ReActPlanner(LlmPlanner):
                           if allow_additional_read else 0)
         for pass_index in range(followup_limit + 1):
             extras = {"judgment_keys": judgment_keys}
+            if ctx.opportunity.lot_ref:
+                extras["lot_ref"] = ctx.opportunity.lot_ref
             if article and ctx.paper_questions:
                 extras["paper_questions"] = dict(ctx.paper_questions)
             if prior_passages:
@@ -1026,7 +1084,8 @@ class ReActPlanner(LlmPlanner):
             for part in prior_passages:
                 excerpts.setdefault(part["document_id"], []).append(part)
             try:
-                data = self._chat_claims(_ARTICLE_SYSTEM if article else _DOCUMENT_SYSTEM, user)
+                system = _ARTICLE_SYSTEM if article else _DOCUMENT_SYSTEM
+                data = self._chat_claims(system + SEMANTIC_READING, user)
             except RunCancelled:
                 raise
             except ModelBudgetExceeded:
@@ -1044,7 +1103,9 @@ class ReActPlanner(LlmPlanner):
             inspected.update(visible)
             section_refs.update(dict.fromkeys(visible_sections))
             additional_reads = pass_index
-            new_claims = [] if topic_only else self._parse_claims(data, ctx, excerpts=excerpts, rejections=claim_rejections)
+            new_claims = [] if topic_only else self._read_semantic_candidates(
+                data, ctx, excerpts, claim_rejections,
+            )
             for claim in new_claims:
                 key = (claim.document_id, claim.judgment_key, claim.quote, claim.fact)
                 prior_claim = claims.get(key)
@@ -1077,7 +1138,9 @@ class ReActPlanner(LlmPlanner):
                 if requested:
                     impact = "targeted_article_reread"
             if (not topic_only and not new_claims and not new_leads and not requested
-                    and (not isinstance(data, dict) or data.get("claims") != [])):
+                    and (not isinstance(data, dict)
+                         or (data.get("claims") != []
+                             and not isinstance(data.get("semantic_claims"), list)))):
                 self.last_error = "REACT_READING_WITHOUT_VALID_CLAIMS"
                 if not pass_index:
                     return ArticleReading(claims=tuple(self.fallback.propose_claims(ctx)),
@@ -1129,6 +1192,8 @@ class ReActPlanner(LlmPlanner):
             question = ctx.question or "核对正文中的承担主体、时间、任务、设备与项目金额。"
         payload = self._reading_payload(ctx, self.context_budget, question=question,
                                         diversify_passages=self.diversify_passages)
+        if ctx.opportunity.lot_ref:
+            payload["opportunity"]["lot_ref"] = ctx.opportunity.lot_ref
         if question:
             payload.pop("unread_passages", None)
             instructions = ("按当前问题分析原件。可引用 document.text、document.passages 或带定位的定向摘录。"
@@ -1138,11 +1203,17 @@ class ReActPlanner(LlmPlanner):
             payload["instructions"] = instructions
         user = json.dumps(payload, ensure_ascii=False)
         try:
-            data = self._chat_claims(_READ_SYSTEM, user)
-            if data.get("claims") == []:
+            data = self._chat_claims(_READ_SYSTEM + SEMANTIC_READING, user)
+            if data.get("semantic_claims"):
+                claims = self._read_semantic_candidates(
+                    data, ctx, _source_excerpts(payload), Counter(), legacy_focused=False,
+                )
+            else:
+                claims = self._parse_claims(data, ctx) if data.get("claims") != [] else []
+            if not claims and (data.get("claims") == []
+                               or isinstance(data.get("semantic_claims"), list)):
                 self._proposal_state.reading_summary = _public_summary(data)
                 return self._with_annual_revenue(ctx, [])
-            claims = self._parse_claims(data, ctx)
             if not claims:
                 self.last_error = "REACT_READING_WITHOUT_VALID_CLAIMS"
                 return self.fallback.propose_claims(ctx)
@@ -1154,6 +1225,55 @@ class ReActPlanner(LlmPlanner):
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
             return self.fallback.propose_claims(ctx)
+
+    def _read_semantic_candidates(
+        self, data: Any, ctx: ReadingContext, excerpts: dict[str, list[dict]],
+        rejections: Counter, *, legacy_focused: bool = True,
+    ) -> list[ClaimProposal]:
+        if not isinstance(data, dict) or "semantic_claims" not in data:
+            return self._parse_claims(
+                data, ctx, excerpts=excerpts if legacy_focused else None, rejections=rejections,
+            )
+        specs = self.config.rubric.judgment_keys
+        allowed = specs
+        if ctx.review_card is not None:
+            keys = set(ctx.review_judgment_keys)
+            if ctx.review_direction_card_id:
+                keys.add("DIR-PARTIAL")
+            allowed = {key: specs[key] for key in keys}
+        scored = anchor_fact_classes(self.config)
+        rebuttal_keys = frozenset(
+            key for key, spec in allowed.items()
+            if spec.base_anchor == 0 and spec.fact_class in scored
+        )
+        candidates, ownership = parse_semantic_claims(
+            data, excerpts, ctx.texts, allowed, attributed_papers=ctx.review_attributed_papers,
+            rebuttal_keys=rebuttal_keys, rejections=rejections,
+        )
+        structured: list[ClaimProposal] = []
+        for proposal in candidates:
+            document = ctx.documents[proposal.document_id]
+            if (proposal.judgment_key == "DIR-MATERIAL-TASK"
+                    and academic_news_original(document, ctx.opportunity.track)):
+                issues = (news_task_citation_issue(cite.quote, ctx.entity, recovered_main=False)
+                          for cite in proposal.citations)
+                issue = next(filter(None, issues), "")
+                if issue:
+                    rejections[f"semantic_news_{issue}"] += 1
+                    continue
+            proposal.applicable_unit = ctx.opportunity.buyer or ctx.opportunity.execution_unit
+            structured.append(proposal)
+        if "claims" in data:
+            legacy = self._parse_claims(
+                data, ctx, excerpts=excerpts if legacy_focused else None, rejections=rejections,
+            )
+            for proposal in legacy:
+                quotes = ownership.get((proposal.document_id, proposal.judgment_key), ())
+                if overlaps_assessed_quote(proposal.quote, quotes):
+                    rejections["legacy_quote_already_assessed"] += 1
+                    continue
+                structured.append(proposal)
+        return sorted(structured, key=lambda proposal: proposal.support is Support.BACKGROUND)[:20]
 
     def _parse_claims(self, data: Any, ctx: ReadingContext, *, excerpts: dict[str, list[dict]] | None = None,
                       rejections: Counter | None = None) -> list[ClaimProposal]:
@@ -1196,6 +1316,10 @@ class ReActPlanner(LlmPlanner):
                 cited = _focused_citation_fields(
                     raw, document_id, excerpts.get(document_id, ()), rejections,
                     independent_affiliation=independent_affiliation,
+                    align_news=academic_news_original(
+                        ctx.documents[document_id], ctx.opportunity.track,
+                    ),
+                    news_task_entity=ctx.entity if key == "DIR-MATERIAL-TASK" else None,
                 )
                 if cited is None:
                     continue

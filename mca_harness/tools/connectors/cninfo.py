@@ -9,8 +9,17 @@ from urllib.parse import urlencode
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
 from .base import (
-    BaseConnector, ConnectorContext, HttpRequest, SearchRequest, ToolResult, TransportError,
-    build_item, classify_http_status, html_headers, make_result, source_status,
+    BaseConnector,
+    ConnectorContext,
+    HttpRequest,
+    SearchRequest,
+    ToolResult,
+    TransportError,
+    build_item,
+    classify_http_status,
+    html_headers,
+    make_result,
+    source_status,
     urllib_transport,
 )
 
@@ -18,6 +27,41 @@ SEARCH_URL = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
 ARCHIVE_URL = "https://static.cninfo.com.cn/"
 ANNUAL_REPORT_TITLE = re.compile(r"(20\d{2})\s*(?:年\s*年度报告|年度报告|年\s*年报|年报)")
 _ATTACHMENT_PATH = re.compile(r"^finalpage/(\d{4}-\d{2}-\d{2})/\d+\.pdf$", re.I)
+_DISCLOSURE_TOPIC = (
+    r"(?:可持续发展|(?:企业|公司)?社会责任|ESG|"
+    r"环境[、,和与]?社会[、,]?(?:及|和|与)?(?:公司|企业)?(?:治理|管治))"
+)
+_DISCLOSURE_REPORT = re.compile(
+    rf"(?P<topic>{_DISCLOSURE_TOPIC}(?:暨{_DISCLOSURE_TOPIC})?(?:\(ESG\))?报告书?)"
+    rf"(?:\((?:暨)?{_DISCLOSURE_TOPIC}(?:报告)?\))?"
+    r"(?:\((?:中文版|中文|全文|修订版|修订稿|更新版|更正版|正式版)\))?",
+    re.I,
+)
+
+
+def disclosure_title(title: str, year: str, names: set[str]) -> str:
+    """Match the entire Chinese report title, excluding notices and partial periods."""
+    if not re.fullmatch(r"20\d{2}", year):
+        return ""
+    text = util.norm_for_match(title).strip("《》")
+    for name in sorted(names - {""}, key=len, reverse=True):
+        if text.startswith(name):
+            text = text[len(name):].lstrip(":-").strip("《》")
+            break
+    period = rf"{year}(?:年度|年)?"
+    date = re.search(rf"^{period}|(?:\({period}\)|{period})$", text)
+    if not date:
+        return ""
+    report = _DISCLOSURE_REPORT.fullmatch(text[:date.start()] + text[date.end():])
+    return f"{date.group().strip('()')} {report['topic']}" if report else ""
+
+
+def disclosure_terms(text: str, year: str, names: set[str]) -> str:
+    """Use a same-year report title printed in the annual filing, if available."""
+    for title in re.finditer(r"《([^《》]{1,160})》", text):
+        if terms := disclosure_title(title[1], year, names):
+            return terms
+    return f"{year}年 可持续发展报告"
 
 
 class CninfoConnector(BaseConnector):
@@ -50,12 +94,46 @@ class CninfoConnector(BaseConnector):
         name = str(entity.get("canonical_name") or entity.get("legal_name") or "").strip()
         short_name = re.sub(r"(?:材料科技|集团)?(?:股份有限公司|有限责任公司|有限公司)$", "", name)
         stock_code = str((entity.get("attrs") or {}).get("stock_code") or "").split(".")[0]
-        annual = bool(request.filters.get("annual_report")) or bool(
-            re.search(r"(?<!半)年度报告|(?<!半)年报|\bannual report\b", request.query, re.I))
+        disclosure = (
+            source_id == "S11"
+            and request.card_id == "Q13"
+            and request.filters.get("issuer_disclosure") is True
+        )
+        annual = not disclosure and (
+            bool(request.filters.get("annual_report"))
+            or bool(
+                re.search(r"(?<!半)年度报告|(?<!半)年报|\bannual report\b", request.query, re.I)
+            )
+        )
         year = ANNUAL_REPORT_TITLE.search(request.query)
         frozen_run = ctx.store.get_run(ctx.run_id) if ctx.store is not None and ctx.run_id else None
         cutoff_date = util.parse_date(getattr(frozen_run, "cutoff_date", None) or ctx.now)
         fiscal_year = year.group(1) if year else str(cutoff_date.year - 1) if cutoff_date else ""
+        issuer_names: set[str] = set()
+        if disclosure:
+            fiscal_year = request.year
+            cover_code = str(request.filters.get("cover_stock_code") or "")
+            stock_code = stock_code.strip() or cover_code
+            if (
+                not name
+                or not re.fullmatch(r"\d{6}", stock_code)
+                or (cover_code and stock_code != cover_code)
+                or not cutoff_date
+                or not re.fullmatch(r"20\d{2}", fiscal_year)
+                or int(fiscal_year) > cutoff_date.year
+            ):
+                return self._failure(
+                    source_id, payload, ObsStatus.UNKNOWN_EMPTY, "发行人代码或报告期待核", 0
+                )
+            legal_short = re.sub(r"(?:股份有限公司|有限责任公司|有限公司)$", "", name)
+            issuer_names = {
+                util.norm_for_match(value)
+                for value in (
+                    name, legal_short, short_name, request.filters.get("annual_publisher"),
+                    *(entity.get("aliases") or ()),
+                )
+                if isinstance(value, str) and value
+            }
         queries = [request.query]
         if annual:
             report_query = f"{fiscal_year}年年度报告" if fiscal_year else "年度报告"
@@ -77,7 +155,11 @@ class CninfoConnector(BaseConnector):
             start_year = max(cutoff_date.year - 3, 1900)
             if annual and fiscal_year:
                 start_year = min(cutoff_date.year, int(fiscal_year) + 1)
+            if disclosure:
+                start_year = int(fiscal_year)
             fields["seDate"] = f"{start_year}-01-01~{cutoff_date.isoformat()}"
+            if disclosure:
+                route["seDate"] = fields["seDate"]
         headers = {**html_headers(), "Accept": "application/json",
                    "Content-Type": "application/x-www-form-urlencoded"}
         items = []
@@ -95,7 +177,10 @@ class CninfoConnector(BaseConnector):
                     redirect_allowed=lambda _url: False))
                 status = classify_http_status(response.status)
                 if status is not ObsStatus.OK:
-                    return self._failure(source_id, payload, status, f"巨潮披露检索 HTTP {response.status}", len(attempts))
+                    return self._failure(
+                        source_id, payload, status, f"巨潮披露检索 HTTP {response.status}",
+                        len(attempts),
+                    )
                 data = response.json()
                 if not isinstance(data, Mapping) or "totalAnnouncement" not in data:
                     raise ValueError("响应缺少披露记录总数")
@@ -107,18 +192,24 @@ class CninfoConnector(BaseConnector):
             except (OSError, ValueError, TransportError) as exc:
                 return self._failure(source_id, payload, ObsStatus.DEGRADED,
                                      f"巨潮披露检索失败：{exc}", len(attempts))
-            items = self._matching_items(records, source_id, stock_code=stock_code, short_name=short_name,
-                                         cutoff_date=cutoff_date, annual=annual, fiscal_year=fiscal_year)
+            items = self._matching_items(
+                records, source_id, stock_code=stock_code, short_name=short_name,
+                cutoff_date=cutoff_date, annual=annual, fiscal_year=fiscal_year,
+                issuer_names=issuer_names,
+            )
             attempts[-1].update(returned=len(records), count=len(items))
             if items:
                 break
         status = ObsStatus.OK if items else ObsStatus.EMPTY
-        return make_result(self.name, status, items=items, request=payload, request_count=len(attempts),
-                           per_source={source_id: source_status(source_id, status, count=len(items))})
+        return make_result(
+            self.name, status, items=items, request=payload, request_count=len(attempts),
+            per_source={source_id: source_status(source_id, status, count=len(items))},
+        )
 
     @staticmethod
     def _matching_items(records: list, source_id: str, *, stock_code: str, short_name: str,
-                        cutoff_date, annual: bool, fiscal_year: str) -> list:
+                        cutoff_date, annual: bool, fiscal_year: str,
+                        issuer_names: set[str] | None = None) -> list:
         items = []
         for record in records:
             if not isinstance(record, Mapping):
@@ -137,6 +228,12 @@ class CninfoConnector(BaseConnector):
                 continue
             if cutoff_date and date > cutoff_date.isoformat():
                 continue
+            if issuer_names and (
+                date[:4] < fiscal_year
+                or util.norm_for_match(issuer) not in issuer_names
+                or not disclosure_title(title, fiscal_year, issuer_names)
+            ):
+                continue
             title_year = ANNUAL_REPORT_TITLE.search(title)
             is_annual = bool(title_year) and not any(
                 word in title for word in ("摘要", "英文版", "取消", "更正公告"))
@@ -147,13 +244,17 @@ class CninfoConnector(BaseConnector):
                 source_id=source_id, source_family="cninfo.com.cn", publish_date=date,
                 doc_type=DocType.ANNUAL_REPORT if is_annual else DocType.OTHER,
                 access_level=AccessLevel.METADATA, rank=len(items) + 1,
-                identifiers={"provider": "cninfo", "stock_code": code},
+                identifiers={
+                    "provider": "cninfo", "stock_code": code,
+                    **({"disclosure_names": sorted(issuer_names)} if issuer_names else {}),
+                },
             ))
         return items
 
     def _failure(self, source_id: str, payload: dict[str, Any], status: ObsStatus,
                  error: str, requests: int, *, stop_reason: str | None = None) -> ToolResult:
-        return make_result(self.name, status, request=payload, error=error, request_count=requests,
-                           stop_reason=stop_reason,
-                           per_source={source_id: source_status(
-                               source_id, status, error=error, limited=status is ObsStatus.BLOCKED)})
+        detail = source_status(source_id, status, error=error, limited=status is ObsStatus.BLOCKED)
+        return make_result(
+            self.name, status, request=payload, error=error, request_count=requests,
+            stop_reason=stop_reason, per_source={source_id: detail},
+        )

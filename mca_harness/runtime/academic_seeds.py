@@ -479,6 +479,13 @@ _MATERIAL_TOPICS = {
 }
 
 
+def academic_team_profile_query(name: str, unit: str, direction: str) -> str:
+    """Build a team lookup from intake identity and a search-only specialty hint."""
+    specialty = next(iter(academic_material_topics(direction)), util.clip(direction, 40))
+    role = "课题组" if util.has_cjk(name + unit) else "research group"
+    return " ".join(filter(None, (f'"{name}"', f'"{unit}"', specialty, role)))
+
+
 def academic_material_topics(profile: str, references: Sequence[str] = ()) -> tuple[str, ...]:
     """Return bounded query terms grounded in the scholar's public material context."""
     combined = "\n".join((profile, *references))

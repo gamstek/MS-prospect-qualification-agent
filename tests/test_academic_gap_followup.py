@@ -9,8 +9,10 @@ from urllib.parse import parse_qs, urlsplit
 from mca_harness import app
 from mca_harness.academic_papers import PAPER_NEED_LEAD, paper_task_material, paper_task_priority
 from mca_harness.decision.workflow import academic_construction_background, academic_schoolwide_call
-from mca_harness.domain import (AccessLevel, ActionName, ActionProposal, CitationExcerpt, Dimension, DocType, Gap,
-                                ObservationItem, ObsStatus, QueryTask, TaskStatus, ToolObservation, Track)
+from mca_harness.domain import (
+    AccessLevel, ActionName, ActionProposal, CitationExcerpt, Dimension, DocType, Gap,
+    ObservationItem, ObsStatus, QueryTask, RC, TaskStatus, ToolObservation, Track,
+)
 from mca_harness.errors import PolicyDenied
 from mca_harness.experiment_review import experiment_review, find_experiment_focus, probe_item_state
 from mca_harness.reporting.narrative import _ReportWriter
@@ -23,8 +25,11 @@ from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.react import ReActPlanner
 from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.runtime.stop_rules import academic_progress, academic_progress_delta
-from mca_harness.tools.base import ConnectorContext, HttpResponse, ReadRequest, SearchRequest
+from mca_harness.tools.base import (
+    ConnectorContext, HttpResponse, ReadRequest, SearchRequest, scheduled_transport,
+)
 from mca_harness.tools.connectors.academic_portal import faculty_candidate_campus
+from mca_harness.tools.connectors.crossref import CrossrefConnector
 from mca_harness.tools.connectors.institution_directory import InstitutionDirectoryConnector
 from mca_harness.tools.connectors.lab_operations import LabOperationsConnector
 from mca_harness.tools.connectors.openalex import OpenAlexConnector
@@ -36,6 +41,46 @@ from tests.test_scoring import CFG, make_doc, make_entity, make_opp
 
 
 class AcademicPaperQueueTests(AcceptanceBase):
+    def test_continue_only_once_on_an_untried_source_for_the_open_card(self) -> None:
+        entity, opportunity, _ = self._case()
+        run_id, oid = self.run.run_id, opportunity.opportunity_id
+        previous = QueryTask(
+            "QT-METHODS-FIRST", run_id, oid, "Q03", "核实验方法", "search_records",
+            ("S03",), status=TaskStatus.DONE,
+        )
+        self.ledger.add_task(previous)
+        self.ledger.record_observation(ToolObservation(
+            "OBS-METHODS-EMPTY", run_id, oid, previous.task_id, previous.tool,
+            status=ObsStatus.EMPTY, per_source={"S03": {"status": "empty"}}, request_count=1,
+        ))
+        self.ledger.log_event(run_id, "executing", "upstream_request_started", {
+            "request_id": previous.task_id, "resource": "external", "origin": "api.openalex.org",
+        }, opportunity_id=oid, task_id=previous.task_id)
+        calls = []
+
+        def transport(request):
+            calls.append(request.url)
+            return HttpResponse(
+                status=200, url=request.url, headers={"Content-Type": "application/json"},
+                body=b'{"message":{"items":[]}}',
+            )
+
+        registry = ToolRegistry(self.config, self.config.policy, self.ledger, {
+            "crossref": CrossrefConnector(transport=scheduled_transport(transport)),
+        }, transport_accounting=True)
+        self.addCleanup(registry.close)
+        runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry)
+        runner._continue_gap_routes(self.run, opportunity, entity, 5, RC.S_MAX_ROUNDS, [])
+        retried = [t for t in self.ledger.list_tasks(oid, run_id)
+                   if t.card_id == "Q03" and t.params.get("gap_source_followup")]
+        retry, = retried
+        self.assertEqual(retry.sources, ("S04",))
+        self.assertTrue(calls)
+        self.assertTrue(all(urlsplit(url).hostname == "api.crossref.org" for url in calls))
+        sent = len(calls)
+        runner._continue_gap_routes(self.run, opportunity, entity, 5, RC.S_MAX_ROUNDS, [])
+        self.assertEqual(len(calls), sent)
+
     def _record_index(self, opportunity, items):
         task = QueryTask("QT-index", self.run.run_id, opportunity.opportunity_id, "Q02", "作者论文",
                          "search_papers", ("S03",), idempotency_key="index", status=TaskStatus.DONE)

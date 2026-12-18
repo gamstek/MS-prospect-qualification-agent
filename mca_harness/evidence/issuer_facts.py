@@ -10,7 +10,8 @@ from ..domain import (
     CitationExcerpt, ClaimProposal, Dimension, DocumentVersion, Entity, Opportunity, Track,
 )
 from .financial_tables import (
-    annual_issuer_rd_expense_proposal, annual_revenue_proposals, issuer_annual_original,
+    annual_issuer_rd_expense_proposal, annual_revenue_proposals, issuer_annual_cover,
+    issuer_annual_original,
 )
 
 
@@ -43,18 +44,14 @@ def issuer_automation_mention_proposal(
     """Propose the weak automation tier for an issuer's own disclosed platform activation."""
     issuer = entity.canonical_name
     if (opportunity.track != Track.INDUSTRY or opportunity.parent_opportunity_id
+            or opportunity.project_ref or opportunity.lot_ref or opportunity.site
             or util.norm_for_match(opportunity.execution_unit) != util.norm_for_match(issuer)
-            or not issuer_annual_original(document, text, issuer)):
-        return None
-    heading = (
-        rf"{re.escape(util.nfkc(issuer))}[ \t]*(?:\r?\n[ \t]*)?"
-        rf"20\d{{2}}[ \t]*年(?:年度|度)?报告[ \t]*(?=\r?\n|$)"
-    )
-    if not re.match(heading, util.nfkc(text[:800]).lstrip()):
+            or not issuer_annual_original(document, text, issuer)
+            or not issuer_annual_cover(text, issuer)):
         return None
     # Anchor the activation to the issuer's own statement and to a completed action.
     statement = (
-        rf"(?:^|(?<=[。！？]))[ \t]*(?:{re.escape(issuer)}|本公司|本集团|公司|集团)"
+        rf"(?:^|(?<=[。！？]))[ \t]*(?:{re.escape(issuer)}|本公司|公司)"
         rf"(?P<action>\s*(?:报告期内[，,]?\s*|聚焦[^，,。！？；]{{1,100}}[，,]\s*)?"
         rf"{_PLATFORM_ACTIVATION})(?=$|[，,。；！？\r\n])[。！？]?"
     )
@@ -122,7 +119,7 @@ def issuer_report_proposals(
     document: DocumentVersion, text: str, entity: Entity, opportunity: Opportunity, config: Config,
 ) -> list[ClaimProposal]:
     """Extract the fields already covered by issuer annual-report rules."""
-    proposals = annual_revenue_proposals(document, text, entity, opportunity)
+    proposals = annual_revenue_proposals(document, text, entity, opportunity, prefer_group=True)
     if rd_expense := annual_issuer_rd_expense_proposal(document, text, entity, opportunity, config):
         proposals.append(rd_expense)
     proposals.extend(issuer_profile_proposals(document, text, entity, opportunity))

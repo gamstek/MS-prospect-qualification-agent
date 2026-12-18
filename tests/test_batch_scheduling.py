@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from mca_harness import app, domain, store, util
 from mca_harness.errors import ConfigError, McaError
-from mca_harness.runtime.async_runtime import CancellationToken, RunCancelled
+from mca_harness.runtime.async_runtime import CancellationToken, ModelBudgetExceeded, RunCancelled
 from mca_harness.runtime.langgraph_flow import check_unconfirmed_requests
 from mca_harness.runtime.planner import LlmConfig, LlmPlanner
 from mca_harness.runtime.runner import ResearchRunner
@@ -292,6 +292,35 @@ class BatchSchedulingTests(test_acceptance.AcceptanceBase):
         for op in (first, second):
             budget = self.ledger.budget_used(self.run.run_id, op.opportunity_id)
             self.assertEqual(budget["model_calls"], 1)
+
+    def test_model_retry_counts_starts_and_excludes_budget_denial(self) -> None:
+        _, opportunity = self.add_entity()
+        run_id, oid = self.run.run_id, opportunity.opportunity_id
+        planner = LlmPlanner(self.config, LlmConfig("https://model.invalid/v1", "", "test"))
+        self.addCleanup(planner.close)
+        runner = ResearchRunner(
+            config=self.config, store=self.ledger, registry=object(),
+            planner=planner, scheduling=Scheduling(),
+        )
+        runner.enforcer.model_calls_per_opportunity = 2
+        runner._install_model_budget_hook(run_id, oid)
+        with patch(
+            "mca_harness.runtime.planner.AsyncHttpClient.post_json",
+            side_effect=ConnectionError("simulated"),
+        ) as post:
+            with self.assertRaises(ConfigError):
+                planner._chat("system", "user")
+            with self.assertRaises(ModelBudgetExceeded):
+                planner._chat("system", "user")
+        self.assertEqual(post.await_count, 2)
+        self.assertEqual(self.ledger.budget_used(run_id, oid)["model_calls"], 2)
+        events = self.ledger.list_events(run_id, opportunity_id=oid)
+        started = {e["payload"]["request_id"] for e in events
+                   if e["event_type"] == "upstream_request_started"}
+        finished = [e["payload"] for e in events if e["event_type"] == "upstream_request_finished"]
+        self.assertEqual(len(started), 2)
+        self.assertEqual(len(finished), 3)
+        self.assertEqual(started, {row["request_id"] for row in finished if row["sent"]})
 
     def test_verified_unsent_work_can_resume_but_an_unconfirmed_send_is_held(self) -> None:
         _, opportunity = self.add_entity()

@@ -14,7 +14,9 @@ from ... import util
 from ...config import Policy
 from ...domain import ObsStatus
 from ..reader import decode_body, extract_document_text, looks_like_challenge
-from ..web_search import SearchAuthError, SearchError, SearchQuotaExhaustedError, is_public_result
+from ..web_search import (
+    SearchAuthError, SearchError, SearchQuotaExhaustedError, is_public_result, search_access_reason,
+)
 from .base import (
     HttpRequest, HttpResponse, TransportError, classify_http_status, html_headers, make_result,
     source_status,
@@ -183,15 +185,17 @@ class PortalLookup:
         self.attempts: list[dict] = []
         self.payload["discovery_routes"] = {source_id: {"provider": "official_campus_discovery", "steps": self.attempts}}
         self.requests = 0
+        self.reservations = 0
         self.issue = (ObsStatus.EMPTY, "", "")
         self.campus_checks: dict[str, bool] = {}
 
     def _reserve(self, step: dict) -> bool:
         self.attempts.append(step)
-        if self.requests and self.ctx.reserve_request is not None and not self.ctx.reserve_request():
+        reserve = self.ctx.reserve_request
+        if self.reservations and reserve is not None and not reserve():
             self._problem(step, ObsStatus.BLOCKED, "请求预算已用尽", "P_BUDGET_EXHAUSTED")
             return False
-        self.requests += 1
+        self.reservations += 1
         return True
 
     def _problem(self, step, status, error, reason):
@@ -211,12 +215,16 @@ class PortalLookup:
         try:
             hits = provider.search(query, count=12, domain=domain)
         except (SearchAuthError, SearchQuotaExhaustedError) as exc:
-            reason = "SEARCH_QUOTA_EXHAUSTED" if isinstance(exc, SearchQuotaExhaustedError) else "SEARCH_AUTH_REQUIRED"
-            self._problem(step, ObsStatus.BLOCKED, str(exc), reason)
+            if exc.status is not None:
+                self.requests += 1
+                step["http_status"] = exc.status
+            self._problem(step, ObsStatus.BLOCKED, str(exc), search_access_reason(exc))
             return []
         except SearchError as exc:
+            self.requests += 1
             self._problem(step, ObsStatus.DEGRADED, str(exc), "SEARCH_UNAVAILABLE")
             return []
+        self.requests += 1
         step.update(status=ObsStatus.OK.value if hits else ObsStatus.EMPTY.value, count=len(hits))
         return [hit for hit in hits if campus_root(hit.url, self.ctx.policy)]
 
@@ -286,6 +294,7 @@ class PortalLookup:
     def _fetch_response(self, url: str, method: str, body: bytes,
                         headers: Mapping[str, str] | None,
                         allowed: Callable[[str], bool]) -> HttpResponse:
+        self.requests += 1
         return self.connector.transport(HttpRequest(
             url, method=method, body=body, headers={**html_headers(), **(headers or {})},
             redirect_allowed=allowed, timeout=self.connector.timeout, max_body_bytes=1024 * 1024,

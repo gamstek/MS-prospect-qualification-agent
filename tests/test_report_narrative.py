@@ -138,6 +138,9 @@ class NarrativeFundingPublicationTests(unittest.TestCase):
             scope = detail.split("## 评估范围与依据\n\n", 1)[1].split("\n## ", 1)[0]
             self.assertIn("**核验概况**", scope)
             self.assertIn("测试学者", scope)
+            followup = detail.split("## 后续核实与推进条件", 1)[1].split("## 证据回查", 1)[0]
+            self.assertIn("售前待核问题", followup)
+            self.assertIn("课题任务书", followup)
             found, gaps = intent.split("**尚未核实**", 1)
             self.assertNotIn("本轮尚无相关发现", found)
             self.assertNotIn("**已披露经费与专项预算**", found)
@@ -238,6 +241,28 @@ class NarrativePublicationTests(unittest.TestCase):
         with open_store(self.run_dir / "ledger.sqlite") as store:
             failed = store.list_events(self.run_id, event_type="reports_failed")
             self.assertEqual([event["payload"]["phase"] for event in failed], ["report_service", "report_service"])
+            for event in failed:
+                self.assertNotIn("detailed_report_generation", event["payload"])
+
+    def test_report_connection_retry_is_charged_only_to_the_report(self) -> None:
+        with open_store(self.run_dir / "ledger.sqlite") as store:
+            initial = store.budget_used(self.run_id)
+        with (
+            patch.dict(os.environ, _MODEL_ENV),
+            patch.object(narrative, "load_dotenv"),
+            patch(
+                "mca_harness.runtime.planner.AsyncHttpClient.post_json",
+                side_effect=ConnectionError("private response"),
+            ) as post,
+            self.assertRaises(ConfigError),
+        ):
+            app.generate_reports(self.run_dir)
+        self.assertEqual(post.await_count, 2)
+        with open_store(self.run_dir / "ledger.sqlite") as store:
+            self.assertEqual(store.budget_used(self.run_id), initial)
+            failed, = store.list_events(self.run_id, event_type="reports_failed")
+            self.assertEqual(failed["payload"]["detailed_report_generation"]["calls"], 2)
+            self.assertNotIn("private response", json.dumps(failed))
 
     def test_publishes_validated_summary_after_targeted_draft_repairs_fail(self):
         calls = []
@@ -267,3 +292,10 @@ class NarrativePublicationTests(unittest.TestCase):
         self.assertFalse((self.run_dir / "reports/report.md").exists())
         with open_store(self.run_dir / "ledger.sqlite") as store:
             self.assertEqual(store.evidence_digest(self.run_id), digest)
+            failed, = store.list_events(self.run_id, event_type="reports_failed")
+            self.assertEqual(failed["payload"]["phase"], "report_draft")
+            self.assertEqual(
+                failed["payload"]["detailed_report_generation"],
+                {"provider": "zhipu", "model": "fixture-model", "calls": 3},
+            )
+            self.assertNotIn("888889", json.dumps(failed))

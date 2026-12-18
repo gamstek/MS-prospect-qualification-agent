@@ -7,13 +7,28 @@ from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 
 from .. import util
-from ..academic_papers import paper_task_priority, paper_task_signals
+from ..academic_papers import paper_recovery_priority, paper_task_priority
 from ..config import Policy
-from ..domain import AccessLevel, Claim, ClaimStatus, Dimension, DocType, DocumentVersion, QueryTask, RC, Support, TaskStatus, ToolObservation, Track
+from ..domain import (
+    RC,
+    AccessLevel,
+    Claim,
+    ClaimStatus,
+    Dimension,
+    DocType,
+    DocumentVersion,
+    ObsStatus,
+    QueryTask,
+    Support,
+    TaskStatus,
+    ToolObservation,
+    Track,
+)
 from ..tools.connectors.open_paper_methods import normal_doi
 from ..tools.connectors.publisher_papers import arxiv_id_for_doi, publisher_route
 from ..tools.reader import pdf_parser_available
 from .academic_seeds import grant_campus_entry_url
+from .original_followup import ARCHIVE_KIND
 from .retry_policy import certificate_failure
 
 if TYPE_CHECKING:
@@ -236,6 +251,12 @@ def original_recoveries(
             parent = parent_observations.get(parent_id)
             if not doi or doi in recovered_dois or doi in local_dois or parent is None:
                 continue
+            # The title search is already the last permitted archive attempt.
+            search = by_task.get(parent_id)
+            proof = (search.params.get("evidence_followup") or {}) if search else {}
+            if (proof.get("kind") == ARCHIVE_KIND or observation.status == ObsStatus.BLOCKED
+                    or observation.per_source.get("S39", {}).get("limited")):
+                continue
             origin = next((item for item in parent.items
                            if normal_doi((item.identifiers or {}).get("doi")) == doi
                            and util.url_key(item.url) == util.url_key(task.params.get("url", ""))
@@ -252,6 +273,7 @@ def original_recoveries(
                  "paper_execution_focus": True}))
             exact_reads.add(key)
         candidates = []
+        position_read = any(task.params.get("byline_position_lead") for task in tasks)
         for observation in reversed(observations):
             for item in observation.items:
                 info = item.identifiers or {}
@@ -267,8 +289,22 @@ def original_recoveries(
                 if not url or not domain_allowed(url) or key in exact_reads or key in readable:
                     continue
                 focused = doi in focused_dois
-                priority = max(paper_task_priority(item), 4 if focused else 0)
-                if not focused and not arxiv_id_for_doi(doi) and not paper_task_signals(item):
+                priority = max(paper_recovery_priority(item), 4 if focused else 0)
+                new_lead = priority and not focused and not paper_task_priority(item)
+                if new_lead:
+                    search = by_task.get(observation.task_id)
+                    if (
+                        not search or search.card_id != "Q02" or search.tool != "search_papers"
+                        or observation.tool != search.tool or not observation.status.usable
+                        or observation.request_count <= 0
+                        or observation.actual_params.get("fixture_requests")
+                        or item.source_id not in search.sources
+                        or item.source_id not in enabled_sources
+                        or observation.per_source.get(item.source_id, {}).get("limited")
+                    ):
+                        continue
+                position_only = new_lead and priority == 1
+                if not priority and not arxiv_id_for_doi(doi):
                     continue
                 if not priority and has_task_candidates:
                     continue
@@ -276,12 +312,20 @@ def original_recoveries(
                     "按已核作者和单位的 DOI 回读制样、表征、作者分工和致谢", 3 if doi.startswith("10.1016/") else 2,
                     {"url": url, "source_id": "S39", "document_ref": doi, "max_chars": 80000,
                      "task_priority": priority, "paper_execution_focus": True,
+                     **({"byline_position_lead": True} if position_only else {}),
                      **({"focus_observation_id": observation.observation_id} if focused else {})},
                     matched_paper_index=True)))
-                exact_reads.add(key)
         for priority, candidate in sorted(candidates, key=lambda pair: -pair[0]):
+            key = util.url_key(candidate.url)
+            if key in exact_reads:
+                continue
+            if candidate.read_params.get("byline_position_lead"):
+                if position_read:
+                    continue
+                position_read = True
             if priority or not generic_read:
                 result.append(candidate)
+                exact_reads.add(key)
                 generic_read = generic_read or not priority
         refreshed = {normal_doi(task.params.get("document_ref")) for task in tasks
                      if task.tool == "read_document" and task.params.get("paper_attribution_refresh")}

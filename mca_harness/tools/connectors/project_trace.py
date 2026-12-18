@@ -12,6 +12,7 @@ from ...domain import AccessLevel, DocType, ObsStatus
 from ..base import (HttpRequest, TransportError, aggregate_results, build_item, combine_status,
                     html_headers, source_status, urllib_transport)
 from ..reader import decode_body, looks_like_challenge
+from ..web_search import SEARCH_ACCESS_STOPS
 from .bocha import BochaSearchConnector
 from .cninfo import CninfoConnector
 from .company_site import _ArticleLinks
@@ -222,7 +223,7 @@ class ProjectTraceConnector(BochaSearchConnector):
                 if topic:
                     item.identifiers["evidence_topic"] = topic
             results.append(result)
-            if result.stop_reason in {"SEARCH_QUOTA_EXHAUSTED", "SEARCH_AUTH_REQUIRED"}:
+            if result.stop_reason in SEARCH_ACCESS_STOPS:
                 break
         payload = request.to_dict()
         tried = queries[:len(results)]

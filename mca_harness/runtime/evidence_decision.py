@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from math import ceil
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
 
 from .. import util
-from ..domain import (AccessLevel, Claim, ClaimStatus, DocumentVersion, Entity, Gap, Opportunity, Support,
-                      opportunity_unit_matches)
+from ..domain import (
+    Claim,
+    ClaimStatus,
+    DocumentVersion,
+    Entity,
+    Gap,
+    Opportunity,
+    Support,
+    opportunity_unit_matches,
+)
 from ..evidence.gap import BUSINESS_GAP_CODES, G_WINDOW_UNKNOWN
 from .async_runtime import ModelBudgetExceeded, RunCancelled
+from .gap_search import scoped_originals
 
 if TYPE_CHECKING:
     from .evidence_history import EvidenceRouteHistory
@@ -33,31 +43,85 @@ class EvidenceOption:
     route: tuple[str, str, tuple[str, ...], str] | None = None
     history: EvidenceRouteHistory | None = None
 
+    def _targets(self, missing_weights: Mapping[str, int]) -> dict[str, int]:
+        return {
+            dim: missing_weights[dim]
+            for dim in dict.fromkeys(self.target_dimensions)
+            if missing_weights.get(dim, 0) > 0
+        }
+
     def new_weight(self, missing_weights: Mapping[str, int]) -> int:
-        return sum(missing_weights.get(dim, 0) for dim in set(self.target_dimensions))
+        return sum(self._targets(missing_weights).values())
+
+    def _yield_factors(self, targets: Mapping[str, int]) -> tuple[Fraction, dict[str, Fraction]]:
+        """Smooth each stage toward the cold-start ceiling without adding ledger hits.
+
+        An acquisition is observed on every attempt. Coverage is observed only
+        on readbacks, so retain two trials of prior weight there versus one for
+        acquisition. Equal optimistic priors would cancel the readback count.
+        """
+        history = self.history
+        if not history or history.attempts <= 0:
+            return Fraction(1), {dim: Fraction(1) for dim in targets}
+        reads = history.readbacks
+        if not 0 <= reads <= history.attempts:
+            reads = 0
+        acquisition = Fraction(1 + reads, 1 + history.attempts)
+        conditional = {}
+        for dim in targets:
+            hits = history.dimension_hits.get(dim, 0)
+            if not 0 <= hits <= reads:
+                hits = 0
+            conditional[dim] = Fraction(_ROUTE_PRIOR_TRIALS + hits, _ROUTE_PRIOR_TRIALS + reads)
+        return acquisition, conditional
 
     def expected_weight(self, missing_weights: Mapping[str, int]) -> Fraction:
-        if not self.history or not self.history.attempts:
-            return Fraction(self.new_weight(missing_weights))
-        total = sum(missing_weights.get(dim, 0) * (_ROUTE_PRIOR_TRIALS + self.history.dimension_hits.get(dim, 0))
-                    for dim in set(self.target_dimensions))
-        return Fraction(total, _ROUTE_PRIOR_TRIALS + self.history.attempts)
+        """Return a ranking estimate of missing coverage, never a score contribution."""
+        targets = self._targets(missing_weights)
+        acquisition, conditional = self._yield_factors(targets)
+        return acquisition * sum(targets[dim] * rate for dim, rate in conditional.items())
 
     def request_cost(self) -> int:
-        if not self.history or not self.history.attempts:
+        if not self.history or self.history.attempts <= 0:
             return self.estimated_requests
-        empirical = Fraction(_ROUTE_PRIOR_TRIALS * self.estimated_requests + self.history.requests,
-                             _ROUTE_PRIOR_TRIALS + self.history.attempts)
+        empirical = Fraction(
+            _ROUTE_PRIOR_TRIALS * self.estimated_requests + self.history.requests,
+            _ROUTE_PRIOR_TRIALS + self.history.attempts,
+        )
         # Historical efficiency must not shrink the known cost of a planned search and read.
         return max(self.estimated_requests, ceil(empirical))
 
     def estimate(self, missing_weights: Mapping[str, int]) -> dict[str, Any]:
+        """Expose the same factors in the model options and the host decision event."""
         weight = self.expected_weight(missing_weights)
-        estimate = {"estimated_new_weight": int(weight) if weight.denominator == 1 else round(float(weight), 2),
-                    "estimated_requests": self.request_cost()}
-        if self.history:
-            estimate.update(historical_attempts=self.history.attempts, historical_readbacks=self.history.readbacks,
-                            historical_requests=self.history.requests)
+        cost = self.request_cost()
+        estimate: dict[str, Any] = {
+            "estimated_new_weight": int(weight)
+            if weight.denominator == 1
+            else round(float(weight), 2),
+            "estimated_requests": cost,
+            "estimate_basis": "target_ceiling",
+        }
+        if self.history and self.history.attempts > 0:
+            targets = self._targets(missing_weights)
+            acquisition, conditional = self._yield_factors(targets)
+            estimate.update(
+                estimate_basis="smoothed_route",
+                historical_attempts=self.history.attempts,
+                historical_readbacks=self.history.readbacks,
+                historical_requests=self.history.requests,
+                historical_dimension_hits={
+                    dim: self.history.dimension_hits.get(dim, 0) for dim in targets
+                },
+                readback_factor=str(acquisition),
+                # With no original there is no observed conditional sample.
+                conditional_hit_factors={
+                    dim: str(rate)
+                    for dim, rate in conditional.items()
+                    if 0 < self.history.readbacks <= self.history.attempts
+                },
+                estimated_weight_per_request=round(float(weight / max(1, cost)), 2),
+            )
         return estimate
 
 
@@ -78,18 +142,7 @@ def comparison_evidence(options: Sequence[EvidenceOption], claims: Sequence[Clai
     """Offer grounded evidence for the decision, with original families kept separate."""
     usable = []
     copied_families = {}
-    unit_keys = {util.norm_for_match(unit) for unit in (opportunity.execution_unit, opportunity.buyer,
-                                                         *opportunity.unit_aliases) if unit}
-    for claim in claims:
-        doc = documents.get(claim.document_id)
-        if (doc is None or doc.run_id != opportunity.run_id or claim.run_id != opportunity.run_id
-                or doc.access_level not in (AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT)
-                or (doc.publish_date and cutoff and doc.publish_date > cutoff)
-                or claim.status is not ClaimStatus.ACCEPTED
-                or claim.support not in (Support.SUPPORT, Support.REBUTTAL)
-                or claim.opportunity_id != opportunity.opportunity_id or claim.claim_scope == "group"
-                or util.norm_for_match(claim.applicable_unit or "") not in unit_keys):
-            continue
+    for claim, doc in scoped_originals(claims, documents, opportunity, cutoff):
         doi = str((doc.identifiers or {}).get("doi") or "").lower()
         family = f"doi:{doi}" if doi else doc.source_family or util.domain_of(doc.url)
         if family:
@@ -311,16 +364,20 @@ def choose_evidence_next(
                  "question": util.public_event_text(option.question, limit=220),
                  "detail": util.public_event_text(option.detail, limit=250),
                  "evidence_ids": list(option.evidence_ids),
+                 "missing_dimensions": list(option._targets(weights)),
+                 **({"route_sources": list(option.route[2])} if option.route else {}),
                  **option.estimate(weights)}
                 for option in offered
             ],
             "instructions": (
-                "在可执行选项中选能最有效区分当前判断的下一步。预计权重和顺序供参考。"
+                "在可执行选项中选能最有效区分当前判断的下一步。缺维权重仅供排序，不能当作已核事实或评分。"
+                "无历史时仅给出可覆盖上限，有历史时按取得新原件和取得后补齐缺维的平滑比例估算。"
                 "结合原件里已有的标识、各解释的可能性和取得判别材料的机会，比较不同缺口的补查。"
                 "返回 option_ids、evidence_ids、reason、expected_change、stop_if。"
                 "用已提供的原件或事实说明选择理由，背景可用于导航。预期变化写成有条件的结果。"
                 "各说明字段用一至两句完整的话，句末加句号。"
                 "同一原件相关选项可以比较，不得扩展到任意工具或网址。"
+                "missing_dimensions 和 route_sources 标出每项可追的实际缺维和可用来源。"
             ),
         }
         if option_gap_codes is not None:
@@ -341,7 +398,7 @@ def choose_evidence_next(
             response = model(payload)
         except (ModelBudgetExceeded, RunCancelled):
             raise
-        except Exception:
+        except Exception:  # noqa: BLE001 - An optional model failure uses the same bounded rules.
             response = None
         shown = {option.option_id: option for option in offered}
         if (decision := _model_decision(response, shown, capacity, requests_remaining,
@@ -361,13 +418,27 @@ def choose_evidence_next(
         requests_left -= option.request_cost()
         for dim in option.target_dimensions:
             weights.pop(dim, None)
-    chosen_gap = gap_code if option_gap_codes is None else option_gap_codes.get(selected[0].option_id, "")
+    chosen_gap = (
+        gap_code if option_gap_codes is None else option_gap_codes.get(selected[0].option_id, "")
+    )
     decision = _rule_decision(selected, chosen_gap, role)
     estimate = selected[0].estimate(missing_weights or {})
     if expected := estimate["estimated_new_weight"]:
-        return EvidenceDecision(decision.option_ids, decision.evidence_ids,
-            f"{decision.reason} 此项预计新增权重 {expected}，需 {estimate['estimated_requests']} 次请求。",
-            decision.expected_change, decision.stop_if, decision.method)
+        basis = f"首项可覆盖的缺维权重上限为 {expected}"
+        if estimate["estimate_basis"] == "smoothed_route":
+            basis = (
+                f"同入口尝试 {estimate['historical_attempts']} 次，"
+                f"其中 {estimate['historical_readbacks']} 次取得新原件。"
+                f"按回读和补齐缺维的历史估算，首项预期覆盖权重约 {expected}"
+            )
+        return EvidenceDecision(
+            decision.option_ids,
+            decision.evidence_ids,
+            f"{decision.reason} {basis}，预计需 {estimate['estimated_requests']} 次请求。",
+            decision.expected_change,
+            decision.stop_if,
+            decision.method,
+        )
     return decision
 
 

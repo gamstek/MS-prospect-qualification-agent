@@ -368,6 +368,7 @@ class HttpRequest:
     body: bytes = b""
     redirect_allowed: Callable[[str], bool] | None = None
     max_body_bytes: int | None = None
+    search_provider: str = ""
 
 
 @dataclass(frozen=True)
@@ -465,7 +466,8 @@ def scheduled_transport(
                 return transport(dataclasses.replace(request, timeout=request_timeout))
             return transport(request)
 
-        return dispatch_external(urlsplit(request.url).hostname or "unknown", send)
+        return dispatch_external(urlsplit(request.url).hostname or "unknown", send,
+                                 search_provider=request.search_provider)
 
     return request_with_slot
 

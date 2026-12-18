@@ -16,7 +16,9 @@ from mca_harness.domain import (
     Track,
 )
 from mca_harness.runtime.author_retry import choose_author_retry, choose_institution_retry
-from mca_harness.tools.academic_institution import verified_institution_domains
+from mca_harness.tools.academic_institution import (
+    indexed_paper_author_matches, indexed_team_affiliations, verified_institution_domains,
+)
 from mca_harness.tools.base import HttpRequest, HttpResponse, SearchRequest
 from mca_harness.tools.connectors.openalex import OpenAlexConnector
 from tests.test_tools import FakeTransport, ToolLayerTestCase, json_http
@@ -64,6 +66,36 @@ class OpenAlexInstitutionRecoveryTest(ToolLayerTestCase):
             entity={"canonical_name": "李明", "primary_unit": UNIT},
             opportunity={"opportunity_id": OPPORTUNITY},
         )
+
+    def test_paper_team_discovery_uses_the_actual_author_row(self) -> None:
+        department = "School of Ceramic Engineering, Institute of Materials"
+        entity = Entity("E-PROOF", RUN, Track.ACADEMIC, AUTHOR, primary_unit=UNIT)
+        work = {
+            "id": "https://openalex.org/W111111", "title": "Characterization of ceramics",
+            "doi": "https://doi.org/10.1021/example",
+            "authorships": [
+                {**_author(5, AUTHOR, MATCHED), "raw_author_name": "Meng Li",
+                 "raw_affiliation_strings": [department]},
+            ],
+        }
+        connector = OpenAlexConnector()
+        inconsistent, _ = connector._parse_work(work, "S03", 1)
+        inconsistent.identifiers.update({
+            "author_affiliation_status": "matched", "matched_author_name": AUTHOR,
+            "matched_institution": UNIT, "matched_institution_names": ["Institute of Materials"],
+        })
+        obs = ToolObservation("OBS-MATCH", RUN, OPPORTUNITY, "QT-MATCH", "search_papers",
+                              items=(inconsistent,))
+        self.assertFalse(connector._matched_authorship(work, AUTHOR, "I91"))
+        self.assertFalse(indexed_paper_author_matches(inconsistent, entity))
+        self.assertFalse(indexed_team_affiliations([obs], entity))
+        work["authorships"][0]["raw_author_name"] = AUTHOR
+        correct, _ = connector._parse_work(work, "S03", 1)
+        correct.identifiers.update(inconsistent.identifiers)
+        obs.items = (correct,)
+        self.assertTrue(connector._matched_authorship(work, AUTHOR, "I91"))
+        self.assertTrue(indexed_paper_author_matches(correct, entity))
+        self.assertEqual(indexed_team_affiliations([obs], entity), (department,))
 
     def _transport(self, institutions: list[dict]) -> FakeTransport:
         profiles = [

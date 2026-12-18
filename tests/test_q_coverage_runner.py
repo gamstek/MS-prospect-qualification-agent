@@ -1,6 +1,7 @@
 """Full-track Q scheduling with controlled source responses and hard budget limits."""
 
 from dataclasses import replace
+from unittest.mock import patch
 
 from mca_harness import domain
 from mca_harness.errors import PolicyDenied
@@ -11,8 +12,9 @@ from mca_harness.runtime.q_coverage import coverage_blocker, coverage_cards
 from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.runtime.scheduling import Scheduling
 from mca_harness.tools.base import (
-    ConnectorContext, ExecutionResult, ReadRequest, SearchRequest, ToolDocument, ToolResult,
-    make_result, source_status,
+    ConnectorContext, ExecutionResult, HttpRequest, HttpResponse, ReadRequest, SearchRequest,
+    ToolDocument, ToolResult,
+    make_result, scheduled_transport, source_status,
 )
 from mca_harness.tools.connectors.base import BaseConnector
 from mca_harness.tools.connectors.bocha import BochaSearchConnector
@@ -42,10 +44,94 @@ class FrozenSearch:
         return ExecutionResult(domain.ToolObservation(
             f"OBS-test-{task.task_id}", task.run_id, task.opportunity_id, task.task_id, task.tool,
             status=status, stop_reason="ACCESS_DENIED" if status == domain.ObsStatus.BLOCKED else None,
-            request_count=1, created_at=now))
+            actual_params={"fixture_requests": 1}, request_count=1, created_at=now))
 
 
 class FullCoverageRunnerTests(AcceptanceBase):
+    def test_zero_request_keeps_first_allowance_for_replacement_after_last_round(self) -> None:
+        for profile in ("baseline", "parallel-first"):
+            with self.subTest(profile=profile):
+                _, opportunity = self.add_entity()
+                playbook = replace(self.config.playbooks["academic"], first_round=("Q30", "Q15"),
+                                   targeted_rounds=(), stages=())
+                budgets = {**self.config.thresholds.budgets, "requests_per_opportunity": 1}
+                thresholds = replace(self.config.thresholds,
+                                     raw={**self.config.thresholds.raw, "budgets": budgets})
+                config = replace(self.config, thresholds=thresholds,
+                                 playbooks={**self.config.playbooks, "academic": playbook})
+                urls = []
+                calls = []
+
+                def send(request: HttpRequest) -> HttpResponse:
+                    urls.append(request.url)
+                    return HttpResponse(200, url=request.url)
+
+                transport = scheduled_transport(send)
+
+                class Search(BaseConnector):
+                    def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
+                        source, = request.sources
+                        calls.append((request.card_id, source))
+                        if source == "S29":
+                            assert ctx.reserve_request and ctx.reserve_request()
+                            return make_result(self.name, domain.ObsStatus.BLOCKED, request_count=2,
+                                stop_reason="SEARCH_QUOTA_EXHAUSTED", per_source={source:
+                                    source_status(source, domain.ObsStatus.BLOCKED, limited=True)})
+                        transport(HttpRequest(config.sources[source].url))
+                        return make_result(self.name, domain.ObsStatus.EMPTY, request_count=1,
+                            per_source={source: source_status(source, domain.ObsStatus.EMPTY)})
+
+                scheduling = Scheduling().with_profile(profile)
+                registry = ToolRegistry(config, config.policy, self.ledger, {
+                    "records": Search(name="search_records", source_ids=("S29", "S10")),
+                }, scheduling=scheduling, transport_accounting=True)
+                optional = domain.QueryTask(
+                    "QT-spare-" + profile, self.run.run_id, opportunity.opportunity_id, "Q24",
+                    "可选补查", "search_records", sources=("S10",),
+                    params={"query": "测试对象额外补查"}, idempotency_key="spare-" + profile,
+                )
+                self.ledger.add_task(optional)
+                runner = ResearchRunner(config=config, store=self.ledger, registry=registry,
+                    planner=EarlyFinishPlanner(), clock=lambda: NOW, max_rounds=1,
+                    scheduling=scheduling)
+
+                with patch.object(runner, "_build_gaps", return_value=[]):
+                    outcome = runner.run_opportunity(opportunity.opportunity_id)
+
+                self.assertEqual(calls, [("Q30", "S29"), ("Q30", "S10")])
+                self.assertEqual(urls, [config.sources["S10"].url])
+                self.assertEqual(outcome.score.coverage, 0)
+                observations = self.ledger.list_observations(
+                    self.run.run_id, opportunity.opportunity_id,
+                )
+                optional_receipt, = [obs for obs in observations if obs.task_id == optional.task_id]
+                self.assertEqual(optional_receipt.request_count, 0)
+                self.assertEqual(optional_receipt.stop_reason, domain.RC.P_BUDGET_EXHAUSTED)
+                replacement, = [task for task in self.ledger.list_tasks(opportunity.opportunity_id)
+                                 if task.params.get("q_first_source")]
+                self.assertEqual(replacement.sources, ("S10",))
+                usage = self.ledger.budget_used(self.run.run_id, opportunity.opportunity_id)
+                self.assertEqual({key: usage[key] for key in ("cards", "requests")},
+                                 {"cards": 1, "requests": 1})
+                events = self.ledger.list_events(self.run.run_id,
+                                                opportunity_id=opportunity.opportunity_id)
+                sent, = [event["payload"] for event in events
+                         if event["event_type"] == "upstream_request_started"]
+                reserved = {e["payload"]["reservation_id"] for e in events
+                            if e["event_type"] == "tool_request_reserved"}
+                released = {e["payload"]["reservation_id"] for e in events
+                            if e["event_type"] == "tool_request_released"}
+                self.assertEqual(len(released), 2)
+                self.assertEqual(reserved - released, {sent["reservation_id"]})
+                audit, = self.ledger.list_events(
+                    self.run.run_id, opportunity_id=opportunity.opportunity_id,
+                    event_type=EventType.Q_CARD_COVERAGE.value,
+                )
+                rows = {row["card_id"]: row for row in audit["payload"]["cards"]}
+                self.assertEqual(audit["payload"]["attempted"], 1)
+                self.assertEqual(rows["Q30"]["first_probe_status"], "sent")
+                self.assertEqual(rows["Q15"]["first_probe_status"], "prerequisite")
+
     def test_open_gap_can_revisit_a_card_during_the_sweep(self):
         entity, opportunity = self.add_entity()
         anchor = "低温原位样品交换装置"
@@ -255,7 +341,8 @@ class FullCoverageRunnerTests(AcceptanceBase):
                 receipt, = self.ledger.list_events(self.run.run_id, opportunity_id=opportunity.opportunity_id,
                                                    event_type=EventType.Q_CARD_COVERAGE.value)
                 payload = receipt["payload"]
-                self.assertEqual(payload["attempted"], len(eligible))
+                self.assertEqual(payload["attempted"], 0)
+                self.assertEqual(payload["fixture_attempted"], len(eligible))
                 by_id = {row["card_id"]: row["status"] for row in payload["cards"]}
                 self.assertEqual(by_id["Q15"], "pending")
                 self.assertEqual(by_id["Q24"], "no_support")
@@ -298,12 +385,17 @@ class FullCoverageRunnerTests(AcceptanceBase):
         self.assertEqual(receipt["payload"]["attempted"], 0)
 
     def test_chatty_connectors_cannot_spend_reserve_for_untried_cards(self):
+        transport = scheduled_transport(lambda request: HttpResponse(200, url=request.url))
+        request_url = HttpRequest("https://fixture.example/lookup")
+
         class ChattySource(BaseConnector):
             def search(self, request, ctx):
+                transport(request_url)
                 used = 1
                 for _ in range(7):
                     if not ctx.reserve_request():
                         break
+                    transport(request_url)
                     used += 1
                 source = request.sources[0]
                 return make_result(self.name, domain.ObsStatus.EMPTY, request_count=used,
@@ -315,7 +407,7 @@ class FullCoverageRunnerTests(AcceptanceBase):
         registry = ToolRegistry(self.config, self.config.policy, self.ledger, {
             "papers": ChattySource(name="search_papers", source_ids=paper_sources),
             "records": ChattySource(name="search_records", source_ids=record_sources),
-        })
+        }, transport_accounting=True)
         runner = ResearchRunner(config=self.config, store=self.ledger, registry=registry,
             planner=EarlyFinishPlanner(), clock=lambda: NOW, max_workers=2)
         runner.run_opportunity(opportunity.opportunity_id)
@@ -345,14 +437,18 @@ class FullCoverageRunnerTests(AcceptanceBase):
                                         ("baseline", False, 4), ("parallel-first", True, 3)):
             with self.subTest(profile=profile, matched=matched, spare=spare):
                 publisher_requests: list[str] = []
+                transport = scheduled_transport(lambda request: HttpResponse(200, url=request.url))
+                request_url = HttpRequest("https://fixture.example/paper")
 
                 class SearchAndRead(BaseConnector):
                     def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
                         sid = request.sources[0]
+                        transport(request_url)
                         count = 1
                         for _ in range(7):
                             if not ctx.reserve_request():
                                 break
+                            transport(request_url)
                             count += 1
                         items = ()
                         if request.card_id == "Q02" and sid == "S03" and count >= 2:
@@ -368,9 +464,13 @@ class FullCoverageRunnerTests(AcceptanceBase):
 
                     def read(self, request: ReadRequest, ctx: ConnectorContext) -> ToolResult:
                         sid = request.source_id
+                        transport(request_url)
                         if sid == "S39":
                             publisher_requests.append(request.document_ref)
-                            if ctx.reserve_request() and ctx.reserve_request():
+                            if ctx.reserve_request():
+                                transport(request_url)
+                            if ctx.reserve_request():
+                                transport(request_url)
                                 return make_result("read_document", domain.ObsStatus.OK,
                                                    documents=(ToolDocument(original, article),),
                                                    request_count=3)
@@ -391,7 +491,7 @@ class FullCoverageRunnerTests(AcceptanceBase):
                     "papers": SearchAndRead(name="search_papers", source_ids=paper_sources),
                     "records": SearchAndRead(name="search_records", source_ids=record_sources),
                     "reader": SearchAndRead(name="read_document"),
-                })
+                }, scheduling=scheduling, transport_accounting=True)
                 runner = ResearchRunner(config=config, store=self.ledger, registry=registry,
                                         planner=NoAdditionalActions(), scheduling=scheduling,
                                         clock=lambda: NOW, max_workers=2)

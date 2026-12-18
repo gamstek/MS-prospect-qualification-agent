@@ -7,7 +7,7 @@ import re
 from html import unescape
 from html.parser import HTMLParser
 from typing import Mapping
-from urllib.parse import urldefrag, urljoin, urlsplit
+from urllib.parse import parse_qsl, urlencode, urldefrag, urljoin, urlsplit
 
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
@@ -25,6 +25,13 @@ from .lab_operations import _ACADEMIC_TOPICS, _INSTRUMENT
 _CARDS = {"Q01": "教师主页 师资队伍", "Q04": "共享仪器 实验室 设备费 采购", "Q05": "科研项目 项目负责人 立项"}
 _FACULTY_MENU = re.compile(r"师资|教师名录|教职工|教授名录|按拼音|faculty|academic staff", re.I)
 _PROFILE_TITLE = re.compile(r"个人主页|个人简介|教师主页|faculty profile|personal homepage", re.I)
+_TEAM_TITLE = re.compile(r"课题组|团队|实验室成员|research (?:group|team)|lab members", re.I)
+_CAMPUS_NAVIGATION = re.compile(
+    r"院系设置|院系一览|院系单位|教学科研单位|机构设置|院系|学院|师资|教师|教职工|人才队伍|"
+    r"课题组|科研团队|实验室|faculty|(?:academic )?staff|departments?|schools?|research groups?",
+    re.I,
+)
+_SITE_SEARCH_FIELD = re.compile(r"搜索|检索|关键[词字]|查询|keywords?|search|^q$|wd|showkeycode", re.I)
 _PROJECT_MENU = re.compile(r"科研项目|项目公示|科研成果|立项|project|research", re.I)
 _GRANT_LINK = re.compile(r"项目|课题|基金|获批|资助|立项|科研|grant|funding|research project", re.I)
 _GRANT_LIST = re.compile(r"获批|获资助|批准|立项|公示|项目.*(?:清单|目录|名单)|科研项目|grant|funding", re.I)
@@ -144,6 +151,9 @@ class InstitutionDirectoryConnector(BaseConnector):
             # Retrying the whole crawl here would repeat the same budgeted navigation.
             result.retry_allowed = False
             return result
+        campus_team = request.filters.get("verified_campus_team")
+        if request.card_id == "Q01" and request.track == "academic" and campus_team:
+            return self._search_campus_team(request, ctx, source_id, unit, name, names, campus_team)
         source = ctx.config.sources.get(source_id) if ctx.config is not None else None
         if (source and source.supports.get("discover_official")
                 and request.track == "academic" and names and unit):
@@ -262,12 +272,112 @@ class InstitutionDirectoryConnector(BaseConnector):
             pending = list(dict.fromkeys([*next_links, *pending]))[:6]
         return lookup.result()
 
+    def _search_campus_team(
+        self, request: SearchRequest, ctx: ConnectorContext, source_id: str, unit: str,
+        name: str, names: set[str], scope: Mapping,
+    ) -> ToolResult:
+        """Use real search forms and navigation links on the independently resolved campus."""
+        lookup = PortalLookup(self, request, ctx, source_id)
+        root = str(scope.get("root") or "")
+        route = lookup.payload["discovery_routes"][source_id]
+        route.update(provider="official_campus_team", campus=root)
+        home = f"https://www.{root}/"
+        if not root or campus_root(home, ctx.policy) != root:
+            return lookup.result()
+        terms = " ".join(filter(None, (
+            str(request.entity.get("material_direction") or ""), *scope.get("affiliations", ()),
+        )))
+        chinese = re.findall(r"[\u3400-\u9fff]+", terms)
+        tokens = {word.casefold() for word in re.findall(r"[A-Za-z]{4,}", terms)}
+        tokens.update(left + right for word in chinese for left, right in zip(word, word[1:]))
+        normalized_names = {candidate.casefold() for candidate in names}
+        named_leader = re.compile(
+            rf"(?:课题组负责人|团队负责人|负责人|PI|principal investigator)\s*[:：为]?\s*"
+            rf"{re.escape(name)}(?![A-Za-z\u3400-\u9fff])", re.I,
+        )
+
+        def named(label: str) -> bool:
+            for part in re.split(r"[-—–_|｜·]", label):
+                cleaned = re.sub(
+                    r"\s*(?:课题组|研究团队|团队|副教授|教授|副研究员|研究员|教师)$", "", part.strip(),
+                )
+                if util.norm_for_match(cleaned).casefold() in normalized_names:
+                    return True
+            return False
+
+        def candidate(page, url: str, title: str, via: str) -> ToolResult:
+            route["match_route"] = via
+            item = build_item(
+                title=title, url=url, publisher=unit, source_id=source_id,
+                source_family=f"web:{root}", doc_type=DocType.NEWS,
+                access_level=AccessLevel.METADATA, rank=1,
+                identifiers={"directory_url": page.url, "discovery_domain": root,
+                             "discovery_route": "official_faculty_directory",
+                             "candidate_scope": "named_group_lead", "campus_team_route": via},
+            )
+            return lookup.result([item])
+
+        source = ctx.config.sources.get(source_id) if ctx.config else None
+        directory = self.directory_for(source.supports, "Q01", unit, name) if source else ""
+        pending = [(directory, "directory")] if campus_root(directory, ctx.policy) == root else []
+        pending.extend((url, "campus_home") for url in (home, f"https://{root}/"))
+        visited, submitted = set(), set()
+        while pending and len(visited) < 7:
+            url, via = pending.pop(0)
+            key = util.url_key(url)
+            if key in visited:
+                continue
+            visited.add(key)
+            page = lookup.fetch(url)
+            if page is None or not lookup.confirms_campus(page, unit):
+                continue
+            visited.add(util.url_key(page.url))
+            if (named(page.title) or (_TEAM_TITLE.search(page.title)
+                    and any(named_leader.search(line) for line in page.text.splitlines()[:45]))):
+                return candidate(page, page.url, page.title or name, via)
+            exact_link = next(((target, label) for target, label in page.links
+                               if campus_root(target, ctx.policy) == root and named(label)), None)
+            if exact_link:
+                return candidate(page, exact_link[0], exact_link[1], via)
+            parser = _FacultyLinks(names)
+            parser.feed(page.html)
+            parser.close()
+            for href, label in parser.matches:
+                try:
+                    target = urldefrag(urljoin(page.url, href)).url
+                except ValueError:
+                    continue
+                if campus_root(target, ctx.policy) == root:
+                    return candidate(page, target, label, via)
+            links = [(target, label) for target, label in page.links
+                     if util.url_key(target) not in visited and _CAMPUS_NAVIGATION.search(label)]
+            links.sort(key=lambda pair: -sum(
+                token in pair[1].casefold() for token in tokens
+            ))
+            pending[:0] = [(target, "department_directory") for target, _ in links[:2]]
+            for action, parameter, label in page.search_fields:
+                if (campus_root(action, ctx.policy) != root or action in submitted
+                        or not _SITE_SEARCH_FIELD.search(f"{label} {parameter}")):
+                    continue
+                parts = urlsplit(action)
+                params = dict(parse_qsl(parts.query, keep_blank_values=True))
+                params[parameter] = name
+                submitted.add(action)
+                pending.insert(0, (parts._replace(query=urlencode(params)).geturl(), "site_search"))
+                break
+            if via == "campus_home":
+                pending = [(target, step) for target, step in pending if step != "campus_home"]
+        result = lookup.result()
+        result.retry_allowed = False
+        return result
+
     def _discover(self, request, ctx, source_id, unit, name, names):
         lookup = PortalLookup(self, request, ctx, source_id)
         card = request.card_id
         if card not in _CARDS:
             return lookup.result()
         hint = str((request.entity.get("attrs") or {}).get("profile_url") or "") if card == "Q01" else ""
+        team_recovery = card == "Q01" and request.filters.get("academic_team_recovery") is True
         verified_root = request.filters.get("verified_profile_recovery_host") if card == "Q01" else ""
         entries = [url for url in request.filters.get("verified_profile_campus_entries", ())
                    if verified_root and campus_root(url, ctx.policy) == verified_root]
@@ -282,7 +392,10 @@ class InstitutionDirectoryConnector(BaseConnector):
 
         def exact_name(label):
             for part in re.split(r"[-—–_|｜·]", label):
-                cleaned = re.sub(r"\s*(?:副教授|教授|副研究员|研究员|教师)$", "", part.strip())
+                cleaned = part.strip()
+                if team_recovery:
+                    cleaned = re.sub(r"\s*(?:课题组|研究团队|团队)$", "", cleaned)
+                cleaned = re.sub(r"\s*(?:副教授|教授|副研究员|研究员|教师)$", "", cleaned)
                 if util.norm_for_match(cleaned).casefold() in normalized_names:
                     return True
             return False
@@ -300,15 +413,25 @@ class InstitutionDirectoryConnector(BaseConnector):
                                     identifiers=identifiers, rank=len(items) + 1))
 
         queries = [] if entries else [(f'"{name}" "{unit}" {_CARDS[card]}', 2 if card == "Q01" else 3)]
-        if card == "Q01" and not entries:
+        if team_recovery:
+            queries = [(request.query, 2)]
+        elif card == "Q01" and not entries:
             queries.append((f'"{unit}" 师资队伍 教师名录', 2))
         faculty_origins = []
-        while len(visited) < (7 if card == "Q01" else 3) and len(items) < min(8, request.max_results):
+        visit_limit = 7 if card == "Q01" and not team_recovery else 3
+        while len(visited) < visit_limit and len(items) < min(8, request.max_results):
             if not pending:
                 if not queries or items:
                     break
                 query, limit = queries.pop(0)
-                hits = lookup.search(query)
+                domain = (verified_root or "") if team_recovery else ""
+                hits = lookup.search(query, domain=domain)
+                if team_recovery:
+                    hits = [hit for hit in hits if (
+                        campus_root(hit.url, ctx.policy) == verified_root if verified_root
+                        else institution_mentioned(unit, f"{hit.title} {hit.site} {hit.snippet}")
+                        and (exact_name(hit.title) or name in hit.title or name in hit.snippet)
+                    )]
                 for hit in hits:
                     if institution_mentioned(unit, f"{hit.title} {hit.site} {hit.snippet}"):
                         likely_campus.add(hit.url)
@@ -316,10 +439,20 @@ class InstitutionDirectoryConnector(BaseConnector):
                         origin = f"https://{urlsplit(hit.url).hostname}/"
                         faculty_origins.append(origin)
                         likely_campus.add(origin)
-                hits.sort(key=lambda hit: (hit.url not in likely_campus,
-                    not (card == "Q01" and (exact_name(hit.title) or (not queries and _FACULTY_MENU.search(hit.title))))))
+                if team_recovery:
+                    hits.sort(
+                        key=lambda hit: (not exact_name(hit.title), hit.url not in likely_campus),
+                    )
+                else:
+                    hits.sort(key=lambda hit: (
+                        hit.url not in likely_campus,
+                        not (card == "Q01" and (
+                            exact_name(hit.title)
+                            or (not queries and _FACULTY_MENU.search(hit.title))
+                        )),
+                    ))
                 candidates = [hit.url for hit in hits if hit.url not in visited][:limit]
-                if card == "Q01" and not queries:
+                if card == "Q01" and not queries and not team_recovery:
                     origins = [f"https://{urlsplit(url).hostname}/" for url in candidates if url in likely_campus]
                     fallback = util.distinct_ordered(url for url in (*origins, *faculty_origins)
                                                      if url not in visited and url not in candidates)[:1]
@@ -334,12 +467,19 @@ class InstitutionDirectoryConnector(BaseConnector):
             page = lookup.fetch(url)
             if page is None:
                 continue
-            if not lookup.confirms_campus(page, unit, check_home=url in likely_campus):
-                continue
             root = campus_root(page.url, ctx.policy)
+            check_home = url in likely_campus or (team_recovery and root == verified_root)
+            if not lookup.confirms_campus(page, unit, check_home=check_home):
+                continue
             if card == "Q01":
-                if exact_name(page.title) or (_PROFILE_TITLE.search(page.title)
-                        and any(exact_name(line) for line in page.text.splitlines()[:18])):
+                title_lines = page.text.splitlines()[:45]
+                has_profile = _PROFILE_TITLE.search(page.title) and any(
+                    exact_name(line) for line in title_lines[:18]
+                )
+                has_team_leader = team_recovery and _TEAM_TITLE.search(page.title) and any(
+                    named_role.search(line) for line in title_lines
+                )
+                if exact_name(page.title) or has_profile or has_team_leader:
                     add(page.url, page.title or name, page, "official_faculty_directory")
                 for target, label in page.links:
                     named_card = (entries and re.match(rf"^{re.escape(name)}\s+(?:现任|院士|教授|研究员)", label)
