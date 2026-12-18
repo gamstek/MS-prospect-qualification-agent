@@ -6,6 +6,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from ..domain import AccessLevel, DocType, DocumentVersion, Entity, Track
 from ..tools.academic_identity import author_name_keys, discovery_pinyin_name
 from .table_context import table_passages
 
@@ -111,6 +112,23 @@ _REREAD_SECTION_CUES = {
     **_PAPER_OPERATION_HEADING,
     "funding": re.compile(r"funding|acknowledg|致谢|资助", re.I),
 }
+_NEWS_PHYSICAL_SAMPLE = re.compile(r"样品|试样|试件|薄膜|粉末|陶瓷|合金|晶体|电极|涂层|材料")
+_NEWS_EXPERIMENT_ACTION = (
+    r"制备了|制得|制成|合成了|烧结了|沉积了|实测了?|表征了|测定了|测试了|测量了|"
+    r"(?:完成|开展|进行)了?[^，。；！？,;!?]{0,24}(?:制备|表征|测试|测量|实验|试验)"
+)
+_NEWS_NON_EXPERIMENT = re.compile(
+    r"导航|栏目|上一篇|下一篇|责任编辑|计划|拟开展|尚未|未进行|没有|不涉及|仿真|数值模拟"
+)
+_NEWS_CLAUSE_BREAK = re.compile(r"[，。；！？,;!?\r\n]")
+_NEWS_GROUP = r"课题组|研究团队|团队|实验室"
+_NEWS_TITLE = r"副教授|教授|研究员|博士"
+_NEWS_UNNAMED = r"该|本|其|有关|相关|联合|另一|其他|多个|各个|所属"
+_NEWS_ACTED = (
+    r"(?:已|实际|自主|独立|共同|成功|先后|分别|最终|首次)*"
+    r"(?:(?:采用|使用|利用|通过|对)[^，。；！？,;!?]{1,28}?)?"
+    rf"(?:{_NEWS_EXPERIMENT_ACTION})"
+)
 
 
 @dataclass(frozen=True)
@@ -209,6 +227,101 @@ def rank_passages(passages: list[Passage], text: str, question: str) -> list[Pas
         return -score, passage.start
 
     return sorted(passages, key=rank)
+
+
+def passage_body(span: Passage, text: str) -> tuple[str, int]:
+    """Return original prose and its offset, skipping an indexed heading."""
+    excerpt = text[span.start:span.end]
+    heading = _HEADING.match(excerpt)
+    offset = heading.end() if heading else 0
+    return excerpt[offset:], span.start + offset
+
+
+def strong_field_passages(
+    baseline: Sequence[Passage], text: str, question: str,
+) -> list[Passage]:
+    """Retain the best original direct excerpt for each requested rule field."""
+    protected = set()
+    for query, _, content in _EVIDENCE_FIELDS:
+        if query.search(question):
+            for span in baseline:
+                if (not _REFERENCE_SECTION.search(span.section)
+                        and content.search(text[span.start:span.end])):
+                    protected.add(span)
+                    break
+    return [span for span in baseline if span in protected]
+
+
+def academic_news_original(document: DocumentVersion, track: Track) -> bool:
+    """Limit prose handling to retained academic website text without table locators."""
+    ids = document.identifiers or {}
+    return (track is Track.ACADEMIC
+            and document.access_level in {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT}
+            and document.doc_type in {DocType.NEWS, DocType.OTHER}
+            and (bool(ids.get("html_body_scope"))
+                 or document.doc_type is DocType.NEWS and document.source_id in {"S29", "S33"})
+            and document.locator_kind != "page"
+            and not any(ids.get(key) for key in (
+                "pdf_page_ranges", "pdf_budget_pages", "procurement_excerpt_ranges", "project_rows",
+            )))
+
+
+def _news_actor_action(entity: Entity) -> re.Pattern[str] | None:
+    names = set((entity.canonical_name, entity.group_name or "", *entity.aliases))
+    names = sorted({name.strip() for name in names if len(name.strip()) >= 2},
+                   key=lambda name: (-len(name), name))
+    if not names:
+        return None
+    subject = "|".join(map(re.escape, names))
+    return re.compile(rf"(?:{subject})(?:{_NEWS_TITLE})?(?:的?(?:{_NEWS_GROUP}))?{_NEWS_ACTED}")
+
+
+def news_task_citation_issue(quote: str, entity: Entity, *, recovered_main: bool) -> str:
+    """Keep an adjacent team's operation from supporting an academic news task."""
+    actor_action = _news_actor_action(entity)
+    clauses = _NEWS_CLAUSE_BREAK.split(quote)
+    unit = entity.primary_unit.strip()
+    # An explicitly named team or titled person gives a local operator.
+    prefix = rf"(?:^|{re.escape(unit)})" if unit else "^"
+    named_operator = re.compile(
+        rf"{prefix}\s*(?!(?:{_NEWS_UNNAMED}))[\u3400-\u9fff]{{2,4}}?"
+        rf"(?:(?:{_NEWS_TITLE})(?:的?(?:{_NEWS_GROUP}))?|(?:{_NEWS_GROUP})){_NEWS_ACTED}"
+    )
+    for clause in clauses:
+        if named_operator.search(clause) and not (actor_action and actor_action.search(clause)):
+            return "subject_mismatch"
+    if recovered_main and not (actor_action and any(actor_action.search(c) for c in clauses)):
+        return "subject_unconfirmed"
+    return ""
+
+
+def select_academic_news_passages(
+    ranked: list[Passage], text: str, question: str, limit: int, *,
+    entity: Entity, required_prefix: int,
+) -> list[Passage]:
+    """Prioritize explicitly attributed experiment prose within the baseline passage count."""
+    unit = entity.primary_unit.strip()
+    action = _news_actor_action(entity)
+    baseline = select_passages(ranked, text, question, limit, required_prefix=required_prefix)
+    if action is None or not unit or not baseline:
+        return baseline
+
+    def has_attributed_experiment(span: Passage) -> bool:
+        for line in text[span.start:span.end].splitlines():
+            if unit not in line:
+                continue
+            for clause in _NEWS_CLAUSE_BREAK.split(line):
+                if (_NEWS_PHYSICAL_SAMPLE.search(clause) and action.search(clause)
+                        and not _NEWS_NON_EXPERIMENT.search(clause)):
+                    return True
+        return False
+
+    promoted = sorted(ranked, key=lambda span: not has_attributed_experiment(span))
+    if promoted == ranked:
+        return baseline
+    return select_passages(
+        promoted, text, question, limit, required_prefix=required_prefix,
+    )[:len(baseline)]
 
 
 def select_passages(ranked: list[Passage], text: str, question: str, limit: int, *,

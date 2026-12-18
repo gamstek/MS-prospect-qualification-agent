@@ -42,6 +42,9 @@ if ([string]::IsNullOrWhiteSpace($Paper)) {
 
 if (-not $Python) {
     $projectPython = Join-Path $PSScriptRoot '.venv\Scripts\python.exe'
+    if (-not (Test-Path -LiteralPath $projectPython -PathType Leaf)) {
+        $projectPython = Join-Path $PSScriptRoot '.tools\chainlit-venv\Scripts\python.exe'
+    }
     if (Test-Path -LiteralPath $projectPython -PathType Leaf) {
         $Python = $projectPython
     } else {

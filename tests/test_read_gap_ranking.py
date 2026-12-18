@@ -86,7 +86,8 @@ class GapReadTests(AcceptanceBase):
             with self.subTest(card=card):
                 prefix = "白石大学林秋实" if track == Track.ACADEMIC else "砾星东基地"
                 items = (_item(card + "-1", prefix + decoy), _item(card + "-2", prefix + target))
-                self.assertEqual(self._select(card, track, items, None), items[0].url)
+                self.assertEqual(self._select(card, track, items, "baseline"), items[0].url)
+                self.assertEqual(self._select(card, track, items, None), items[1].url)
                 self.assertEqual(self._select(card, track, items, "rules"), items[1].url)
 
     def test_dedicated_and_uninformative_reads_keep_order(self) -> None:

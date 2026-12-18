@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+import logging
+import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .. import util
 from ..config import Policy, Thresholds
 from ..domain import Entity, ObservationItem, Opportunity, QueryTask, Track
 from ..tools.connectors.academic_portal import campus_root, publisher_matches
 from ..tools.connectors.procurement import labelled_lot_refs
+from .cross_encoder import MAX_PAIRS, local_cross_encoder, reranker_enabled
+from .hybrid_retrieval import HybridScore, score_hybrid
+from .local_embedding import local_embedding
+
+_LOG = logging.getLogger(__name__)
 
 # Reuse the existing questions. Each group describes what to look for before
 # reading and carries no meaning for evidence acceptance.
@@ -279,11 +286,16 @@ def _gap_signal(item: ObservationItem, task: QueryTask, excerpt: str, lifecycle:
 
 
 def _reference_signal(
-    item: ObservationItem, task: QueryTask, opportunity: Opportunity, excerpt: str
+    item: ObservationItem,
+    task: QueryTask,
+    opportunity: Opportunity,
+    excerpt: str,
+    *,
+    strict_scope: bool = False,
 ) -> tuple[str, bool]:
     """Return a project match label and whether the requested lot is resolved."""
     ids = item.identifiers
-    focused = task.card_id in _FIELDS
+    focused = strict_scope or task.card_id in _FIELDS
     filters = (task.params.get("filters") or {}) if focused else {}
     project_ref = opportunity.project_ref or filters.get("project_ref")
     lot_ref = opportunity.lot_ref or filters.get("lot_ref")
@@ -324,9 +336,14 @@ class ReadPreference:
     lifecycle_update: bool
     date_status: str
     gap_signal: str = ""
+    hybrid: HybridScore | None = None
+    hybrid_boost: float = 0.0
+    hybrid_skip_reason: str = ""
+    reranker_status: str = ""
+    reranker_logit: float | None = None
 
     def audit(self) -> dict[str, str | bool | float]:
-        return {
+        audit: dict[str, str | bool | float] = {
             "card_id": self.card_id,
             "scope": self.scope,
             "question_match": self.question_match,
@@ -336,6 +353,29 @@ class ReadPreference:
             "priority_adjustment": self.adjustment,
             **({"gap_signal": self.gap_signal} if self.gap_signal else {}),
         }
+        if self.hybrid_skip_reason:
+            audit["hybrid_skip_reason"] = self.hybrid_skip_reason
+        if self.reranker_status:
+            audit["reranker_status"] = self.reranker_status
+        if self.reranker_logit is not None:
+            audit["reranker_logit"] = round(self.reranker_logit, 6)
+        if score := self.hybrid:
+            audit.update(
+                bm25_score=score.bm25,
+                text_cosine=round(score.text_cosine, 8),
+                concept_cosine=round(score.concept_cosine, 8),
+                matched_concepts=",".join(score.matched_concepts),
+                vector_similarity=score.vector_similarity,
+                bm25_rank=score.bm25_rank or 0,
+                vector_rank=score.vector_rank or 0,
+                rrf_score=round(score.rrf_score, 8),
+                embedding_status=score.embedding_status,
+                hybrid_boost=self.hybrid_boost,
+                combined_adjustment=round(self.adjustment - self.hybrid_boost, 2),
+            )
+            if score.embedding_cosine is not None:
+                audit["embedding_cosine"] = round(score.embedding_cosine, 8)
+        return audit
 
 
 def read_preference(
@@ -451,6 +491,45 @@ def read_preference(
 ReadCandidate = tuple[float, bool, int, ObservationItem, str]
 
 
+def _hybrid_guard(
+    candidate: ReadCandidate,
+    preference: ReadPreference,
+    task: QueryTask,
+    entity: Entity,
+    opportunity: Opportunity,
+) -> str:
+    _, outside_window, _, item, _ = candidate
+    if outside_window or preference.date_status in {"after_cutoff", "expired", "outside_window"}:
+        return "time_window"
+    if (
+        item.identifiers.get("read_access") == "domain_restricted"
+        or preference.gap_signal in {"restricted", "indirect"}
+    ):
+        return "restricted_or_indirect"
+    excerpt = f"{item.title} {item.snippet}"
+    if not (item.snippet or "").strip() and item.title.strip().casefold() in {
+        "", "通知", "公告", "公示", "新闻", "动态", "详情",
+        "notice", "announcement", "news", "details",
+    }:
+        return "uninformative"
+    if opportunity.track is Track.ACADEMIC:
+        author = _names(item.identifiers.get("matched_author_name"))
+        if author and not author & _names(entity.canonical_name, *entity.aliases):
+            return "other_author"
+    if (
+        preference.scope == "other_unit"
+        or task.card_id not in _FIELDS
+        and _scope_signal(opportunity, entity, item, excerpt, focused=True) == "other_unit"
+    ):
+        return "other_unit"
+    reference, lot_resolved = _reference_signal(
+        item, task, opportunity, excerpt, strict_scope=True
+    )
+    if reference == "other_project_or_lot" or not lot_resolved:
+        return "project_or_lot"
+    return ""
+
+
 def faculty_profile_rank(
     item: ObservationItem,
     entity: Entity,
@@ -477,6 +556,87 @@ def faculty_profile_rank(
     )
 
 
+def _rerank_shortlist(
+    ordered: list[ReadCandidate],
+    ranked: list[int],
+    slots: dict[int, ReadPreference],
+    questions: Mapping[int, QueryTask],
+    opportunity: Opportunity,
+) -> None:
+    """Resort shortlisted positions within equal-rule groups of the same search task."""
+    pools: dict[int, list[int]] = {}
+    for offset, position in enumerate(ranked):
+        _, _, index, item, _ = ordered[position]
+        task = questions[index]
+        pref = slots[position]
+        if (
+            pref.hybrid is None
+            or pref.lifecycle_update
+            or task.opportunity_id != opportunity.opportunity_id
+            or task.run_id != opportunity.run_id
+            or item.identifiers.get("discovery_route") == "official_faculty_directory"
+        ):
+            continue
+        if len(pool := pools.setdefault(index, [])) < MAX_PAIRS:
+            pool.append(offset)
+
+    for index, pool in pools.items():
+        groups: dict[tuple[float, float, str, str, str, str, str, str], list[int]] = {}
+        for offset in pool:
+            position = ranked[offset]
+            preference = slots[position]
+            key = (
+                ordered[position][0],
+                preference.adjustment,
+                ordered[position][4],
+                preference.scope,
+                preference.reference_match,
+                preference.date_status,
+                preference.question_match,
+                preference.gap_signal,
+            )
+            groups.setdefault(key, []).append(offset)
+        peer_groups = [group for group in groups.values() if len(group) >= 2]
+        offsets = [offset for group in peer_groups for offset in group]
+        if not offsets:
+            continue
+        positions = [ranked[offset] for offset in offsets]
+        scorer = local_cross_encoder()
+        status = "unavailable"
+        if scorer is not None:
+            items = [ordered[position][3] for position in positions]
+            try:
+                values = [
+                    float(value)
+                    for value in scorer(
+                        questions[index].target_gap,
+                        [f"{item.title} {item.snippet}" for item in items],
+                    )
+                ]
+                if len(values) != len(positions) or not all(map(math.isfinite, values)):
+                    raise ValueError("invalid reranker scores")
+            except Exception as exc:  # noqa: BLE001 - optional backend failure preserves order.
+                _LOG.warning(
+                    "Read reranker failed (%s), retaining hybrid order", type(exc).__name__
+                )
+                status = "fallback_hybrid"
+            else:
+                scores = dict(zip(positions, values, strict=True))
+                for group in peer_groups:
+                    peers = sorted(
+                        (ranked[offset] for offset in group), key=scores.__getitem__, reverse=True
+                    )
+                    for offset, position in zip(group, peers, strict=True):
+                        ranked[offset] = position
+                for position, score in scores.items():
+                    slots[position] = replace(
+                        slots[position], reranker_status="scored", reranker_logit=score
+                    )
+                continue
+        for position in positions:
+            slots[position] = replace(slots[position], reranker_status=status)
+
+
 def reorder_read_candidates(
     ordered: list[ReadCandidate],
     questions: Mapping[int, QueryTask],
@@ -485,10 +645,12 @@ def reorder_read_candidates(
     opportunity: Opportunity,
     cutoff: str,
     thresholds: Thresholds = _DEFAULT_WINDOWS,
+    use_local_embedding: bool = False,
 ) -> tuple[list[ReadCandidate], dict[tuple[int, str, str], ReadPreference]]:
     """Reorder ordinary slots and keep the dedicated entries in their legacy slots."""
-    preferences = {}
-    slots = []
+    preferences: dict[tuple[int, str, str], ReadPreference] = {}
+    slots: dict[int, ReadPreference] = {}
+    pools: dict[int, list[int]] = {}
     for position, (priority, _, index, item, expected_type) in enumerate(ordered):
         task = questions.get(index)
         if (
@@ -507,19 +669,52 @@ def reorder_read_candidates(
             cutoff=cutoff,
             thresholds=thresholds,
         )
+        reason = _hybrid_guard(ordered[position], preference, task, entity, opportunity)
+        slots[position] = replace(preference, hybrid_skip_reason=reason) if reason else preference
+        if not reason:
+            pools.setdefault(index, []).append(position)
+
+    for index, positions in pools.items():
+        query = questions[index].target_gap
+        if len(positions) < 2 or not query.strip():
+            continue
+        items = [ordered[position][3] for position in positions]
+        texts = [f"{item.title} {item.snippet}" for item in items]
+        embed = local_embedding() if use_local_embedding else None
+        scores = score_hybrid(query, texts, embed=embed) if embed else score_hybrid(query, texts)
+        discriminates = len({score.rrf_score for score in scores}) > 1
+        for position, score in zip(positions, scores, strict=True):
+            preference = slots[position]
+            # Strong relevance may break a close rule decision. Unresolved scope gets
+            # a smaller boost, and the fusion never supplies an identity or reference.
+            cap = (
+                0.75
+                if preference.scope in {"named_target", "execution_unit", "author_and_unit"}
+                else 0.25
+            )
+            boost = round(cap * score.rrf_score, 2) if discriminates else 0.0
+            slots[position] = replace(preference, hybrid=score, hybrid_boost=boost)
+
+    ranked = list(slots)
+    if any(pref.adjustment or pref.hybrid_boost for pref in slots.values()):
+        ranked.sort(
+            key=lambda position: (
+                round(
+                    ordered[position][0]
+                    + slots[position].adjustment
+                    - slots[position].hybrid_boost,
+                    2,
+                ),
+                ordered[position][1],
+                ordered[position][0],
+            ),
+        )
+    if reranker_enabled():
+        _rerank_shortlist(ordered, ranked, slots, questions, opportunity)
+    for position, preference in slots.items():
+        _, _, index, item, _ = ordered[position]
         preferences[index, item.source_id, item.url] = preference
-        slots.append((position, preference.adjustment))
-    if not any(adjustment for _, adjustment in slots):
-        return ordered.copy(), preferences
-    ranked = sorted(
-        slots,
-        key=lambda slot: (
-            round(ordered[slot[0]][0] + slot[1], 2),
-            ordered[slot[0]][1],
-            ordered[slot[0]][0],
-        ),
-    )
     result = ordered.copy()
-    for (target, _), (position, _) in zip(slots, ranked):
+    for target, position in zip(slots, ranked, strict=True):
         result[target] = ordered[position]
     return result, preferences

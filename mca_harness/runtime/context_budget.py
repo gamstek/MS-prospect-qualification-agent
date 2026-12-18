@@ -14,19 +14,42 @@ single place that decides *what* is sent to a model and how it is trimmed:
 from __future__ import annotations
 
 import json
+import os
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..academic_papers import PAPER_NEED_LEAD, paper_identity
-from ..domain import AccessLevel, Claim, ClaimStatus, DocType, DocumentVersion, ObservationItem, ToolObservation
+from ..config import Card, Config
+from ..domain import (
+    AccessLevel,
+    Claim,
+    ClaimStatus,
+    DocType,
+    DocumentVersion,
+    ToolObservation,
+    Track,
+)
 from ..runtime.context import PlanningContext, ReadingContext
 from .affiliation_conflict import AFFILIATION_SCOPE, academic_affiliation_candidates
+from .passage_ranking import rerank_passages
 from .reading_passages import (
-    Passage, document_passages, rank_passages, select_paper_passages, select_passages,
+    Passage,
+    academic_news_original,
+    document_passages,
+    rank_passages,
+    select_academic_news_passages,
+    select_paper_passages,
+    select_passages,
+    strong_field_passages,
 )
+from .research_profile import build_research_profile, search_vocabulary
 
 TRUNCATION_MARKER = "\n…[上下文已裁剪]"
+_PASSAGE_EMBEDDING_DOCUMENT_LIMIT = 3
+_ORDINARY_PROSE_TYPES = {
+    DocType.NEWS, DocType.OTHER, DocType.FACILITY_NOTICE, DocType.PRODUCT_MANUAL,
+}
 
 
 def estimate_tokens(text: str) -> int:
@@ -247,7 +270,31 @@ def _trim_payload(payload: dict, budget: ContextBudget) -> tuple[dict, dict]:
     return payload, omitted
 
 
-def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = None) -> dict:
+def _search_proposal_fields(ctx: PlanningContext, card: Card) -> dict[str, Any]:
+    """Describe how an already selected card may be proposed to the host."""
+    sources = list(card.source_ids or ())
+    if card.card_id in ctx.coverage_revisit_cards:
+        return {
+            "sources": sources,
+            "coverage_revisit": True,
+            "search_mode": "coverage_revisit",
+            "proposal_params": ["query", "sources", "revisit_basis"],
+        }
+    if card.card_id in ctx.coverage_due_cards:
+        protected = (
+            card.card_id == "Q02" and ctx.round_index == 0 and ctx.entity.track is Track.ACADEMIC
+        )
+        return {
+            "declared_sources": sources,
+            "search_mode": "protected_author_search" if protected else "rewrite_query",
+            "proposal_params": [] if protected else ["query"],
+        }
+    return {"sources": sources}
+
+
+def pack_planning_context(
+    ctx: PlanningContext, budget: ContextBudget | None = None, *, config: Config | None = None,
+) -> dict:
     """Build the bounded planning payload sent to a model-backed planner."""
     budget = budget or ContextBudget()
     entity = ctx.entity
@@ -306,11 +353,10 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
                 "card_id": card.card_id,
                 "task": card.task,
                 "tool": (card.tool if isinstance(getattr(card, "tool", None), str) else ""),
-                "sources": list(card.source_ids or ()),
                 "target_gap": card.target_gap,
                 "expected_facts": list(card.expected_facts or ())[:4],
-                **({"coverage_revisit": True}
-                   if card.card_id in ctx.coverage_revisit_cards else {}),
+                "query_terms": list(search_vocabulary(card))[:8],
+                **_search_proposal_fields(ctx, card),
             }
             for card in ctx.available_cards
         ],
@@ -354,17 +400,28 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
         "current_dimension_anchors": dict(ctx.current_dimension_anchors),
         "instructions": (
             "只输出结构化动作 JSON；不得编造事实或引用不存在的证据；"
-            "工具错误/空结果应换来源、换卡，或按 card_state 的重试口径重试一次，而不是停止整批；"
+            "工具错误或空结果时可换卡、读原件，或按已查卡的 card_state 使用允许的重试和来源；"
             "当前事实与采购窗口以 known_facts、evidence_state 和 opportunity 为准；"
             "已接纳的背景与仍待核的材料分别判断。"
             "无进展时 finish 并说明停止原因。"
         ),
     }
+    profile = build_research_profile(ctx, config)
+    if profile.inputs or profile.hypotheses or profile.anchors:
+        payload["research_profile"] = profile.to_payload()
+    if ctx.coverage_due_cards:
+        payload["instructions"] += (
+            "宿主按原计划发出必查卡。protected_author_search 的 Q02 由宿主完成作者首查，"
+            "请把规划名额留给其他卡。若材料、适用锚点或卡内文种能提供更明确的查询，"
+            "优先用本轮已有的动作名额为一张 rewrite_query 卡提出改词。"
+            "该提案用于原定首查，params 内只填 query，并省略动作的 tool。"
+            "declared_sources 只供了解卡片声明，宿主选择路线。缺少合适线索则沿用宿主模板。"
+        )
     if ctx.coverage_revisit_cards:
         payload["instructions"] += (
-            "宿主将照常发出本轮必查卡。若 coverage_revisit 标记的旧卡有实质补证价值，"
-            "最多提议一次 search。params 填单一声明来源 sources 和 query，"
-            "另填 revisit_basis，其含引用原文或候选题名的 anchor，及已核 claim_id"
+            "仅对 search_mode=coverage_revisit 的旧卡，在有实质补证价值时最多提议一次 search。"
+            "这类动作的 params 需要 query、只含一个声明来源的 sources，以及 revisit_basis。"
+            "revisit_basis 中填原文或候选题名的 anchor，及已核 claim_id"
             "或同卡候选的 observation_id、item_id。query 须含该锚点。"
             "比较上次查询，只有增加新原文锚点或确实换入口才值得提议。"
         )
@@ -432,6 +489,32 @@ def pack_planning_context(ctx: PlanningContext, budget: ContextBudget | None = N
             article_leads.pop()
         if not article_leads:
             payload.pop("article_leads")
+    if profile.gap_search:
+        visible = {row["card_id"] for row in payload["available_cards"]}
+        targets = []
+        payload["gap_search"] = {"prefer_missing": profile.prefer_missing, "targets": targets}
+        if profile.direction_basis:
+            claim_id, document_id = profile.direction_basis
+            payload["gap_search"]["direction_basis"] = {
+                "claim_id": claim_id, "document_id": document_id,
+            }
+        if opportunity.project_ref:
+            payload["gap_search"]["required_project_term"] = opportunity.project_ref
+        for target in profile.gap_search:
+            routes = [{"card_id": card_id, "sources": list(sources)}
+                      for card_id, sources in target.routes if card_id in visible]
+            if not routes:
+                continue
+            row = {"dimension": target.dimension.value, "goal": target.goal,
+                   "terms": list(target.terms), "routes": routes}
+            if target.basis:
+                row["original_basis"] = dict(zip(("claim_id", "document_id"), target.basis))
+            targets.append(row)
+            if len(json.dumps(payload, ensure_ascii=False)) > budget.max_chars:
+                targets.pop()
+                break
+        if not targets:
+            payload.pop("gap_search")
     payload["context_meta"] = {
         "budget": budget.to_dict(),
         "estimated_tokens": estimate_tokens(__import__("json").dumps(payload, ensure_ascii=False)),
@@ -546,6 +629,8 @@ def pack_reading_context(
     documents: list[dict] = []
     directory: dict[str, list[Passage]] = {}
     passage_priorities: dict[str, int] = {}
+    passage_embedding_attempts = 0
+    passage_ranking_enabled = os.getenv("MCA_PASSAGE_RANKING", "hybrid").strip().lower() == "hybrid"
     for document in selected:
         text = ctx.text_for(document.document_id)
         identifiers = document.identifiers or {}
@@ -604,9 +689,39 @@ def pack_reading_context(
                     )
                     passage_priorities.update((span.passage_id, rank)
                                               for rank, span in enumerate(picked))
+                elif (diversity_question and not preferred_passages and ctx.review_card is None
+                      and academic_news_original(document, ctx.opportunity.track)):
+                    picked = select_academic_news_passages(
+                        eligible, text, diversity_question, document_chars,
+                        entity=ctx.entity, required_prefix=required_prefix,
+                    )
+                    passage_priorities.update((span.passage_id, rank)
+                                              for rank, span in enumerate(picked))
                 else:
                     picked = select_passages(eligible, text, diversity_question,
                                              document_chars, required_prefix=required_prefix)
+                    if (
+                        passage_ranking_enabled and diversity_question
+                        and not (requested or preferred_passages or ctx.review_card)
+                        and required_prefix == 1 and document.doc_type in _ORDINARY_PROSE_TYPES
+                        and document.locator_kind not in {"page", "table_row"}
+                        and not (ranges or budget_pages or procurement_ranges
+                                 or identifiers.get("project_rows"))
+                        and passage_embedding_attempts < _PASSAGE_EMBEDDING_DOCUMENT_LIMIT
+                    ):
+                        passage_embedding_attempts += 1
+                        protected = strong_field_passages(picked, text, diversity_question)
+                        reranked = rerank_passages(
+                            eligible, text, diversity_question, document_chars,
+                            document_id=document.document_id, protected=protected,
+                        )
+                        if reranked is not eligible:
+                            picked = select_passages(
+                                reranked, text, diversity_question, document_chars,
+                                required_prefix=len({eligible[0], *protected}),
+                            )
+                            passage_priorities.update((span.passage_id, rank)
+                                                      for rank, span in enumerate(picked))
                     if getattr(ctx, "review_card", None) is not None:
                         passage_priorities.update((span.passage_id, rank)
                                                   for rank, span in enumerate(picked))
@@ -727,8 +842,28 @@ def pack_reading_context(
             "如需补读这些年报，在 missing_fields 写明对应 document_id、待核字段和理由。"
         )
 
-    limit = budget.max_chars - min(400, budget.max_chars // 10) if focused_reading else budget.max_chars
-    while len(json.dumps(payload, ensure_ascii=False)) > limit and documents:
+    reading_reserve = min(400, budget.max_chars // 10) if focused_reading else 0
+    limit = budget.max_chars - reading_reserve
+
+    def context_meta(serialized: str) -> dict[str, Any]:
+        return {
+            "budget": budget.to_dict(),
+            "estimated_tokens": estimate_tokens(serialized),
+            "documents_included": len(documents),
+            "documents_seen": len(selected),
+            "truncated_documents": [
+                doc["document_id"] for doc in documents if doc["text_truncated"]
+            ],
+        }
+
+    def within_budget() -> bool:
+        serialized = json.dumps(payload, ensure_ascii=False)
+        if len(serialized) > limit:
+            return False
+        meta = json.dumps({"context_meta": context_meta(serialized)}, ensure_ascii=False)
+        return len(serialized) + len(meta) <= budget.max_chars
+
+    while not within_budget() and documents:
         # shrink text tails deterministically before dropping documents
         changed = False
         if focused_reading and payload["items"]:
@@ -739,7 +874,7 @@ def pack_reading_context(
                 document["text"] = document["text"][: max(200, len(document["text"]) // 2)] + TRUNCATION_MARKER
                 document["text_truncated"] = True
                 changed = True
-                if len(json.dumps(payload, ensure_ascii=False)) <= limit:
+                if within_budget():
                     break
         if not changed:
             if focused_reading:
@@ -768,20 +903,14 @@ def pack_reading_context(
                 if span.end <= len(prefix) or span.passage_id in inspected:
                     continue
                 unread.append(span.reference(document_id))
-                if len(json.dumps(payload, ensure_ascii=False)) > limit:
+                if not within_budget():
                     unread.pop()
                     break
                 if len(unread) >= 16:
                     break
             if len(unread) >= 16:
                 break
-    payload["context_meta"] = {
-        "budget": budget.to_dict(),
-        "estimated_tokens": estimate_tokens(json.dumps(payload, ensure_ascii=False)),
-        "documents_included": len(documents),
-        "documents_seen": len(selected),
-        "truncated_documents": [d["document_id"] for d in documents if d["text_truncated"]],
-    }
+    payload["context_meta"] = context_meta(json.dumps(payload, ensure_ascii=False))
     return payload
 
 
