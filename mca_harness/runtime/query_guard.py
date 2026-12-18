@@ -21,8 +21,11 @@ import re
 _EMPTY_QUOTED = re.compile(r"[“\"'‘「『]\s*[”\"'’」』]")
 _EMPTY_BRACKETS = re.compile(r"(?:（\s*）|\(\s*\)|【\s*】|\[\s*\]|《\s*》|〔\s*〕)")
 _UNFILLED_SLOT = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
+_FULLWIDTH_SLASH = re.compile(r"／+")
 _RUNS_OF_SPACE = re.compile(r"[ \t\u3000]{2,}")
 _WORD = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+_TOKEN_SPLIT = re.compile(r'“[^”]+”|"[^"]+"|\S+')
+_OUTER_QUOTES = "\"'“”‘’「」『』"
 
 #: 查询长度上限：过长的布尔式在中英文搜索引擎上召回极低。
 MAX_QUERY_CHARS = 240
@@ -36,15 +39,39 @@ def _squash(text: str) -> str:
     return _RUNS_OF_SPACE.sub(" ", str(text or "")).strip()
 
 
-def sanitize_search_query(
-    query: str,
-    *,
-    names: tuple[str, ...] | list[str] = (),
-    unit: str = "",
-) -> tuple[str, tuple[str, ...]]:
-    """Return ``(query, tags)``; an empty query means the action must not run.
+def _dedupe_tokens(text: str) -> tuple[str, bool]:
+    """Remove duplicate tokens (including quoted vs unquoted duplicates), preserving order."""
+    tokens = _TOKEN_SPLIT.findall(text)
+    if len(tokens) <= 1:
+        return text, False
+    kept: list[str] = []
+    seen_index: dict[str, int] = {}
+    changed = False
+    for token in tokens:
+        core = token.strip(_OUTER_QUOTES).strip()
+        key = core.casefold()
+        if not key:
+            changed = True
+            continue
+        if key in seen_index:
+            changed = True
+            prev_idx = seen_index[key]
+            # Prefer keeping the quoted form when a bare and quoted duplicate collide.
+            if (token != core) and (kept[prev_idx] == kept[prev_idx].strip(_OUTER_QUOTES)):
+                kept[prev_idx] = token
+            continue
+        seen_index[key] = len(kept)
+        kept.append(token)
+    if not changed:
+        return text, False
+    return " ".join(kept), True
 
-    ``tags`` is a short, stable audit trail of what was rewritten.
+
+def clean_rendered_query(query: str) -> tuple[str, tuple[str, ...]]:
+    """Clean rendered template artifacts without mutating subject/unit anchors.
+
+    Removes empty quotes/brackets/unfilled slots, replaces full-width slashes
+    ``／`` with spaces, and deduplicates repeated query terms.
     """
     tags: list[str] = []
     cleaned = str(query or "").strip()
@@ -55,6 +82,7 @@ def sanitize_search_query(
         (_EMPTY_QUOTED, "empty_slot_removed"),
         (_EMPTY_BRACKETS, "empty_bracket_removed"),
         (_UNFILLED_SLOT, "unfilled_slot_removed"),
+        (_FULLWIDTH_SLASH, "fullwidth_slash_removed"),
     ):
         replaced = pattern.sub(" ", cleaned)
         if replaced != cleaned:
@@ -63,6 +91,30 @@ def sanitize_search_query(
     cleaned = _squash(cleaned)
     if not cleaned:
         return "", (*tags, "empty")
+
+    deduped, removed = _dedupe_tokens(cleaned)
+    if removed:
+        tags.append("duplicate_term_removed")
+        cleaned = _squash(deduped)
+    if not cleaned:
+        return "", (*tags, "empty")
+    return cleaned, tuple(tags)
+
+
+def sanitize_search_query(
+    query: str,
+    *,
+    names: tuple[str, ...] | list[str] = (),
+    unit: str = "",
+) -> tuple[str, tuple[str, ...]]:
+    """Return ``(query, tags)``; an empty query means the action must not run.
+
+    ``tags`` is a short, stable audit trail of what was rewritten.
+    """
+    cleaned, base_tags = clean_rendered_query(query)
+    tags = list(base_tags)
+    if not cleaned:
+        return "", tuple(tags)
 
     subject_names = [str(name).strip() for name in names if str(name or "").strip()]
     folded = cleaned.casefold()
@@ -89,4 +141,4 @@ def sanitize_search_query(
     return cleaned, tuple(tags)
 
 
-__all__ = ["MAX_QUERY_CHARS", "has_cjk", "sanitize_search_query"]
+__all__ = ["MAX_QUERY_CHARS", "clean_rendered_query", "has_cjk", "sanitize_search_query"]

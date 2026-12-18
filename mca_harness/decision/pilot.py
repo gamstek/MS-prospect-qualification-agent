@@ -10,7 +10,7 @@ from ..academic_papers import COOPERATIVE_PAPER_TASK_REASON
 from ..domain import Claim, ClaimStatus, Dimension, Opportunity, OpportunityScore, PilotPlan, Support, Track, WindowStatus
 
 
-#: V2 §6 interface four layers: (display label, judgment key).
+#: 业务设计 §6 interface four layers: (display label, judgment key).
 INTERFACE_LAYERS: tuple[tuple[str, str], ...] = (
     ("第一层 结果读取", "INT-L1-RESULT"),
     ("第二层 状态查询", "INT-L2-STATUS"),

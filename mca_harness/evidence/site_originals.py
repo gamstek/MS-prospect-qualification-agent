@@ -36,11 +36,16 @@ def _official_site_record(document, entity, opportunity, config) -> bool:
     source = config.sources.get("S36")
     host = util.domain_of(document.url)
     path = urlsplit(document.url).path
-    return bool(source and any(
-        row.get("name") == entity.canonical_name and row.get("article_path")
-        and host == util.domain_of(row.get("search_url") or "") and re.fullmatch(row["article_path"], path)
-        for row in (source.supports.get("companies") or ())
-    ))
+    companies = tuple((source.supports.get("companies") or ()) if source else ())
+    if companies:
+        return any(
+            row.get("name") == entity.canonical_name and row.get("article_path")
+            and host == util.domain_of(row.get("search_url") or "") and re.fullmatch(row["article_path"], path)
+            for row in companies
+        )
+    identifiers = document.identifiers if isinstance(document.identifiers, dict) else {}
+    official_domain = util.domain_of(str(identifiers.get("official_site_domain") or ""))
+    return bool(identifiers.get("official_company_site") and official_domain and host == official_domain)
 
 
 def _trial_record(trial: str, system: str) -> bool:

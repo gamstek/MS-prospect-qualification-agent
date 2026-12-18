@@ -1812,9 +1812,13 @@ class ToolRegistry:
             "sample": str(params.get("sample") or ""),
         }
         try:
-            return " ".join(template.format_map(_SafeFormat(values)).split())
+            rendered = " ".join(template.format_map(_SafeFormat(values)).split())
         except Exception:
-            return template
+            rendered = template
+        from ..runtime.query_guard import clean_rendered_query
+
+        cleaned, _ = clean_rendered_query(rendered)
+        return cleaned or rendered
 
     @staticmethod
     def _max_results(task: QueryTask, card, params: Mapping[str, Any]) -> int:

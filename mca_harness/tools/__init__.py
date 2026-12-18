@@ -247,7 +247,7 @@ def build_registry(config, policy, store, *, offline_only: bool = False,
     if grouped.get("company_site_directory"):
         connectors["company_site_directory"] = CompanySiteConnector(
             sources={sid: config.sources[sid] for sid in grouped["company_site_directory"]},
-            transport=live_transport)
+            transport=live_transport, provider=web_provider)
     if grouped.get("regional_projects"):
         from .connectors.regional_projects import RegionalProjectsConnector
 

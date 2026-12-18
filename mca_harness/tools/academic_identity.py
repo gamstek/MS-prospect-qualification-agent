@@ -57,8 +57,8 @@ def _icu_transliteration():
     return None
 
 
-def discovery_pinyin_name(canonical_name: str) -> str | None:
-    """Derive one surname-aware query spelling. The result is only a retrieval hint."""
+def _icu_pinyin_syllables(canonical_name: str) -> tuple[str, ...] | None:
+    """Transliterate a Han personal name into ASCII pinyin syllables via host ICU."""
     name = util.norm_text(canonical_name)
     if not _HAN_NAME.fullmatch(name):
         return None
@@ -89,10 +89,63 @@ def discovery_pinyin_name(canonical_name: str) -> str | None:
         close_rule(transliterator)
     if len(syllables) != len(name) or not all(re.fullmatch(r"[A-Za-z]+", word) for word in syllables):
         return None
+    return tuple(syllables)
+
+
+def discovery_pinyin_variants(canonical_name: str) -> tuple[str, ...]:
+    """Derive general surname-aware romanized query variants for a Han name.
+
+    Produces common scholarly byline formats without any per-person hardcoding:
+    joined given name (``Given Surname``), hyphenated multi-syllable given name
+    (``G1-G2 Surname``), and space-separated given name (``G1 G2 Surname``).
+    """
+    name = util.norm_text(canonical_name)
+    syllables = _icu_pinyin_syllables(name)
+    if not syllables:
+        return ()
     surname_size = 2 if len(name) > 2 and name[:2] in _COMPOUND_SURNAMES else 1
-    given = "".join(syllables[surname_size:]).capitalize()
-    surname = "".join(syllables[:surname_size]).capitalize()
-    return f"{given} {surname}"
+    surname_parts = syllables[:surname_size]
+    given_parts = syllables[surname_size:]
+    surname = "".join(surname_parts).capitalize()
+    given_joined = "".join(given_parts).capitalize()
+    variants = [f"{given_joined} {surname}"]
+    if len(given_parts) >= 2:
+        given_hyphen = "-".join(part.capitalize() for part in given_parts)
+        given_spaced = " ".join(part.capitalize() for part in given_parts)
+        variants.append(f"{given_hyphen} {surname}")
+        variants.append(f"{given_spaced} {surname}")
+    return tuple(util.distinct_ordered(variants))
+
+
+def discovery_pinyin_name(canonical_name: str) -> str | None:
+    """Derive one surname-aware query spelling. The result is only a retrieval hint."""
+    variants = discovery_pinyin_variants(canonical_name)
+    return variants[0] if variants else None
+
+
+def latin_name_variants(name: str) -> tuple[str, ...]:
+    """Derive general hyphen/space/joined spelling variants for a romanized name."""
+    cleaned = util.norm_text(name).strip()
+    if not cleaned or util.has_cjk(cleaned):
+        return ()
+    parts = [part for part in re.split(r"[\s,，]+", cleaned) if part]
+    variants = [cleaned]
+    if len(parts) == 2:
+        first, second = parts
+        if "-" in first:
+            segs = [s for s in first.split("-") if s]
+            if len(segs) >= 2 and all(s.isalpha() for s in segs):
+                variants.append(f"{''.join(segs).capitalize()} {second}")
+                variants.append(f"{' '.join(s.capitalize() for s in segs)} {second}")
+        if "-" in second:
+            segs = [s for s in second.split("-") if s]
+            if len(segs) >= 2 and all(s.isalpha() for s in segs):
+                variants.append(f"{first} {''.join(segs).capitalize()}")
+                variants.append(f"{first} {' '.join(s.capitalize() for s in segs)}")
+    elif len(parts) == 3 and all(p.isalpha() and len(p) > 1 for p in parts):
+        variants.append(f"{parts[0].capitalize()}-{parts[1].capitalize()} {parts[2]}")
+        variants.append(f"{(parts[0] + parts[1]).capitalize()} {parts[2]}")
+    return tuple(util.distinct_ordered(variants))
 
 
 def author_name_keys(name: str, *, fold_hyphens: bool = True) -> set[str]:
@@ -126,6 +179,15 @@ def author_name_keys(name: str, *, fold_hyphens: bool = True) -> set[str]:
             keys.add(util.norm_for_match(" ".join(joined)).casefold())
             if reversible:
                 keys.add(util.norm_for_match(" ".join(reversed(joined))).casefold())
+        # Also fold 3-part romanized names (e.g. "G1 G2 Surname" <-> "G1G2 Surname").
+        if len(parts) == 3 and all(len(p) > 1 and p.isalpha() for p in parts):
+            for merged in (
+                (parts[0] + parts[1], parts[2]),
+                (parts[2], parts[0] + parts[1]),
+                (parts[0], parts[1] + parts[2]),
+                (parts[1] + parts[2], parts[0]),
+            ):
+                keys.add(util.norm_for_match(" ".join(merged)).casefold())
     return keys
 
 

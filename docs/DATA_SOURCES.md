@@ -25,14 +25,14 @@
 | S03 | OpenAlex 检索说明 | [api.openalex.org/works](https://api.openalex.org/works) | openalex | abstract | 近 3 年，历史方法最多回看 5 年 | 匿名和鉴权请求均适用 OpenAlex 配额。可配置 `MCA_OPENALEX_API_KEY` 或 `OPENALEX_API_KEY`，每源 ≤100 | **已适配（默认启用）** | Q02/Q03/Q06/Q17–Q19、Q21–Q23 的方法与实物边界 |
 | S04 | Crossref REST 元数据 | [api.crossref.org/works](https://api.crossref.org/works) | crossref | metadata | 近 3 年（同 S03） | 官方 API；须带可识别 UA 与 mailto；摘要仅在登记时存在；rows 上限 1000，本批每源 ≤100 | **已适配（默认启用）** | Q02/Q03/Q26 的 DOI 与元数据、反证检索 |
 | S05 | 国家自然科学基金委公开项目查询说明 | [nsfc.gov.cn 检索说明](https://www.nsfc.gov.cn/p1/2961/2962/3648/cx.html) | web_discovery | metadata | 近 3–5 年，逐项查项目期 | 博查发现项目公告后自动读正文；按项目号、承担单位与结题公示核对；按人检索字段受限 | **已适配（博查发现）** | Q05 项目、经费与结题 |
-| S07 | 大型科研仪器国家网络管理平台使用指南 | [mpi.ecnu.edu.cn 使用指南](https://mpi.ecnu.edu.cn/26/85/c18919a599685/page.htm) | web_discovery | article_text | 近 3 年，触达前复核活动状态 | 博查按仪器名/单位发现公开说明与预约页并自动读正文；预约门槛不等于长期利用率 | **已适配（博查发现）** | Q04/Q16 共享平台与已购资产 |
+| S07 | 大型科研仪器国家网络管理平台 | [nrii.org.cn](https://nrii.org.cn/) | web_discovery | article_text | 近 3 年，触达前复核活动状态 | 博查按仪器名/单位发现公开说明与预约页并自动读正文；预约门槛不等于长期利用率 | **已适配（博查发现）** | Q04/Q16 共享平台与已购资产 |
 | S08 | 高校公共共享仪器设备目录 | 按高校和设备发现官网 | shared_instrument | metadata | 以公开目录的实际日期为准 | 博查定位学校平台，再从官网识别设备链接和登记字段。目录项支持登记事实，预约、在用和排队由运行原件核查 | **已适配（默认启用）** | Q03/Q04/Q17/Q18/Q22/Q26 设备与排期 |
 | S09 | 中国政府采购网采购意向 | [cgyx.ccgp.gov.cn 意向检索](https://cgyx.ccgp.gov.cn/cgyx/pub/projSearch) | web_discovery | metadata | 优先近 12 个月 | 博查按采购人/标的发现意向页并自动读正文；意向仅为初步安排，预算与时间以正文为准 | **已适配（博查发现）** | Q14/Q15 采购意向与窗口 |
 | S10 | 全国公共资源交易平台 | [ggzy.gov.cn 交易公告](https://www.ggzy.gov.cn/deal/dealList.html) | web_discovery | full_text | 优先近 12 个月，按截止日追版本 | 博查按项目编号/包号发现公告并自动读正文；注意镜像站与转载，以原始发布为准 | **已适配（博查发现）** | Q12/Q14/Q15/Q16/Q24/Q26 公告、窗口与改造 |
 | S11 | 巨潮资讯上市公司公告 | [cninfo.com.cn](https://www.cninfo.com.cn/) | cninfo | full_text | 最近完整财年＋近 3 年趋势 | 年报/公告 PDF 公开；核财年、币种与集团/单体口径 | **已适配（默认启用）** | Q08/Q09/Q11/Q12/Q13/Q16/Q20/Q26 公告与年报 |
 | S14 | WIPO PATENTSCOPE | [wipo.int/patentscope](https://www.wipo.int/en/web/patentscope) | web_discovery | full_text | 按公开日看近 5 年 | 博查按申请人/主题发现专利页并自动读正文；同族与优先权另核；批量下载按服务条款 | **已适配（博查发现）** | Q10 专利同族与实施例 |
 | S15 | 欧洲专利局专利族定义 | [epo.org 专利族说明](https://www.epo.org/en/searching-for-patents/helpful-resources/first-time-here/patent-families) | web_discovery | article_text | 仅口径参考，无时间窗 | 博查发现专利族说明页并自动读正文；只定义口径，不能当作客户专利清单 | **已适配（博查发现）** | Q10 专利族口径 |
-| S16 | 企业官方招聘（宁德时代入口示例） | [talent.catl.com 职位页](https://talent.catl.com/social-recruitment/catlhr/96144/) | web_discovery | article_text | 岗位优先近 12 个月 | 博查按单位发现职位页并自动读正文；核地点、时间与是否在招；岗位数不计采购意愿 | **已适配（博查发现）** | Q11 招聘与既有系统 |
+| S16 | 企业官方招聘与实验室岗位 | 博查全网发现 | web_discovery | article_text | 岗位优先近 12 个月 | 博查按单位发现职位页并自动读正文；核地点、时间与是否在招；岗位数不计采购意愿 | **已适配（博查发现）** | Q11 招聘与既有系统 |
 | S18 | 国家标准全文公开系统 | [openstd.samr.gov.cn 全文公开](https://openstd.samr.gov.cn/bzgk/gb/) | web_discovery | full_text | 现行有效版本（含实施日期） | 博查发现标准页并自动读在线正文；部分标准仅在线阅读；不能凭一条标准判断客户已采用 | **已适配（博查发现）** | Q13/Q19/Q21/Q23 标准方法 |
 | S19 | 生态环境部环境影响评价公众参与办法 | [mee.gov.cn 公众参与办法](https://www.mee.gov.cn/gzk/gz/202112/t20211211_963803.shtml) | web_discovery | full_text | 项目公示/审批期；办法按现行版本 | 博查按项目名/地点发现国家与地方公示并自动读正文；环评不能推断仪器采购 | **已适配（博查发现）** | Q08/Q12 场所与建设阶段 |
 | S20 | 欧委会 CORDIS Projects & results | [cordis.europa.eu/projects](https://cordis.europa.eu/projects) | web_discovery | metadata | 项目有效期 | 博查发现 CORDIS 项目页并自动读原件；核资助编号、参与方与期限；境外证据不改变法律主体归属 | **已适配（博查发现）** | Q07/Q25 境外项目与角色 |
@@ -46,11 +46,11 @@
 | S31 | Google Scholar | [scholar.google.com](https://scholar.google.com/) | paper_mcp | metadata | 原件公开日 | 内置 MCP 请求公开搜索入口，遇访问限制或会话跳转记录来源状态 | 已适配（默认启用） | Q02 论文及原件定位 |
 | S32 | arXiv | [arxiv.org](https://arxiv.org/) | paper_mcp | abstract | 批次证据窗 | 内置 MCP 调用公开 Atom API，可按英文署名和提交日期检索预印本 | 已适配（默认启用） | Q02 预印本、方法及实物线索 |
 | S33 | 高校院系官方师资与项目目录 | 按姓名和单位发现官网 | institution_directory | article_text | 当前目录状态，项目按公告日 | 用高校官网的页面标题、发布单位或主站核对归属，再找师资、同课题负责人和实验室原件。日期取候选原件自身 | 已适配（默认启用） | Q01/Q04/Q05 身份、平台与项目 |
-| S34 | 广东招标采购网公开公告 | [gdzbcg.com.cn](https://gdzbcg.com.cn/list.php) | procurement_publisher | article_text | 优先近 12 个月 | 按采购人和同标的搜索发布方公开列表；列表提示不作为采购窗口，受限正文记缺口 | 已适配（默认启用） | Q14/Q15 采购公告与窗口 |
+| S36 | 企业官网执行单元与项目动态 | 博查动态发现（支持按需扩展站内表单） | company_site_directory | article_text | 近 3 年，按报道公开日 | 默认通过通用网页发现动态定位目标企业官网原件；亦可按需在配置中扩展站内表单；归属以正文为准 | 已适配（默认启用） | Q08 基地、执行单元与建设动态 |
+| S34 | 广东招标采购网公开公告 | [gdzbcg.com.cn](https://gdzbcg.com.cn/list.php) | procurement_publisher | article_text | 优先近 12 个月 | 地域可选源（`scope=regional`）：仅在主体/基地/标题命中广东地域或显式指定时触发；列表提示不作为采购窗口 | 已适配（地域按需） | Q14/Q15 采购公告与窗口 |
 | S35 | 诚E招电子采购交易平台公开公告索引 | [chengezhao.com](https://www.chengezhao.com/cms/search.json) | chengezhao_procurement | article_text | 优先近 12 个月 | 公开索引只提供标题和链接；采购人、项目编号、金额及窗口以正文核实 | 已适配（默认启用） | Q14/Q15 采购公告与窗口 |
-| S36 | 集团公司官网执行单元和项目新闻 | [nonfemet.com 站内搜索](https://www.nonfemet.com/info/search) | company_site_directory | article_text | 近 3 年，按报道公开日 | 按登记主题与执行单元检索公司官网；执行单元归属、建设与资质时效以正文为准 | 已适配（默认启用） | Q08 基地、执行单元与建设动态 |
-| S37 | 广东省公共资源交易平台公开工程建设公告 | [ygp.gdzwfw.gov.cn](https://ygp.gdzwfw.gov.cn/ggzy-portal/) | guangdong_public_trading | article_text | 默认近期；确切公开日可追同项目 | 按工程题名、交易项目号、执行单位或采购人查询；正文核交易分类、时间与标包 | 已适配（默认启用） | Q14/Q15 标包、结果与合同 |
-| S38 | 北京市科委公开立项公告检索 | [kw.beijing.gov.cn](https://kw.beijing.gov.cn/so/seek-app-api/search) | grant_directory | metadata | 按立项年度 | 以已读原件上的课题题名和资助类别查询公开立项清单，按同一表行复核负责人、单位、经费与期限 | 已适配（默认启用） | Q05 地方立项与经费 |
+| S37 | 广东省公共资源交易平台公开工程建设公告 | [ygp.gdzwfw.gov.cn](https://ygp.gdzwfw.gov.cn/ggzy-portal/) | guangdong_public_trading | article_text | 默认近期；确切公开日可追同项目 | 地域可选源（`scope=regional`）：仅在命中广东地域、广东交易项目号或站点码时触发；正文核交易分类与标包 | 已适配（地域按需） | Q14/Q15 标包、结果与合同 |
+| S38 | 北京市科委公开立项公告检索 | [kw.beijing.gov.cn](https://kw.beijing.gov.cn/so/seek-app-api/search) | grant_directory | metadata | 按立项年度 | 地域可选源（`scope=regional`）：仅在命中北京地区或已读原件北京立项线索时触发，按同一表行复核 | 已适配（地域按需） | Q05 地方立项与经费 |
 | S39 | 开放论文方法、结果与补充材料 | [Europe PMC](https://www.ebi.ac.uk/europepmc/webservices/rest)、[Figshare](https://docs.figshare.com/) | open_paper_methods | full_text / article_text | 依据原件公开日期 | 按已发现的 DOI 或 PMCID 查开放正文。档案无全文时，按原论文 DOI 查公开补充 PDF。 | 已适配（默认启用） | Q02 方法与结果原件 |
 | S40 | 实验室和质检运行公开原件 | [api.bocha.cn](https://api.bocha.cn/) | lab_operations | article_text | 近 3 年 | 通过已登记网页发现接口定位官方送样、仪器状态和实验室运行原件；同校制度与模板只作背景 | 已适配（默认启用） | Q04 送样、仪器状态与周转 |
 | S41 | 同一项目验收、运行与披露原件追溯 | [api.bocha.cn](https://api.bocha.cn/) | project_trace | article_text | 按项目阶段与公开日 | 只从已读预算行或基地项目原件启动精确追证；分开制造、环评验收、募资结项、计量与运行 | 已适配（默认启用） | Q26 同项目反证与阶段 |
@@ -94,14 +94,14 @@ S01、S02、S05、S07、S09、S10、S14、S15、S16、S18、S19、S20、S21、S2
 非登记域的命中只有在标题/摘要出现来源关键词时才保留为**替代线索**，并标记
 `identifiers.substitute="open_web"`。随后宿主自动生成 `read_document` 任务读取正文，交给
 阅读角色抽取候选事实并进入核验。缺 `BOCHA_API_KEY`、权限或余额时记 `blocked` 并保留原因，
-不派人工、也不把摘要当成原文。接入细节与可调参数见 `docs/SOURCE_ACTIVATION.md`。
+不派人工、也不把摘要当成原文。接入参数见 `config/sources/sources.v1.json` 与 `docs/CONTRACTS.md`。
 
 ### 2.3 已移除的受限来源（2026-11-30）
 
 S06、S12、S13、S17、S23、S26 因官方登录、实名、验证码或授权限制，无法直接取得可核信息，已从
 来源表、卡片引用与加载器基线中移除。卡片侧仍有其他可达来源，明细见第 3 节。后续若要重新接入，
-须先完成条款与权限评估并按 `connector` 契约实现适配器，不能在本文件虚构 API；接入路径见
-`docs/SOURCE_ACTIVATION.md`。
+须先完成条款与权限评估并按 `connector` 契约实现适配器，不能在本文件虚构 API；接口契约见
+`docs/CONTRACTS.md`。
 
 ## 3. 检索卡与来源映射
 
@@ -113,17 +113,17 @@ S06、S12、S13、S17、S23、S26 因官方登录、实名、验证码或授权�
 | Q02 | 机制与实物边界 | S03/S04/S31/S32/S39 | 实测与模拟、实物样品、仪器归属 |
 | Q03 | 高通量合成到表征 | S03/S04/S08/S29 | 合成到表征链路、批次、样品流转和方法原件 |
 | Q04 | 共享仪器与排期 | S08/S40/S33/S07 | 预约规则、送样、停机与周转 |
-| Q05 | 科研项目、地方资助与校地共建平台 | S33/S38/S43/S05/S29 | 项目、课题、设备费、地方立项与结题 |
+| Q05 | 科研项目、地方资助与校地共建平台 | S33/S43/S05/S29/S38 | 项目、课题、设备费、地方立项与结题 |
 | Q06 | 真实的自动化基础与团队 | S03/S25/S27/S29/S40 | 控制脚本、ELN/LIMS、在用设备和数据回传 |
 | Q07 | 跨机构项目和角色 | S20/S22 | 牵头/参与方、交付物与设施使用 |
-| Q08 | 集团—基地—场所 | S36/S29/S11/S19 | 集团层级、基地、执行单元与场所 |
+| Q08 | 集团—基地—场所 | S29/S11/S19/S36 | 集团层级、基地、执行单元与场所 |
 | Q09 | 收入与研发预算 | S11/S24 | 营收、研发费用率与披露口径 |
 | Q10 | 配方迭代是否实测 | S14/S15/S29/S11 | 实施例、对比例、同单位中试和检测记录 |
 | Q11 | 招聘与既有系统 | S16/S11 | 岗位、LIMS 与实验室自动化职责 |
 | Q12 | 扩建与试产 | S19/S11/S10/S29 | 环评、备案、实验室改造与中试试运行 |
 | Q13 | 质控与追溯 | S18/S11/S40 | 检验方法、留样复测、追溯和实际放行记录 |
-| Q14 | 采购意向到正式文件 | S37/S35/S34/S09/S10/S29 | 意向、参数征询与正式公告 |
-| Q15 | 采购反证及窗口复核 | S37/S42/S35/S34/S09/S10/S21/S29 | 更正、延期、中标、终止与验收 |
+| Q14 | 采购意向到正式文件 | S09/S10/S35/S29/S37/S34 | 意向、参数征询与正式公告 |
+| Q15 | 采购反证及窗口复核 | S09/S10/S35/S21/S29/S37/S34/S42 | 更正、延期、中标、终止与验收 |
 | Q16 | 已购设备的独立新机会 | S07/S10/S11 | 扩容、改造、维保与接口开发 |
 | Q17 | 电池正负极与固态电解质 | S03/S08 | 配方矩阵、物相、电导与批次对齐 |
 | Q18 | 多孔材料与催化剂 | S03/S08 | 吸附等温线、脱气排程与筛选 |
@@ -181,22 +181,19 @@ S06、S12、S13、S17、S23、S26 因官方登录、实名、验证码或授权�
 | S42 | Q15、Q26 |
 | S43 | Q05 |
 
-## 4. 检索后读原件与 MCP 通道（2026-11 修正）
+## 4. 检索后读原件、混合排序与路由控制（2026-12 更新）
 
 * 自动检索（OpenAlex/Crossref 等）只返回命中条目；宿主对没有原件版本的命中自动生成
   `read_document` 任务，由来源对应适配器读取并抽取标题/日期/摘要/作者机构，形成
-  `DocumentVersion` 后才进入四步核验。读原件计入每机会/批次请求预算。
-* 规则读者在提事实前必须通过实体/机构相关性校验：检索命中里找不到对象名称、单位或集团
-  名称时，不得把标题/摘要写成该机会的事实（避免"检索到就算证据"）。
+  `DocumentVersion` 后才进入核验。读原件计入每机会/批次请求预算。
+* **相关性过滤与低收益换路**：规则读者与检索相关性过滤先核验实体/机构与实验场景相关性，排除生活采购、无关学科等噪音；连续低收益且查询重复的入口自动抑制重查，并在满足条件时切换备用署名或开放原件路径（如 Q02/S39）。
+* **边缘候选复判与本机排序**：在 S29 学术 Q27 与产业 Q08/Q27 主机会中，同主体、在期的弱词面候选可经受控模型复判；普通回读默认采用 `rules` 混合排序（BM25 + 概念特征 + 本机多语言 E5 向量 RRF 融合），普通长文默认 `hybrid` 分块选段，并支持可选本机 mMARCO 跨编码器精排（`MCA_READ_RERANKER=on`）。
 * 域名白名单覆盖 `api.openalex.org`、`api.crossref.org`、`doi.org` 与各来源入口域名
-  （`config/policy.v1.json` 共 59 条）；读取器仍只做只读访问，遇到登录/验证码/403 返回
-  blocked，不由宿主绕过。
-* 在线学术运行按需启动项目内置 MCP 并启用 S31/S32。`run --live --mcp` 还会把 S03/S04 交给 MCP，
+  （`config/policy.v1.json`）；读取器仍只做只读访问，遇到登录/验证码/403 返回
+  `blocked`，不由宿主绕过。
+* 在线学术运行按需启动项目内置论文检索 MCP 并启用 S31/S32。`run --live --mcp` 还会把 S03/S04 交给 MCP，
   `--no-mcp` 关闭 MCP。命中后读取原件并核验。
-* `runs/R-DEMO-LIVE` 是真实只读 smoke：1 个公开可检索实体 → 6 份原件 → 1 条已核事实；
-  它验证链路，不代表中文名单在 OpenAlex/Crossref 的召回质量。
-* 已登记但未实现 robots.txt/条款协商与 `Retry-After` 精细退避；当前按域白名单 + 固定一次有界
-  重试运行，条款风险需在接入前由合规确认。
+* 已登记但未实现 robots.txt/条款协商与 `Retry-After` 精细退避；当前按域白名单 + 有限重试与熔断机制运行，条款风险需在接入前由合规确认。
 
 ## 5. 维护与校验
 

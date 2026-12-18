@@ -1,6 +1,6 @@
 """Evidence gap queue ("补证队列") for one opportunity.
 
-Gap sources (CONTRACTS §5.5 / V2 §5): missing dimensions in weight order,
+Gap sources (CONTRACTS §5.5 / 业务设计 §5): missing dimensions in weight order,
 pending qualification or unknown purchase window,
 unresolved conflicts, missing company device table when integration claims aim
 at level 4/5, and claims parked for human review.
@@ -8,7 +8,7 @@ at level 4/5, and claims parked for human review.
 ``priority`` is deterministic: ``weight * 10 + fixed dimension-order bonus``,
 with hard blockers (conflict / qualification / window / device table / review)
 ranked ahead of ordinary missing dimensions, mirroring "先解决主体/基地、窗口
-与安全禁项，再处理关键缺维" (V2 §5).  ``suggested_cards`` only uses cards that
+与安全禁项，再处理关键缺维" (业务设计 §5).  ``suggested_cards`` only uses cards that
 the track playbook actually allows and whose ``judgment_keys`` overlap the gap,
 at most two.
 """

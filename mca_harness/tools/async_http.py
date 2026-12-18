@@ -83,6 +83,9 @@ class AsyncHttpClient:
         if parsed.query:
             path += "?" + parsed.query
         ssl_context = ssl.create_default_context() if parsed.scheme == "https" else None
+        if ssl_context is not None:
+            ssl_context.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+            ssl_context.options |= getattr(ssl, "OP_IGNORE_UNEXPECTED_EOF", 0x80)
         reader, writer = await asyncio.open_connection(
             host, port, ssl=ssl_context, server_hostname=host if ssl_context else None,
             ssl_handshake_timeout=12.0 if ssl_context else None)

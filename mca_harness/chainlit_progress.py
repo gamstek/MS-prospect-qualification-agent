@@ -25,7 +25,8 @@ _SEARCH_TOOLS = {"search_papers", "search_records"}
 SEARCH_STAGE_TITLE = "搜索文献与资料"
 _LABELS = {"search": SEARCH_STAGE_TITLE, "verify": "回读与核验", "report": "生成报告"}
 _MODEL_LABELS = {"planning": "模型规划", "reading": "模型回读", "evidence_decision": "模型证据决策",
-                 "semantic_review": "模型语义核验", "evidence_review": "模型综合复核"}
+                 "semantic_review": "模型语义核验", "evidence_review": "模型综合复核",
+                 "retrieval_relevance": "模型相关性筛选"}
 _RULE_FALLBACKS = {"planning": "rules_planning", "reading": "rules_reading", "evidence_decision": "rules_decision",
                    "semantic_review": "rules_review"}
 _FALLBACK_LABELS = {"rules_planning": "已切换到规则规划", "rules_reading": "已切换到规则回读",
@@ -89,6 +90,7 @@ class _Stage:
     group: str
     model: bool = False
     analysis: dict[str, str] = field(default_factory=dict)
+    in_progress: dict[tuple, str] = field(default_factory=dict)
     verification: dict[str, str] = field(default_factory=dict)
     questions: dict[str, str] = field(default_factory=dict)
     next_steps: dict[str, str] = field(default_factory=dict)
@@ -116,6 +118,7 @@ class _Stage:
                 f"**{heading}**\n\n" + "\n".join(f"- {entry}" for entry in entries)
                 for heading, entries in (
                     ("当前依据与判断", self.analysis.values()),
+                    ("正在分析", self.in_progress.values() if active else ()),
                     ("原件核验结果", self.verification.values()),
                     ("尚待核实", self.questions.values()),
                     ("拟采取的行动", self.next_steps.values()),
@@ -226,9 +229,26 @@ class ProgressLog:
                 stage = self._stage("analysis")
                 stage.model = True
                 self._models[model_key] = stage
+                kind = data.get("kind")
+                if kind or data.get("target_gap") or data.get("document_refs"):
+                    label = _MODEL_LABELS.get(kind, "模型分析")
+                    detail = public_event_text(data.get("target_gap"), 120).split("。", 1)[0]
+                    refs = [
+                        _INTERNAL_REF.sub("", public_event_text(ref, 80), count=1).strip()
+                        for ref in (data.get("document_refs") or ())[:2]
+                    ]
+                    refs = [r for r in refs if r]
+                    if refs:
+                        text = f"正在执行{label}：{'、'.join(f'《{r}》' for r in refs)}"
+                    elif detail:
+                        text = f"正在执行{label}：{detail}"
+                    else:
+                        text = f"正在执行{label}……"
+                    stage.in_progress[model_key] = _MARKDOWN.sub(r"\\\1", text)
             case EventType.MODEL_CALL_FINISHED | EventType.MODEL_CALL_CANCELLED:
                 stage = self._models.get(model_key) or self._stage("analysis")
                 stage.model = True
+                stage.in_progress.pop(model_key, None)
                 self._models[model_key] = stage
                 self._model_outcome(stage, data, event.event_type is EventType.MODEL_CALL_CANCELLED)
             case EventType.LLM_FALLBACK:
@@ -325,8 +345,16 @@ class ProgressLog:
             stage.outcomes[label + notice] += 1
         elif data.get("impact") == "planning_budget":
             stage.outcomes[f"{label}达到本次模型调用预算"] += 1
-        elif not summary and not data.get("fallback") and kind not in {"planning", "evidence_decision"}:
-            stage.without_summary[label] += 1
+        elif not summary and not data.get("fallback"):
+            if kind == "planning" and type(count) is int:
+                self._analysis_text(
+                    stage.analysis,
+                    f"模型规划完成，生成 {count} 项后续行动。" if count else "模型规划完成，本轮无需新增行动。",
+                )
+            elif kind == "retrieval_relevance":
+                self._analysis_text(stage.analysis, "模型相关性筛选已完成。")
+            elif kind not in {"planning", "evidence_decision"}:
+                stage.without_summary[label] += 1
         if not summary or not count:
             self._analysis_text(stage.questions, question)
         if mode in _FALLBACK_LABELS:

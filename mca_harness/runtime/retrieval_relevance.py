@@ -60,7 +60,204 @@ _LAB_ACCESS = re.compile(
     r"laborator\w*.{0,20}(?:interlock|access control)",
     re.IGNORECASE,
 )
+_POLLUTED_WEB_HOSTS = frozenset({
+    "kyzs.com",
+    "hbzkw.com",
+    "kaoyan.com",
+    "chinakaoyan.com",
+    "eol.cn",
+    "gaokao.com",
+    "dxsbb.com",
+    "51test.net",
+    "xuexila.com",
+    "baike.baidu.com",
+    "baike.sogou.com",
+    "zhihu.com",
+    "36kr.com",
+    "163.com",
+    "sohu.com",
+    "sina.com.cn",
+    "qq.com",
+    "toutiao.com",
+    "baijiahao.baidu.com",
+    "huxiu.com",
+    "tmtpost.com",
+    "ifeng.com",
+    "afzhan.com",
+})
+_POLLUTED_WEB_TITLE = re.compile(
+    r"考研招生|自考网|高考志愿|大学排名|院校概况|学校概况|招生简章|录取分数|"
+    r"党委书记调整|换帅[!！]|人事任免|专业做VC|创业投资|创投|实习实践基地|校友会排名",
+    re.IGNORECASE,
+)
+_OFFICIAL_CN_SUFFIX = (".edu.cn", ".gov.cn", ".ac.cn")
+_DIRECTORY_LISTING_PATH = re.compile(
+    r"(?:/(?:xwdt|zhxw|tzgg|xwgg|ggtz|list|index)[/_-]\d+\.s?html?$"
+    r"|/(?:xwdt|zhxw|tzgg|xwgg|ggtz)/\d{1,4}\.s?html?$"
+    r"|/ShowList(?:\b|\?))",
+    re.IGNORECASE,
+)
+
+
+def is_directory_listing_url(url: str) -> bool:
+    """Detect paginated news/notice directory listing pages that carry no article body."""
+    try:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(str(url or ""))
+        path_and_query = parts.path + (f"?{parts.query}" if parts.query else "")
+    except ValueError:
+        return False
+    if "/info/" in path_and_query.lower():
+        return False
+    return bool(_DIRECTORY_LISTING_PATH.search(path_and_query))
+
+
+def is_polluted_web_hit(
+    url: str,
+    title: str,
+    snippet: str = "",
+    *,
+    person_names: Sequence[str | None] = (),
+) -> bool:
+    """Filter out low-authority portal, exam-prep, VC media, and unrelated PR web hits.
+
+    Official academic/government domains (.edu.cn, .gov.cn, .ac.cn) are never treated
+    as polluted by this host/portal filter. Hits that explicitly mention the target
+    scholar by name are preserved unless they come from pure exam-prep/encyclopedia sites.
+    """
+    host = util.domain_of(url)
+    if not host or any(host.endswith(suffix) for suffix in _OFFICIAL_CN_SUFFIX):
+        return False
+    text = f"{util.nfkc(title[:400])} {util.nfkc(snippet[:800])}"
+    mentions_person = _mentions(text, person_names)
+    matched_host = any(host == bad or host.endswith("." + bad) for bad in _POLLUTED_WEB_HOSTS)
+    if matched_host:
+        return not mentions_person
+    if not mentions_person and _POLLUTED_WEB_TITLE.search(util.nfkc(title[:400])):
+        return True
+    return False
+
+
+_OTHER_UNIVERSITY = re.compile(r"[\u4e00-\u9fa5]{2,12}(?:大学|学院|研究院|研究所)")
+_SUB_DEPARTMENT = re.compile(
+    r"(?:[\u4e00-\u9fa5]{2,12}(?:大学))?([\u4e00-\u9fa5]{2,14}(?:学院|学部|研究院|研究所))"
+)
+_SHARED_CAMPUS_PLATFORM = re.compile(
+    r"分析测试中心|测试中心|实验中心|资产与实验室|实验室管理|仪器共享|共享平台|招标采购|采购中心"
+)
+_UNRELATED_DEPARTMENT = re.compile(
+    r"(?:计算机|软件|网络空间安全|法学|经济管理|经管|外国语|外语|马克思主义|人文|社会科学|"
+    r"体育|艺术|新闻|传播|金融|会计|集成电路|微电子|航空发动机|航空科学与工程|宇航|"
+    r"自动化科学与电气|电子信息工程|生物与医学工程|医学|交通科学|仪器科学与光电|"
+    r"数学科学|空间与环境|飞行|青岛研究院|杭州创新研究院|宁波创新研究院|成都创新研究院)"
+)
+_OFF_DOMAIN_PAPER = re.compile(
+    r"\b(?:feudal|feudalism|e-?commerce|retail\s+price|asphalt\s+concrete|"
+    r"road\s+application|marketing|tourism|literature|poetry|accounting|"
+    r"sociology|jurisprudence|stock\s+market|monetary\s+policy)\b|"
+    r"封建|电子商务|零售价格|沥青混凝土|旅游|文学|诗歌|法学|社会学",
+    re.IGNORECASE,
+)
+_MATERIALS_CORE = re.compile(
+    r"material|alloy|thermoelectric|crystal|film|ceramic|battery|polymer|"
+    r"catalyst|sample|specimen|spectr|microscop|synthesis|sensor|semiconductor|"
+    r"nanoparticle|fuel\s+cell|electrolyte|coating|composite|diffraction|"
+    r"材料|晶体|薄膜|热电|催化|电池|表征|合成|仪器|样品|陶瓷|合金|聚合物",
+    re.IGNORECASE,
+)
 _EXPERIMENT = frozenset({"methods", "workflow"})
+
+
+_DEPT_PREFIX_TRIM = re.compile(r"^.*?(?:大学|为|任|在|于|由|系|是|所属|依托|供职于|就职于)")
+
+
+def extract_anchored_departments(
+    entity: Entity,
+    claims: Sequence[object] = (),
+) -> tuple[str, ...]:
+    """Extract confirmed sub-departments/schools anchored to the target scholar."""
+    unit = util.nfkc(entity.primary_unit or "").strip()
+    candidates: list[str] = []
+    sources: list[str] = [str(entity.group_name or "")]
+    attrs = entity.attrs or {}
+    for key in ("department", "school", "college", "lab", "execution_unit"):
+        if val := attrs.get(key):
+            sources.append(str(val))
+    for claim in claims:
+        status = getattr(getattr(claim, "status", None), "value", getattr(claim, "status", ""))
+        key = str(getattr(claim, "judgment_key", "") or "")
+        if status == "accepted" and key in {"DIR-IDENTITY", "DIR-MENTION", "DIR-PARTIAL"}:
+            sources.append(str(getattr(claim, "fact", "") or ""))
+            sources.append(str(getattr(claim, "quote", "") or ""))
+    for text in sources:
+        if not text:
+            continue
+        for match in _SUB_DEPARTMENT.finditer(util.nfkc(text)):
+            dept = _DEPT_PREFIX_TRIM.sub("", match.group(1).strip()).strip()
+            if not dept or len(dept) < 4:
+                continue
+            if unit and (dept == unit or dept in unit or unit in dept):
+                continue
+            if _SHARED_CAMPUS_PLATFORM.search(dept):
+                continue
+            candidates.append(dept)
+    return tuple(util.distinct_ordered(candidates))
+
+
+def is_cross_department_hit(
+    item: ObservationItem,
+    entity: Entity,
+    *,
+    anchored_departments: Sequence[str] = (),
+) -> bool:
+    """Return True when a hit belongs to a different sub-department without naming the person.
+
+    Implements "anchor the person first, then expand with anchors": generic university-wide
+    procurement/news from unrelated schools/institutes is filtered out before reading.
+    """
+    if item.doc_type not in {DocType.PROCUREMENT_NOTICE, DocType.NEWS, DocType.OTHER, DocType.FACILITY_NOTICE}:
+        return False
+    title = util.nfkc(item.title[:400])
+    snippet = util.nfkc(item.snippet[:1000])
+    text = f"{title} {snippet}"
+    if _mentions(text, (entity.canonical_name, *entity.aliases)):
+        return False
+    if _SHARED_CAMPUS_PLATFORM.search(title):
+        return False
+    unit = util.nfkc(entity.primary_unit or "").strip()
+    found_depts: list[str] = []
+    for match in _SUB_DEPARTMENT.finditer(title):
+        dept = match.group(1).strip()
+        if len(dept) >= 4 and (not unit or dept != unit):
+            found_depts.append(dept)
+    if not found_depts:
+        return False
+    anchored = [util.nfkc(d).strip() for d in anchored_departments if d and len(d.strip()) >= 4]
+    if anchored:
+        if any(a in d or d in a for a in anchored for d in found_depts):
+            return False
+        return True
+    direction_hit = bool(entity.material_direction and _mentions(text, (entity.material_direction,)))
+    if direction_hit:
+        return False
+    return any(_UNRELATED_DEPARTMENT.search(dept) for dept in found_depts)
+
+
+def is_off_domain_paper(item: ObservationItem, entity: Entity) -> bool:
+    """Return True for obvious non-materials homonym papers (e.g. history, retail, asphalt)."""
+    if item.doc_type is not DocType.PAPER:
+        return False
+    title = util.nfkc(item.title[:400])
+    snippet = util.nfkc(item.snippet[:800])
+    if not _OFF_DOMAIN_PAPER.search(title):
+        return False
+    combined = f"{title} {snippet}"
+    if _MATERIALS_CORE.search(combined):
+        return False
+    if entity.material_direction and _mentions(combined, (entity.material_direction,)):
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -164,7 +361,20 @@ def assess_candidate(
     )
     campus_context = campus_life_title(title)
     general_admin = _GENERIC_ADMIN.search(title) and not person and not exact_topic
-    if not concrete and (campus_context or general_admin):
+    cross_university = bool(
+        entity.primary_unit
+        and not unit
+        and not person
+        and any(
+            m.group(0) not in ("高校", "大学", "学院", "研究院", "研究所")
+            and m.group(0) not in entity.primary_unit
+            and entity.primary_unit not in m.group(0)
+            for m in _OTHER_UNIVERSITY.finditer(f"{title} {util.nfkc(item.publisher[:120])}")
+        )
+    )
+    if cross_university:
+        verdict = "unrelated"
+    elif not concrete and (campus_context or general_admin):
         verdict = "unrelated"
     elif concrete and (person or exact_topic or lab_access):
         verdict = "strong"

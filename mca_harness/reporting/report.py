@@ -88,7 +88,7 @@ _FIELD_LABELS: dict[str, str] = {
     "hard_gate_result": "准入门槛",
     "exclusion_reasons": "排除原因",
     "clarify_items": "澄清项",
-    # §2 procurement decision roles (V2 §2)
+    # §2 procurement decision roles (业务设计 §2)
     "stage": "阶段",
     "site": "场址",
     "buyer": "采购主体",
@@ -178,7 +178,7 @@ _FIELD_LABELS: dict[str, str] = {
 }
 
 
-#: V2 §2 procurement decision roles: (report label, opportunity attribute).
+#: 业务设计 §2 procurement decision roles: (report label, opportunity attribute).
 _ROLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("阶段", "stage"),
     ("场址", "site"),
@@ -190,7 +190,7 @@ _ROLE_COLUMNS: tuple[tuple[str, str], ...] = (
     ("信息与安全评审方", "security_reviewer"),
 )
 
-#: device-mapping gap codes -> readable Chinese (V2 §6 / device.py).
+#: device-mapping gap codes -> readable Chinese (业务设计 §6 / device.py).
 _DEVICE_GAP_CN: dict[str, str] = {
     "device_table": "公司设备表版本",
     "device_table_version": "设备表版本一致性",
@@ -203,7 +203,7 @@ _DEVICE_GAP_CN: dict[str, str] = {
 _WEAK_LINK_CN: dict[str, str] = dict(_DEVICE_GAP_CN)
 _WEAK_LINK_CN.update({"": "待核"})
 
-#: V2 §8 role handoff: (role key in report_map.role_handoff, display label).
+#: 业务设计 §8 role handoff: (role key in report_map.role_handoff, display label).
 _HANDOFF_ROLES: tuple[tuple[str, str], ...] = (
     ("researcher", "研究员（researcher）"),
     ("bd", "BD"),
@@ -227,7 +227,7 @@ _HANDOFF_STATUS: dict[str, str] = {
     "pilot": "待采集：双方确认样本量、质量基线、验收与停止条件后再扩展",
 }
 
-#: V2 §8.2 pilot baseline: (display name, collection rule).  No value is invented.
+#: 业务设计 §8.2 pilot baseline: (display name, collection rule).  No value is invented.
 _PILOT_BASELINE: tuple[tuple[str, str], ...] = (
     ("独立样品数", "同方法、同样品类型、同批量的独立样品数（不是读数次数）"),
     ("中位周转", "制备完成 → 合格报告可用的中位时长"),
@@ -239,7 +239,7 @@ _PILOT_BASELINE: tuple[tuple[str, str], ...] = (
 
 _PILOT_PENDING = "待采集（假设/待核）"
 
-#: V2 §8.3 acceptance metrics that cannot be computed from the frozen view.
+#: 业务设计 §8.3 acceptance metrics that cannot be computed from the frozen view.
 _UNCOMPUTABLE_METRICS: tuple[tuple[str, str], ...] = (
     ("原机会误判开放率", "需真实批次的已核标包标签；冻结视图不足以自动计算"),
     ("主体误归率", "需人工裁决标签后才可计算"),
@@ -665,7 +665,7 @@ _CLOSED_WINDOW_VALUES = {"awarded", "terminated", "accepted", "operational"}
 _RISK_LABELS: dict[str, tuple[str, str]] = {
     "COMPLIANCE_LOW": ("合规与数据安全证据偏低：权限、留存与部署边界尚不可审查", "待核风险"),
     "COMPLIANCE_GAP": ("合规与数据安全维度缺证", "待核风险"),
-    "DIMENSION_MISSING": ("存在缺维：未形成正式总分，按 V2 §4 保留区间", "待核风险"),
+    "DIMENSION_MISSING": ("存在缺维：未形成正式总分，按业务设计 §4 保留区间", "待核风险"),
     "INCOMPLETE_SCORE": ("评分不完整：存在缺维", "待核风险"),
     "QUALIFICATION_PENDING": ("资格未决：营收、身份或项目经费待核", "待核风险"),
     "QUALIFICATION_FAIL": ("资格不符：未满足资格门槛", "硬阻断"),
@@ -1004,7 +1004,7 @@ def _device_gate_text(score: OpportunityScore | None, config: Any,
 
 def _dimension_gap_reason(dimension: str, anchor: int | None) -> str:
     if anchor is None:
-        return "缺证：无本机会同维度已核证据，按 V2 §4 留空"
+        return "缺证：无本机会同维度已核证据，按业务设计 §4 留空"
     if anchor <= 1:
         return "证据弱：仅有线索或间接提及"
     if anchor == 2:
@@ -1015,7 +1015,7 @@ def _dimension_gap_reason(dimension: str, anchor: int | None) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# V2 business deliverables: roles / device mapping / interface layers / pilot
+# Business deliverables: roles / device mapping / interface layers / pilot
 # --------------------------------------------------------------------------- #
 _ROLE_PENDING = "待核"
 
@@ -1061,7 +1061,7 @@ def _claim_refs_text(claims: Sequence[Claim]) -> str:
 
 
 def _device_mapping_lines(*, claims: Sequence[Claim], config: Any) -> list[str]:
-    """V2 §6 / device.py: one documented row per claim that carries a device row."""
+    """业务设计 §6 / device.py: one documented row per claim that carries a device row."""
     device_claims = [
         claim for claim in claims
         if str(getattr(claim, "device_row", "") or "").strip()
@@ -1145,7 +1145,7 @@ def _required_module_lines(opportunity: Opportunity, score: OpportunityScore | N
 
 
 def _interface_layer_lines(*, claims: Sequence[Claim]) -> list[str] | None:
-    """V2 §6 four interface layers; returns None when the evidence carries no INT-L key."""
+    """业务设计 §6 four interface layers; returns None when the evidence carries no INT-L key."""
     layer_keys = {key for _label, key in _INTERFACE_LAYERS}
     if not any(str(getattr(claim, "judgment_key", "") or "") in layer_keys for claim in claims):
         return None
@@ -1183,7 +1183,7 @@ def _demand_card_lines(*, opportunity: Opportunity, entity: Entity | None,
                        automation_claims: Sequence[Claim], gaps: Sequence[Gap],
                        pilot_plan: _PilotPlan, claim_map: Mapping[str, Claim],
                        config: Any) -> list[str]:
-    """Structured demand card (V2 §6 / technical design §6.1)."""
+    """Structured demand card (业务设计 §6 / technical design §6.1)."""
     task = next((claim for claim in task_claims
                  if claim.support == Support.SUPPORT and claim.fact_class in _MATERIAL_TASK_FACTS), None)
     metric = next((claim for claim in pain_claims
@@ -1256,7 +1256,7 @@ def _pilot_stop_text(config: Any, track: str) -> str:
 
 def _evidence_traceability(*, claims: Sequence[Claim], documents: Mapping[str, DocumentVersion],
                            config: Any, cutoff: str | None) -> tuple[int, int, int]:
-    """Evidence traceability rate computable from the frozen view alone (V2 §8.3).
+    """Evidence traceability rate computable from the frozen view alone (业务设计 §8.3).
 
     Returns ``(traceable, checked, total)``: of the accepted claims, those with a
     stored document version, a locatable quote (same threshold as the traceability
@@ -1352,7 +1352,7 @@ def _handoff_and_pilot_lines(*, config: Any, track: str, claims: Sequence[Claim]
                              documents: Mapping[str, DocumentVersion],
                              claim_map: Mapping[str, Claim], pilot_plans: Mapping[str, _PilotPlan],
                              cutoff: str | None) -> list[str]:
-    """V2 §8: touch-before-preparation roles, pilot card template and metrics."""
+    """业务设计 §8: touch-before-preparation roles, pilot card template and metrics."""
     lines: list[str] = []
     handoff = _handoff_items(config)
     lines.append("### 8.1 触达前准备与角色交付物（取自 report_map.role_handoff）")
@@ -1739,7 +1739,7 @@ def _render_section_scoring(*, scores: Mapping[str, OpportunityScore],
             f"上限 U：{_fmt_num(getattr(score, 'u', None))}；覆盖率：{_fmt_num(getattr(score, 'coverage', None))}；"
             f"证据摘要：{_md_plain(evidence_digest, limit=80)}")
         if getattr(score, "s", None) is None:
-            lines.append("- 本机会未形成正式总分（缺维度）：按 V2 §4 保留区间，不赋销售名次。")
+            lines.append("- 本机会未形成正式总分（缺维度）：按业务设计 §4 保留区间，不赋销售名次。")
         lines.append(
             f"- 设备表门：{_md_plain(_device_gate_text(score, config, claim_map))}")
         bound: list[str] = []
@@ -1783,7 +1783,7 @@ def _render_section_tiers(*, scores: Mapping[str, OpportunityScore],
     if not scores:
         lines.append(_empty_marker(config, "tiers"))
         return lines
-    # V2 §4: one representative opportunity per entity (never merge dimension maxima).
+    # 业务设计 §4: one representative opportunity per entity (never merge dimension maxima).
     representatives = representative_scores(scores, opp_map)
     rows = []
     bindings: list[str] = []
@@ -2108,7 +2108,7 @@ def _render_section_next(*, gaps: Sequence[Gap], scores: Mapping[str, Opportunit
         if stop_reasons:
             lines.append(f"- 已记录停止原因：{_md_plain('、'.join(stop_reasons))}")
         if scores and any(not _closed_window_action(opportunity) for opportunity in opp_map.values()):
-            lines.append("- 已有评分的对象无开放缺口；如后续补证，按 V2 §5 先查权重最高的缺维。")
+            lines.append("- 已有评分的对象无开放缺口；如后续补证，按业务设计 §5 先查权重最高的缺维。")
         lines.append("")
         lines.extend(_handoff_and_pilot_lines(
             config=config, track=track, claims=claim_list, documents=doc_map,
@@ -2133,7 +2133,7 @@ def _render_section_next(*, gaps: Sequence[Gap], scores: Mapping[str, Opportunit
                      "补到可决定结果或预算耗尽即停止，并保留停止原因。")
     else:
         lines.append("- 补证顺序：先主体/基地与窗口，再处理可跨阈值的关键缺维；"
-                     "同权重按 V2 §4 维度表顺序；补到可决定结果或预算耗尽即停止，并保留停止原因。")
+                     "同权重按业务设计 §4 维度表顺序；补到可决定结果或预算耗尽即停止，并保留停止原因。")
     lines.append("")
     lines.extend(_handoff_and_pilot_lines(
         config=config, track=track, claims=claim_list, documents=doc_map,

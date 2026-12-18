@@ -58,6 +58,29 @@ class GuangdongPublicTradingTests(unittest.TestCase):
         self.assertEqual(util.guangdong_trade_notice_url(result.items[0].url)["nodeId"], NODE)
         self.assertIsNone(result.items[0].publish_date)
 
+    def test_regional_gate_skips_unrelated_non_guangdong_companies(self):
+        from mca_harness.tools.connectors.procurement import ProcurementPublisherConnector
+
+        gd_conn = GuangdongPublicTradingConnector()
+        pub_conn = ProcurementPublisherConnector()
+        non_gd = SearchRequest(
+            query="江苏材料公司", card_id="Q14", track="industry",
+            sources=("S09", "S10", "S37", "S34"),
+            entity={"canonical_name": "江苏示例新材料股份有限公司"},
+            opportunity={"execution_unit": "无锡研发中心", "title": "实验楼改造工程"},
+        )
+        self.assertFalse(gd_conn.supports_search(non_gd))
+        self.assertFalse(pub_conn.supports_search(non_gd))
+
+        gd_req = SearchRequest(
+            query="深圳材料公司", card_id="Q14", track="industry",
+            sources=("S09", "S10", "S37", "S34"),
+            entity={"canonical_name": "深圳示例新材料股份有限公司"},
+            opportunity={"execution_unit": "深圳研发中心"},
+        )
+        self.assertTrue(gd_conn.supports_search(gd_req))
+        self.assertTrue(pub_conn.supports_search(gd_req))
+
     def test_followup_keeps_exact_reference_and_distinct_notice_ids(self):
         rows = [index_row("3C14", ORIGINAL_ID), index_row("3C52", RESULT_ID),
                 index_row("3C52", "115103ab-9ad9-4a81-824b-b35e6ff8df96", ref=REF[:-1] + "1")]

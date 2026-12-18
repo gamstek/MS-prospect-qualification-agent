@@ -1,6 +1,6 @@
 {
   "version": "1.4.3",
-  "note": "所有阈值、时间窗、预算与停止条件集中在此文件；批次启动时随规则摘要冻结。数值来自 V2 方案与技术设计的拟议初始值，可按成本与覆盖试验校准。",
+  "note": "所有阈值、时间窗、预算与停止条件集中在此文件；批次启动时随规则摘要冻结。数值来自 业务设计方案与技术设计的拟议初始值，可按成本与覆盖试验校准。",
   "time_windows": {
     "default_months": 36,
     "project_months": 60,
@@ -45,7 +45,7 @@
       "direction.in_period_batch_task",
       "direction.batch_hint"
     ],
-    "academic_hard_gate_note": "V2 §2 硬门槛：进入优先名单前，除身份可消歧外还必须有材料实验/平台任务类已核事实；仅有机构简介或方向提及只能进待验证。"
+    "academic_hard_gate_note": "业务设计 §2 硬门槛：进入优先名单前，除身份可消歧外还必须有材料实验/平台任务类已核事实；仅有机构简介或方向提及只能进待验证。"
   },
   "batch": {
     "large_batch_threshold": 150,
@@ -83,12 +83,12 @@
     "focus_saved_q_reviews": true,
     "structured_workflow_review": true,
     "review_followup_slots": 1,
-    "original_read_followups_max": 2,
+    "original_read_followups_max": 4,
     "paper_need_searches_max": 2,
     "wall_clock_minutes": 45,
     "note": "学术轨首轮从研究手册的 Q01–Q06 规划，预留 2 张卡供定向补查，补查最多 4 轮。实时检索命中后由宿主安排读原件，再把公开正文交给阅读角色分析。请求按实际上游调用计量，多来源扇出、回读和重试均计入，分别受 requests_per_opportunity 和 requests_per_run 限制。研究模型调用受 model_calls_per_opportunity 限制。同一张卡最多发 2 次，重试计入请求预算并沿用该卡。",
-    "read_tasks_per_observation": 3,
-    "read_tasks_per_round": 6
+    "read_tasks_per_observation": 5,
+    "read_tasks_per_round": 10
   },
   "stop_conditions": {
     "no_new_fact_rounds": 2,

@@ -156,7 +156,13 @@ def build_planning_context(
     if playbook:
         candidates: list[str] = []
         if round_index == 0:
-            candidates.extend(playbook.first_round)
+            if opportunity.track.value == "academic":
+                # Person-first round 0: anchor identity (Q01) and author methods/papers (Q02)
+                # before broadening to shared instruments, funding, and campus-wide cards (Q03-Q06).
+                person_anchor = [cid for cid in playbook.first_round if cid in ("Q01", "Q02")]
+                candidates.extend(person_anchor or playbook.first_round)
+            else:
+                candidates.extend(playbook.first_round)
         else:
             if opportunity.track.value == "academic":
                 # A first-round reserve defers coverage, even when a gap card

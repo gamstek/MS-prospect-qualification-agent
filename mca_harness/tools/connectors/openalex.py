@@ -21,7 +21,12 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
 from ..academic_funding import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
-from ..academic_identity import author_metadata_lines, author_name_keys
+from ..academic_identity import (
+    author_metadata_lines,
+    author_name_keys,
+    discovery_pinyin_variants,
+    latin_name_variants,
+)
 from ..academic_institution import verified_institution_domains
 from .base import (
     BaseConnector,
@@ -175,23 +180,70 @@ class OpenAlexConnector(BaseConnector):
                     routing.update(provider="openalex_author_institution",
                                    reason="主题检索未核实署名，复查同一作者与机构")
                     response = retried
+            matched_initial = [
+                work for work in self._works_of(response.json())
+                if response.status == 200 and self._matched_authorship(
+                    work, author, institution_id, author_id,
+                )
+            ] if institution_id else []
+            oa_initial = sum(
+                1 for work in matched_initial
+                if isinstance(work, Mapping)
+                and ((work.get("open_access") or {}).get("is_oa") is True)
+                and bool(work.get("abstract_inverted_index"))
+            )
             if (institution_id and not author_id and request.card_id == "Q02"
                     and response.status == 200
-                    and not any(self._matched_authorship(work, author, institution_id)
-                                for work in self._works_of(response.json()))
-                    and (profiles := fetch(self._author_url(author))) is not None):
-                routing.update(provider="openalex_author_id",
-                               reason="原始署名检索未核实，按作者索引与机构复查")
-                if profiles.status != 200:
-                    response = profiles
-                elif candidate := self._top_author_profile(profiles.json(), author, institution_id):
-                    alternate = self._search_url(request, ctx, primary, author=author,
-                        institution=institution, institution_id=institution_id,
-                        institution_names=institution_names, include_topic=include_topic,
-                        author_id=candidate)
-                    if (retried := fetch(alternate)) is not None:
-                        author_id = candidate
-                        response = retried
+                    and (len(matched_initial) < 5 or oa_initial < 3)):
+                # Generalize author discovery across romanized spelling variants
+                # (e.g., joined vs hyphenated given name) and OpenAlex author profiles
+                # so one spelling variant does not hide the researcher's main OA works.
+                search_candidates = list(util.distinct_ordered((
+                    author,
+                    *discovery_pinyin_variants(str(request.entity.get("canonical_name") or "")),
+                    *latin_name_variants(author),
+                )))
+                profile_records: list[dict[str, Any]] = []
+                for candidate_name in search_candidates[:3]:
+                    if not candidate_name or util.has_cjk(candidate_name):
+                        continue
+                    profiles = fetch(self._author_url(candidate_name, include_affiliations=True))
+                    if profiles is None:
+                        break
+                    if profiles.status == 200:
+                        profile_records.extend(self._works_of(profiles.json()))
+                if profile_records:
+                    candidate, discovered_variants = self._top_author_profile_with_variants(
+                        {"results": profile_records}, search_candidates, institution_id,
+                    )
+                    if discovered_variants:
+                        routing["discovered_author_variants"] = list(discovered_variants)
+                    if candidate:
+                        routing.update(
+                            provider="openalex_author_id",
+                            reason="按作者索引与多拼写变体归并同机构论文",
+                        )
+                        alternate = self._search_url(
+                            request, ctx, primary, author=author,
+                            institution=institution, institution_id=institution_id,
+                            institution_names=institution_names, include_topic=include_topic,
+                            author_id=candidate,
+                        )
+                        if (retried := fetch(alternate)) is not None and retried.status == 200:
+                            retried_matched = [
+                                w for w in self._works_of(retried.json())
+                                if self._matched_authorship(w, author, institution_id, candidate)
+                            ]
+                            retried_oa = sum(
+                                1 for w in retried_matched
+                                if isinstance(w, Mapping)
+                                and ((w.get("open_access") or {}).get("is_oa") is True)
+                                and bool(w.get("abstract_inverted_index"))
+                            )
+                            if (len(retried_matched) >= len(matched_initial)
+                                    or retried_oa > oa_initial):
+                                author_id = candidate
+                                response = retried
         except Exception as exc:
             return self._failure(request, sources, "degraded", f"OpenAlex 请求失败: {exc}",
                                  started, request_count=request_count)
@@ -246,6 +298,41 @@ class OpenAlexConnector(BaseConnector):
                         identifiers={**item.identifiers, "academic_need_topic": topic},
                         notes="主题检索所得文献摘要，用于需求预研。")
                     documents.append(ToolDocument(document=document, text=citation_text))
+        if request.card_id == "Q02" and institution_id and len(items) > 1:
+            from ...academic_papers import paper_task_priority
+
+            oa_friendly_prefixes = (
+                "10.1038/",
+                "10.48550/arxiv.",
+                "10.1007/",
+                "10.3390/",
+                "10.1371/",
+                "10.1039/",
+                "10.1088/",
+            )
+
+            def _oa_readability_rank(item: ObservationItem) -> int:
+                doi = str((item.identifiers or {}).get("doi") or "").lower()
+                is_oa = bool((item.raw or {}).get("is_oa"))
+                friendly = any(doi.startswith(prefix) for prefix in oa_friendly_prefixes)
+                if is_oa and friendly:
+                    return 0
+                if friendly:
+                    return 1
+                if is_oa:
+                    return 2
+                return 3
+
+            items.sort(
+                key=lambda item: (
+                    _oa_readability_rank(item),
+                    -paper_task_priority(item),
+                    0 if item.snippet else 1,
+                    item.rank or 999,
+                )
+            )
+            for new_rank, item in enumerate(items, start=1):
+                item.rank = new_rank
         if not items:
             per_source = {
                 sid: source_status(sid, ObsStatus.EMPTY, count=0) for sid in sources
@@ -450,7 +537,7 @@ class OpenAlexConnector(BaseConnector):
         return f"{self.base_url.rsplit('/', 1)[0]}/institutions?{urlencode(params)}"
 
     def _author_url(self, author: str, *, include_affiliations: bool = False) -> str:
-        fields = "id,display_name,display_name_alternatives,last_known_institutions"
+        fields = "id,display_name,display_name_alternatives,works_count,last_known_institutions"
         if include_affiliations:
             fields += ",affiliations"
         params = {"search": author, "per_page": "10",
@@ -611,33 +698,71 @@ class OpenAlexConnector(BaseConnector):
         return {key: tuple(util.distinct_ordered(ids)) for key, ids in matches.items()}
 
     @classmethod
-    def _top_author_profile(
-        cls, payload: Any, author: str, institution_id: str, *, eligible_ids: tuple[str, ...] = (),
-    ) -> str:
-        """Prefer the input unit and literal name, using provider rank to break ties."""
-        expected = author_name_keys(author)
-        literal = util.norm_for_match(author).casefold()
+    def _top_author_profile_with_variants(
+        cls,
+        payload: Any,
+        author_candidates: Sequence[str],
+        institution_id: str,
+        *,
+        eligible_ids: tuple[str, ...] = (),
+    ) -> tuple[str, tuple[str, ...]]:
+        """Select the best matching same-institution OpenAlex author profile and collect
+        all romanized spelling variants observed on that profile.
+        """
+        expected: set[str] = set()
+        literals: set[str] = set()
+        for candidate in author_candidates:
+            if not candidate:
+                continue
+            expected.update(author_name_keys(candidate))
+            literals.add(util.norm_for_match(candidate).casefold())
         institution_url = f"https://openalex.org/{institution_id}"
-        ranks: dict[str, tuple[bool, bool, bool, int]] = {}
+        ranks: dict[str, tuple[bool, bool, bool, int, int]] = {}
+        variants_by_id: dict[str, list[str]] = {}
         for position, record in enumerate(cls._works_of(payload)):
             identifier = re.fullmatch(_AUTHOR_ID, str(record.get("id") or ""))
             if not identifier or (eligible_ids and identifier[1] not in eligible_ids):
                 continue
-            names = (record.get("display_name"), *(record.get("display_name_alternatives") or ()))
-            if not any(expected & author_name_keys(str(name or "")) for name in names):
+            names = [
+                str(name).strip()
+                for name in (record.get("display_name"), *(record.get("display_name_alternatives") or ()))
+                if isinstance(name, str) and str(name).strip()
+            ]
+            if not any(expected & author_name_keys(name) for name in names):
                 continue
             units = record.get("last_known_institutions") or ()
             history = (row.get("institution") for row in record.get("affiliations") or ()
                        if isinstance(row, Mapping))
+            works_count = int(record.get("works_count") or 0)
             rank = (
                 any(isinstance(unit, Mapping) and unit.get("id") == institution_url for unit in units),
                 any(isinstance(unit, Mapping) and unit.get("id") == institution_url for unit in history),
-                any(util.norm_for_match(str(name or "")).casefold() == literal for name in names),
+                any(util.norm_for_match(name).casefold() in literals for name in names),
+                works_count,
                 -position,
             )
             key = identifier[1]
-            ranks[key] = max(rank, ranks.get(key, rank))
-        return max(ranks, key=ranks.__getitem__, default="")
+            if key not in ranks or rank > ranks[key]:
+                ranks[key] = rank
+            matched_names = [
+                name for name in names
+                if not util.has_cjk(name) and (expected & author_name_keys(name))
+            ]
+            variants_by_id.setdefault(key, []).extend(matched_names)
+        best = max(ranks, key=ranks.__getitem__, default="")
+        if not best:
+            return "", ()
+        return best, tuple(util.distinct_ordered(variants_by_id.get(best, ())))
+
+    @classmethod
+    def _top_author_profile(
+        cls, payload: Any, author: str, institution_id: str, *, eligible_ids: tuple[str, ...] = (),
+    ) -> str:
+        """Prefer the input unit and literal name, using provider rank to break ties."""
+        best, _ = cls._top_author_profile_with_variants(
+            payload, (author,), institution_id, eligible_ids=eligible_ids,
+        )
+        return best
 
     @staticmethod
     def _institution_names(record: Mapping[str, Any]) -> tuple[str, ...]:

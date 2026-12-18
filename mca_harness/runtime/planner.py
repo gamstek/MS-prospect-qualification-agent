@@ -65,10 +65,14 @@ class _SafeDict(dict):
 
 
 def render_template(template: str, fields: dict[str, Any]) -> str:
+    from .query_guard import clean_rendered_query
+
     try:
-        return template.format_map(_SafeDict(fields)).strip()
+        rendered = template.format_map(_SafeDict(fields)).strip()
     except (ValueError, IndexError):
-        return template.strip()
+        rendered = template.strip()
+    cleaned, _ = clean_rendered_query(rendered)
+    return cleaned
 
 
 def entity_fields(entity: Entity, opportunity: Opportunity) -> dict[str, Any]:

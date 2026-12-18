@@ -1,6 +1,6 @@
-"""Tests for mca_harness.decision.scoring (V2 §4 anchors, S/L/U, gate).
+"""Tests for mca_harness.decision.scoring (业务设计 §4 anchors, S/L/U, gate).
 
-Includes the V2 §5 acceptance example:
+Includes the 业务设计 §5 acceptance example:
 85% of weight evidenced -> L=63, missing willingness 15% -> U=78,
 willingness anchor 3 -> total 72, anchor 1 -> total 66.
 """
@@ -232,8 +232,8 @@ def example_claims_85pct() -> list[Claim]:
 DOCUMENTS = docs_for("D-1")
 
 
-class V2ExampleTest(unittest.TestCase):
-    """V2 §5: 85% coverage L=63, U=78; willingness 3 -> 72, 1 -> 66."""
+class BusinessScoringExampleTest(unittest.TestCase):
+    """业务设计 §5: 85% coverage L=63, U=78; willingness 3 -> 72, 1 -> 66."""
 
     def test_lower_upper_and_coverage(self):
         score = scoring.evaluate_opportunity(make_opp(), example_claims_85pct(), DOCUMENTS, CFG, now=NOW)

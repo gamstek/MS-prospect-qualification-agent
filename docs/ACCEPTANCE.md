@@ -1,11 +1,11 @@
 # 验收记录
 
 本文件记录实现完成后可复现的验收结果，包括测试清单、技术设计 §8.3 场景对照、公开记录回归、
-演示批次与未测量项。命令均在项目根 `E:\材料科学项目` 执行。自动回归与真实在线批次分别记录。
+演示批次与未测量项。命令均在项目根目录执行。自动回归与真实在线批次分别记录。
 
 前五节保留历史验收记录。当时的置信等级已移除。当前覆盖匹配、同源和分档的测试见 `test_verifier.py`、`test_source_independence.py` 和 `test_tiers.py`。
 
-解释器：`C:\Users\admin\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`
+解释器：项目虚拟环境 Python 3.10+（推荐 `.venv/Scripts/python.exe` 或 `.tools/chainlit-venv/Scripts/python.exe`，
 （Python 3.12，openpyxl 3.1.5；`pypdf` 仅构建期需要）。若你的环境不同，把 `python` 换成对应解释器即可。
 
 ## 1. 测试清单（593 例通过）
@@ -17,7 +17,7 @@
 | `tests/test_tools.py` | 113 | 状态六态聚合、逐源计数、重试、预算预检、幂等、离线夹具主体/来源门控、HTML/PDF/JSON 读取、策略域、Crossref 作者/机构字段查询与作者后过滤 |
 | `tests/test_mcp_client.py` | 16 | MCP stdio 握手、tools/list、tools/call、三层错误、超时/崩溃、真实 paper-search 探测（可选） |
 | `tests/test_verifier.py` | 54 | 四步核验、理由码、读取层级上限、集团口径、设备表 3/4/5 门、冲突、资格、时间窗 |
-| `tests/test_scoring.py` | 42 | 七维锚点、S/L/U、覆盖率、V2 算例 63/78/72/66、缺证留空、0 分反证、设备门槛、集团限制 |
+| `tests/test_scoring.py` | 42 | 七维锚点、S/L/U、覆盖率、业务设计算例 63/78/72/66、缺证留空、0 分反证、设备门槛、集团限制 |
 | `tests/test_confidence.py` | 34 | 来源独立性、同 DOI/转载/论文+新闻、manual 转录上限、冲突降置信 |
 | `tests/test_tiers.py` | 22 | 70/40 边界、硬排除、截止当日复核、临近截止排序 |
 | `tests/test_gap.py` | 17 | 缺口来源、权重顺序、建议卡、优先级、稳定 gap_id |
@@ -109,7 +109,7 @@ python scripts/capture_public_records.py     # 抓取并保存 meta/text/raw（�
 python scripts/annotate_public_records.py    # 校验引文逐字命中 text.txt 后写 claims.json
 ```
 
-## 4. 评分与置信回归（V2 §4/§5）
+## 4. 评分与置信回归（业务设计 §4/§5）
 
 | 规则 | 期望 | 实测 |
 | - | - | - |
@@ -202,4 +202,4 @@ backend=bundled, server.name=mca-paper-search, protocol_version=2025-11-25, tool
 
 裴永茂和中金岭南的最终报告均通过严格发布校验。两批均留在待验证，证据覆盖率分别为 20% 和 15%。复制冻结批次并重新出报告时，快照 ID、证据摘要、摘要及分轨报告内容均一致，仅更新报告生成时间。
 
-本轮的公开小样本用于验证来源、证据归口、可定位性和冻结报告。正式影子评估需独立的人工标注留出集、同预算基线和计时。V2 原页附件索引可核对权重和阈值，当前可访问接口只返回索引单元格，原 Excel 公式用例尚未重跑。
+本轮的公开小样本用于验证来源、证据归口、可定位性和冻结报告。正式影子评估需独立的人工标注留出集、同预算基线和计时。业务设计原页附件索引可核对权重和阈值，当前可访问接口只返回索引单元格，原 Excel 公式用例尚未重跑。

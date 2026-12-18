@@ -1,4 +1,4 @@
-"""Deterministic scoring of one opportunity (V2 §4 / technical design §4).
+"""Deterministic scoring of one opportunity (业务设计 §4 / technical design §4).
 
 Rules implemented here:
 
@@ -495,7 +495,7 @@ def _qualification_detail(
                 elif (entity is not None
                       and _attr(entity, "canonical_name", "")
                       and _attr(entity, "primary_unit", "")):
-                    # V2 §1: the input roster only needs name + unit to be
+                    # 业务设计 §1: the input roster only needs name + unit to be
                     # disambiguated; a public homepage is an evidence upgrade,
                     # not an intake precondition.
                     result["status"] = "pass"

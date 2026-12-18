@@ -56,10 +56,11 @@ def _matches_name(value: str, record: Mapping) -> bool:
 class CompanySiteConnector(BaseConnector):
     connector_type = "company_site_directory"
 
-    def __init__(self, *, sources: Mapping, transport=None, timeout: float = 8) -> None:
+    def __init__(self, *, sources: Mapping, transport=None, provider=None, timeout: float = 8) -> None:
         super().__init__(source_ids=tuple(sources))
         self.sources = dict(sources)
         self.transport = transport or urllib_transport
+        self.provider = provider
         self.timeout = timeout
 
     def capability(self) -> dict:
@@ -92,7 +93,67 @@ class CompanySiteConnector(BaseConnector):
 
     def supports_search(self, request: SearchRequest) -> bool:
         company, units, _scoped = self._scope(request)
-        return bool(company and units)
+        if company and units:
+            return True
+        if (self.provider is not None and request.track == "industry" and request.card_id == "Q08"
+                and str(request.entity.get("canonical_name") or "").strip()):
+            return True
+        return False
+
+    def _search_via_provider(self, request: SearchRequest, ctx: ConnectorContext,
+                             source_id: str, payload: dict) -> ToolResult:
+        name = str(request.entity.get("canonical_name") or "").strip()
+        execution = str(request.opportunity.get("execution_unit") or "").strip()
+        site = str(request.opportunity.get("site") or "").strip()
+        scope_hint = execution or site
+        parts = [name]
+        if scope_hint and scope_hint not in name:
+            parts.append(scope_hint)
+        parts.append("官网 研发 实验室 中试 检测")
+        query = " ".join(parts)
+        limit = max(1, min(request.max_results, 10))
+        payload["discovery_routes"] = {source_id: {"provider": "company_site_web_discovery",
+                                                    "query": query}}
+        if self.provider is None or not getattr(self.provider, "is_configured", lambda: True)():
+            return self._result(source_id, ObsStatus.BLOCKED, payload, 0,
+                                error="缺少通用网页发现凭据，无法动态发现企业官网")
+        try:
+            response = self.provider.search(query, count=limit)
+        except Exception as exc:  # pragma: no cover - defensive fallback
+            return self._result(source_id, ObsStatus.DEGRADED, payload, 1, error=str(exc))
+        if response.status is not ObsStatus.OK:
+            return self._result(source_id, response.status, payload, 1, error=response.error)
+        items = []
+        seen: set[str] = set()
+        for hit in response.hits:
+            url = str(getattr(hit, "url", "") or "").strip()
+            title = util.norm_text(str(getattr(hit, "title", "") or ""))
+            if not url or not title or not is_public_result(url):
+                continue
+            if ctx.policy is not None and not ctx.policy.domain_allowed(url):
+                continue
+            key = util.url_key(url)
+            if key in seen:
+                continue
+            seen.add(key)
+            host = urlsplit(url).hostname or ""
+            identifiers = {"discovery_domain": host, "discovery_route": "company_site_web_discovery",
+                           "entity_site": True}
+            if scope_hint:
+                identifiers["candidate_execution_unit"] = scope_hint
+            items.append(build_item(
+                title=title, url=url, source_id=source_id,
+                publisher=str(getattr(hit, "site_name", "") or name),
+                source_family=f"web:{host}", doc_type=DocType.NEWS,
+                access_level=AccessLevel.METADATA,
+                publish_date=getattr(hit, "published_at", None),
+                snippet=str(getattr(hit, "snippet", "") or ""),
+                rank=len(items) + 1, identifiers=identifiers))
+            if len(items) >= limit:
+                break
+        if items:
+            return self._result(source_id, ObsStatus.OK, payload, 1, items=items)
+        return self._result(source_id, ObsStatus.EMPTY, payload, 1)
 
     def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
         guard = self.offline_guard(request, ctx)
@@ -102,6 +163,9 @@ class CompanySiteConnector(BaseConnector):
         payload = request.to_dict()
         company, units, scoped = self._scope(request)
         if not company or not units:
+            if (self.provider is not None and request.track == "industry" and request.card_id == "Q08"
+                    and str(request.entity.get("canonical_name") or "").strip()):
+                return self._search_via_provider(request, ctx, source_id, payload)
             return self._result(source_id, ObsStatus.BLOCKED, payload, 0,
                                 error="未登记此公司或执行单元的站内检索")
         endpoint = str(company["search_url"])

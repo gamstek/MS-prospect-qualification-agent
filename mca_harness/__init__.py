@@ -7,7 +7,7 @@ unlock workbook import/export and PDF text extraction.
 
 Design documents (repository root):
 
-* ``材料领域潜在商业客户发掘 Agent 设计方案 V2.md``  -- business contract
+* ``材料领域潜在商业客户发掘 Agent 设计方案.md``  -- business contract
 * ``材料客户发掘 Agent 与 Harness 技术设计.md``      -- runtime contract
 * ``Paper_Search_MCP_ARS_Architecture_Review.md``   -- reference architecture
 """
