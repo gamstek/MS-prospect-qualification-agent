@@ -18,7 +18,7 @@ Two input families are recognised:
 
 Sheets whose title names a supplier / partner-customer / benchmark list
 (``供应商``、``合作客户``、``对标``…) are accepted as input but recorded as
-*unsupported* rows, as required by V2 §1.
+*unsupported* rows, as required by 业务设计 §1.
 
 The only third-party dependency is ``openpyxl`` (optional; a clear
 :class:`mca_harness.errors.InputError` is raised when it is missing).  Pasted
@@ -113,7 +113,7 @@ _INDUSTRY_SUPPORT_COLUMNS = ("main_direction", "stock_code", "revenue",
 # --------------------------------------------------------------------------- #
 @dataclass
 class SamplingConfig:
-    """Configurable first-round sampling (V2 §1 “100/20/4” defaults)."""
+    """Configurable first-round sampling (业务设计 §1 “100/20/4” defaults)."""
 
     enabled: bool = True
     threshold: int = _DEFAULT_THRESHOLD
@@ -849,7 +849,7 @@ def _plan_sampling(entities: Sequence[Entity], sampling: SamplingConfig) -> _Sam
             picked_ids.add(entity.entity_id)
             picked_by_track[entity.track.value] = picked_by_track.get(entity.track.value, 0) + 1
 
-    # 1) low-publicity quota first -- round robin across strata (V2 “小层轮换”)
+    # 1) low-publicity quota first -- round robin across strata (业务设计“小层轮换”)
     quota = min(sampling.low_publicity_quota, low_total, target)
     low_by_stratum = {
         key: [e for e in strata_map[key] if _is_low_publicity(e)]
@@ -990,7 +990,7 @@ def _plan_sampling(entities: Sequence[Entity], sampling: SamplingConfig) -> _Sam
 # --------------------------------------------------------------------------- #
 def plan_batch_sampling(entities: Sequence[Entity], sampling: SamplingConfig | None = None,
                         *, config: Any | None = None) -> "_SamplePlan":
-    """Plan batch sampling with the supplied rules, falling back to V2 defaults.
+    """Plan batch sampling with the supplied rules, falling back to business design defaults.
 
     The batch owner must call this **once over all tracks** so "first 20 of the
     batch" is not multiplied by the number of input files.

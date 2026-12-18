@@ -6,9 +6,8 @@
 
 ## 0. 工作方式
 
-- 解释器：`C:\Users\admin\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe`
-  （已装 openpyxl；`pandas` 版本行为特殊，尽量不用）。
-- 仓库根：`E:\材料科学项目`。包：`mca_harness/`。测试：`tests/`，用**标准库 unittest**，不装 pytest。
+- 解释器：项目虚拟环境 Python 3.10+（推荐 `.venv/Scripts/python.exe` 或 `.tools/chainlit-venv/Scripts/python.exe`）。
+- 仓库根：项目根目录。包：`mca_harness/`。测试：`tests/`，用**标准库 unittest**，不装 pytest。
 - 测试不访问网络。所有外部响应通过 fixture 或依赖注入。运行测试示例：
   `python -m unittest tests.test_scoring -v`（在仓库根执行）。
 - 除 `openpyxl`（可选）与构建期 `pypdf`（只允许出现在 `scripts/`）外，**只允许标准库**。
@@ -117,7 +116,7 @@ store.list_observations(run_id, opportunity_id=None); store.next_opportunity_seq
 }]}
 ```
 
-基线卡 Q01–Q26 对应 V2 §3.6，当前补查卡扩展至 Q30。`query_templates` 使用 `str.format` 模板。可选的 `source_queries` 用已在本卡声明的 S 编号作为键，为该来源提供单独的查询模板。常用占位符包括 `{name} {legal_name} {unit} {site} {material} {direction} {project_ref} {project_title} {buyer} {doi} {instrument} {sample}`。
+基线卡 Q01–Q26 对应 业务设计 §3.6，当前补查卡扩展至 Q30。`query_templates` 使用 `str.format` 模板。可选的 `source_queries` 用已在本卡声明的 S 编号作为键，为该来源提供单独的查询模板。常用占位符包括 `{name} {legal_name} {unit} {site} {material} {direction} {project_ref} {project_title} {buyer} {doi} {instrument} {sample}`。
 `track` 用 `both` 表示两轨共用，`judgment_keys` 取 `config/rubric.v1.json` 已登记的键。
 
 ### 3.2 `config/sources/sources.v1.json`（任务 A1 拥有）
@@ -135,8 +134,8 @@ store.list_observations(run_id, opportunity_id=None); store.next_opportunity_seq
   "notes": "自动访问需遵守站点条款与速率；只有已适配来源进入可调用集合。"
 }]}
 ```
-基线编号（S01–S28 中保留的 22 个）全部保留，名称与 URL 基本沿用 V2 §3.6 索引；其余实现来源使用
-独立编号登记；`connector` 决定工具层用哪个适配器。接入新来源的步骤见 `docs/SOURCE_ACTIVATION.md`。
+基线编号（S01–S28 中保留的 22 个）全部保留，名称与 URL 基本沿用 业务设计 §3.6 索引；其余实现来源使用
+独立编号登记；`connector` 决定工具层用哪个适配器。来源清单与维护说明见 `docs/DATA_SOURCES.md`。
 
 ### 3.3 `config/playbooks/{academic,industry}.v1.json`（任务 A2 拥有）
 
@@ -166,7 +165,7 @@ store.list_observations(run_id, opportunity_id=None); store.next_opportunity_seq
   "change_criteria": ["电化学通道占满或样品需受控环境，增加 XRD 可能无助于周转"],
   "cards": ["Q17"]}]}
 ```
-SC17–SC23 对应 V2 §6 七类材料场景原文。
+SC17–SC23 对应 业务设计 §6 七类材料场景原文。
 
 ### 3.5 `config/device_table/ciqtek_v2026_04.json`（任务 A2 拥有）
 
@@ -402,7 +401,7 @@ def evaluate_run(opportunities, claims_by_opp, documents, config, *, now=None,
                  entities=None) -> dict[str, OpportunityScore]
 def qualification_gate(opportunity, entity, claims, config) -> dict   # {"status": "pass|fail|pending", "reasons": [...], "revenue": ...}
 ```
-算法（必须与 V2 §4 一致）：
+算法（必须与业务设计 §4 一致）：
 - 使用 `status==accepted` 且属于同机会、同维度的 claim。`conflict` 维度待裁决后再评分。
 - 维度锚点从 5→0 依次判断，锚点 `a` 成立需：`a>=1` 时 `fact_classes` 全部有证据，
   `any_of` 至少一个（若有），去重后 claim 数 ≥ `min_claims`；`a==0` 需 `requires_rebuttal` 且存在反证；

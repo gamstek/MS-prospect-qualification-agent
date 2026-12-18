@@ -131,7 +131,7 @@ class GapSourceTest(unittest.TestCase):
         # 15-weight directions first (fixed dimension order breaks the tie)
         self.assertEqual(missing[0].dimension, Dimension.DIRECTION)
         self.assertGreaterEqual(missing[0].priority, missing[-1].priority)
-        # V2 §5: 按本轨权重排序补证，同权重按维度表顺序
+        # 业务设计 §5: 按本轨权重排序补证，同权重按维度表顺序
         track_value = make_opp().track.value
         track_weights = CFG.rubric.weights.get(track_value, {})
         weights = {

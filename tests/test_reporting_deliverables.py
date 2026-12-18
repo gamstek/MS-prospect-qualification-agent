@@ -1,6 +1,6 @@
-"""V2 business deliverables of the reporting layer (report + workbook).
+"""Business deliverables of the reporting layer (report + workbook).
 
-Offline, deterministic, fixture-driven tests for the fields that the V2 audit
+Offline, deterministic, fixture-driven tests for the fields that the business audit
 found missing from §2 / §3.3 / §3.4 / §5 / §6 / §8 and from the workbook:
 
 * procurement decision roles + opportunity stage/site/buyer/project_ref (§2);

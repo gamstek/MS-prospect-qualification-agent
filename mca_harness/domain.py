@@ -1,6 +1,6 @@
 """Domain model: batches, entities, opportunities, tasks, evidence, decisions.
 
-Field names follow the business (V2) and runtime (technical design) contracts.
+Field names follow the business design and runtime (technical design) contracts.
 Everything persisted by :mod:`mca_harness.store` is represented here; adapter
 and runtime modules must not invent parallel record shapes.
 

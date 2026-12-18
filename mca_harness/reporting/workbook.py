@@ -514,7 +514,7 @@ def _rows_tiered(scores: Any, entities: Any, opportunities: Any,
             qualification_text,
             risk,
             ordering_text,
-            # ---- V2 §5 business columns (appended, original order kept) ---- #
+            # ---- 业务设计 §5 business columns (appended, original order kept) ---- #
             str(getattr(opportunity, "buyer", "") or "") if opportunity is not None else "",
             _pain_summary(score, opportunity_claims),
             plan_text,

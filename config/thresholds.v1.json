@@ -1,6 +1,6 @@
 {
   "version": "1.4.3",
-  "note": "所有阈值、时间窗、预算与停止条件集中在此文件；批次启动时随规则摘要冻结。数值来自 V2 方案与技术设计的拟议初始值，可按成本与覆盖试验校准。",
+  "note": "所有阈值、时间窗、预算与停止条件集中在此文件；批次启动时随规则摘要冻结。数值来自 业务设计方案与技术设计的拟议初始值，可按成本与覆盖试验校准。",
   "time_windows": {
     "default_months": 36,
     "project_months": 60,
@@ -45,7 +45,7 @@
       "direction.in_period_batch_task",
       "direction.batch_hint"
     ],
-    "academic_hard_gate_note": "V2 §2 硬门槛：进入优先名单前，除身份可消歧外还必须有材料实验/平台任务类已核事实；仅有机构简介或方向提及只能进待验证。"
+    "academic_hard_gate_note": "业务设计 §2 硬门槛：进入优先名单前，除身份可消歧外还必须有材料实验/平台任务类已核事实；仅有机构简介或方向提及只能进待验证。"
   },
   "batch": {
     "large_batch_threshold": 150,

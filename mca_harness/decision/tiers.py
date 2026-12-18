@@ -1,4 +1,4 @@
-"""Tier assignment and per-track ranking (V2 §5 / technical design §5).
+"""Tier assignment and per-track ranking (业务设计 §5 / technical design §5).
 
 Order of decisions:
 
@@ -98,7 +98,7 @@ def _unresolved_conflict(score: OpportunityScore) -> bool:
 
 
 def _hard_gate_evidence(opportunity: Opportunity, claims: Sequence[Any], config: Any) -> bool:
-    """Academic hard gate for the priority list (V2 §2).
+    """Academic hard gate for the priority list (业务设计 §2).
 
     A roster row with identity + unit may be researched, but the priority list
     additionally requires a verified material-experiment/platform-task fact.
@@ -299,7 +299,7 @@ def rank_scores(scores: Any, opportunities: Any, config: Any, *,
 
 
 def representative_scores(scores: Any, opportunities: Any) -> dict[str, str]:
-    """One representative opportunity per entity (V2 §4: 代表单元).
+    """One representative opportunity per entity (业务设计 §4: 代表单元).
 
     Prefer a formal (complete) score, then total, latest evidence,
     pain and finally the smaller opportunity id for determinism.

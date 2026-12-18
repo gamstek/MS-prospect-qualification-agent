@@ -1,14 +1,14 @@
 # 设计条目 → 实现 → 验证 追溯表
 
-本表把业务方案 V2 与技术设计中的可验证要求逐条映射到代码与测试，便于研发评审按条目抽查。
+本表把业务设计方案 与技术设计中的可验证要求逐条映射到代码与测试，便于研发评审按条目抽查。
 路径均相对仓库根；测试文件在 `tests/`。行号会随实现演进变化，以模块与函数名为准。
 
-## 1. V2 业务方案
+## 1. 业务设计方案
 
-| V2 条目 | 要求要点 | 实现位置 | 验证 |
+| 业务设计条目 | 要求要点 | 实现位置 | 验证 |
 | - | - | - | - |
 | §1 输入校验 | 学术/产业两类名单；至少姓名或可唯一消歧简称；设备表可后补；供应商客户反查返回暂不支持；对象不明暂停受影响行 | `mca_harness/ingest.py`（表头识别、去重、待澄清、不支持表）、`app.create_run` | `tests/test_ingest.py`、`test_acceptance.MixedInputAndBanTests` |
-| §1 计数与回执 | 原始行 = 去重对象 + 重复合并 + 待澄清 + 暂不支持；机会拆分另计；>100 **批次级**首查 20（两轨保底、按实体占比分配）、预留 4 个低公开度、固定种子、未抽中写未评估 | `ingest.py` `_plan_sampling/plan_batch_sampling`、`app.create_run` 合并后统一抽样；`config/thresholds.v1.json` batch | `test_ingest.py`（真实 dataset 回执闭合）、`test_fixes.IntakeFixesTests.test_batch_sampling_is_global_across_tracks`、E2E |
+| §1 计数与回执 | 原始行 = 去重对象 + 重复合并 + 待澄清 + 暂不支持；机会拆分另计；>150 **批次级**首查 20（两轨保底、按实体占比分配）、预留 4 个低公开度、固定种子、未抽中写未评估 | `ingest.py` `_plan_sampling/plan_batch_sampling`、`app.create_run` 合并后统一抽样；`config/thresholds.v1.json` batch | `test_ingest.py`、`test_fixes.IntakeFixesTests.test_batch_sampling_is_global_across_tracks`、E2E |
 | §1 时间口径 | 截止日 T；默认 36 个月，项目/背景最多 60 个月，两端含当日 | `util.window_start/in_window`；`config/thresholds` time_windows；`evidence/verifier.window_months_for` | `tests/test_core.py` 日期窗、`test_verifier.py` 时间窗 |
 | §2 画像与排除 | 学术=人/PI，有材料实验或平台任务；产业=法人/基地，营收≥5 亿；硬门槛与硬排除；只关机会不关机构 | `ingest.py` 身份与 attrs、`decision/scoring.qualification_gate`、`decision/tiers.tier_for` | `test_scoring.py`、`test_tiers.py`、`test_acceptance` 禁联与资格用例 |
 | §3.1 六入口 | 人/任务/样品流/钱/资产/生产监管六类入口对应检索卡 | `config/cards/cards.v1.json` Q01–Q26 与来源映射；`docs/DATA_SOURCES.md` | 配置加载强校验（`test_core.ConfigTests`）+ 卡片内容脚本核对 |
@@ -16,8 +16,8 @@
 | §3.3 六条搜索 | 两轮查询（先买方/作者，后编号/相反事件） | `runtime/planner.py` 卡片模板渲染 + 采购机会优先 Q15/Q14；`runtime/runner.py` 定向补查 | `test_acceptance.ClosedLotTests`、E2E |
 | §3.4 扩大与停止 | 同源重复 `S_REPEAT_SOURCE`、连续无新增、访问/预算/墙钟 `S_CUTOFF_REACHED`、禁联/窗口终结立即停止、结论可复核即停止 | `runtime/runner.py` stop conditions；`config/thresholds` stop_conditions | `test_acceptance`（预算、blocked、幂等）、`test_fixes`（截止/阶段机）、`test_tools.py` |
 | §3.5 公开记录检验 | 四条公开事件作为规则回归（中标关闭、预约规则≠积压、集团披露不落到基地、论文/新闻同源） | `fixtures/public_events/*` + `scripts/capture_public_records.py`、`scripts/annotate_public_records.py` | `test_acceptance.SameOriginalEventTests` / `GroupScopeTests` / `ClosedLotTests`；`test_verifier.py` |
-| §3.6 26 卡 / 29 源 | 卡号、任务名、双语模板、误判排查、来源能力 | `config/cards/cards.v1.json`、`config/sources/sources.v1.json` | `config.load_config` 强校验；`docs/DATA_SOURCES.md` |
-| §4 评分表 | 七维权重、0–5 锚点、S/L/U、覆盖率、0 分需反证、缺证留空、设备表 3/4/5 **严格门槛**（版本+行号+接口文档，5 分需联合验证）、集团口径限制 | `mca_harness/decision/{scoring,tiers,device}.py`、`config/rubric.v1.json`、`evidence/verifier.py` | `test_scoring.py`（V2 算例 63/78/72/66）、`test_tiers.py`、`test_verifier.py`、`test_fixes.StrictDeviceAndConflictTests` |
+| §3.6 30 卡 / 36 源 | 卡号（Q01–Q30）、任务名、双语模板、误判排查、来源能力（36 登记来源） | `config/cards/cards.v1.json`、`config/sources/sources.v1.json` | `config.load_config` 强校验；`docs/DATA_SOURCES.md` |
+| §4 评分表 | 七维权重、0–5 锚点、S/L/U、覆盖率、0 分需反证、缺证留空、设备表 3/4/5 **严格门槛**（版本+行号+接口文档，5 分需联合验证）、集团口径限制 | `mca_harness/decision/{scoring,tiers,device}.py`、`config/rubric.v1.json`、`evidence/verifier.py` | `test_scoring.py`（业务设计算例 63/78/72/66）、`test_tiers.py`、`test_verifier.py`、`test_fixes.StrictDeviceAndConflictTests` |
 | §4 绑定证据 | 每分值绑定本机会同维度记录，保留证据 ID、机会、原件、来源类型、URL、定位、日期、事实、判断键、支持或反证及适用单元 | `domain.Claim`、`store` 表结构、`reporting/report.py` §3.4/§4 | `test_reporting.py`、E2E 报告含 `C-` 证据 ID |
 | §5 三档与排序 | 优先/待验证/排除；硬排除优先；优先需窗口在研/意向/征集 + 资格 + 学术材料实验硬门槛；排序五键；无正式分排档末；同对象代表机会 | `decision/tiers.py`（`tier_for/_hard_gate_evidence/representative_scores`）、`reporting/report.py` §5 | `test_tiers.py`、`test_acceptance.BoundaryTests.test_tier_boundaries`、`test_fixes.WindowLifecycleTests`、`test_reporting_deliverables` |
 | §5 补证队列 | 先主体/窗口/禁项，再高权重缺维；保留停止原因 | `evidence/gap.py`、`reporting/report.py` §8 | `test_gap.py`、E2E 报告 §8 |
@@ -90,4 +90,14 @@
 | 客观分析报告 | `reporting/analysis.py` 结论三态/证据/限制；`reporting/publish.py` 发布校验 | `test_analysis.py`、`PublicationTests` |
 | 结构化运行日志 | `store.list_event_rows` + `reports/run_journal.jsonl` + `metrics.json` | `PublicationTests` |
 | 模型失败/工具失败降级 | ReAct fallback、runner 重试/熔断、报告校验拒绝发布 | 同上；`test_agentic` 错误注入 |
-| 不做交互层 | 不新增 TUI/daemon/session/EventsBus/前端；CLI 批处理保留 | 本文件与 ARCHITECTURE-STATUS §9 |
+| 本地浏览器交互层 | `chainlit_app.py`、`chainlit_history_store.py`、`chainlit_followup.py`（与 CLI 批处理共用 `app.py`） | `tests/test_chainlit_*.py` |
+
+## 6. 检索排序、七维语义复核与售前交付追溯（2026-12 更新）
+
+| 能力项 | 实现位置 | 验证 |
+| --- | --- | --- |
+| 混合检索、相关性过滤、低收益换路与学术关系回查 | `runtime/hybrid_retrieval.py`、`runtime/retrieval_relevance.py`、`runtime/retrieval_routes.py`、`runtime/academic_relations.py`、`runtime/gap_search.py` | `test_hybrid_retrieval.py`、`test_retrieval_relevance.py`、`test_retrieval_routes.py`、`test_academic_relations.py`、`test_retrieval_dag.py` |
+| 本机多语言 E5 向量重排、长文分块选段与可选 mMARCO 跨编码器精排 | `runtime/local_embedding.py`、`runtime/cross_encoder.py`、`runtime/passage_ranking.py`、`runtime/read_ranking.py`、`scripts/install_read_embedding.py`、`scripts/install_read_reranker.py` | `test_local_ranking.py`、`test_cross_encoder.py`、`test_passage_semantic_recall.py`、`test_read_gap_ranking.py` |
+| 软化前置筛选、边缘候选复判、拒绝审计与单次核验补救 | `runtime/candidate_review.py`、`runtime/lead_review.py`、`runtime/rejection_audit.py`、`runtime/verification_recovery.py` | `test_candidate_review.py`、`test_lead_review.py`、`test_rejection_recheck.py`、`test_verification_recovery.py`、`test_soft_admission.py`、`test_admission_dag.py` |
+| 自动化边界降级、财报表头核验与七维 44 键独立语义复核 | `evidence/automation_scope.py`、`evidence/financial_tables.py`、`evidence/verifier.py`、`runtime/semantic_claims.py`、`runtime/semantic_review.py` | `test_evidence_scope_downgrade.py`、`test_semantic_claims.py`、`test_semantic_equivalence.py`、`test_seven_equivalence.py` |
+| 售前初评、七维雷达图与报告人工复核声明 | `reporting/presales.py`、`reporting/reader.py`、`reporting/radar.py`、`reporting/q_radar.py`、`reporting/workbook.py` | `test_presales_assessments.py`、`test_score_radar.py`、`test_information_signals.py` |

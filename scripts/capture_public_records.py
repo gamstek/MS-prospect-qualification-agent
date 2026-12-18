@@ -14,7 +14,7 @@ The script does **not** fabricate evidence.  For every record it stores:
 
 The China Government Procurement award page returned HTTP 403 on the capture
 date, so that fixture is a *manual transcription* of the facts recorded in the
-V2 design (project number, second tender, amount, award date); it is marked
+business design (project number, second tender, amount, award date); it is marked
 ``manual_transcription`` and subject to the verifier's anchor cap of four.
 
 Claims annotations live in ``claims.json`` files written by
@@ -231,10 +231,10 @@ def capture_ccgp_award() -> None:
             {"name": "中国科学院物理研究所", "role": "buyer", "track": "academic"},
         ],
         notes=("2026-11-25 抓取时官方页面返回 HTTP 403（直开不稳定），未取得原文正文。"
-               "本夹具为人工转录：只记录 V2 设计 §3.5 对同一条公告已记录的事实"
+               "本夹具为人工转录：只记录 业务设计 §3.5 对同一条公告已记录的事实"
                "（项目编号、第二次招标、中标公告日期与金额），不补写公告中未记录的中标人、型号或验收状态。"
                "用时须回官网复核同包后续更正与有效状态。"),
-        transcription_note=("来源：材料领域潜在商业客户发掘 Agent 设计方案 V2.md §3.5 公开事件表；"
+        transcription_note=("来源：材料领域潜在商业客户发掘 Agent 设计方案.md §3.5 公开事件表；"
                             "URL 与日期同表；未直接读取官方页面。"),
         http_status=403,
         content_type="text/html",
@@ -251,8 +251,8 @@ def capture_ccgp_award() -> None:
         "项目编号：OITC-G260571611。\n"
         "采购阶段：第二次招标的中标结果公告。\n"
         "金额：120 万元。\n"
-        "转录依据：设计方案 V2 §3.5 公开记录表对该公告的记录；不包含中标人、设备型号、"
-        "验收状态等 V2 未记录的信息。\n"
+        "转录依据：业务设计方案 §3.5 公开记录表对该公告的记录；不包含中标人、设备型号、"
+        "验收状态等 业务设计未记录的信息。\n"
     )
     write_event(event, text)
 

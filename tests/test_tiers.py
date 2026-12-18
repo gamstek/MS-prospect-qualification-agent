@@ -1,4 +1,4 @@
-"""Tests for mca_harness.decision.tiers (V2 §5 tiers and ordering)."""
+"""Tests for mca_harness.decision.tiers (业务设计 §5 tiers and ordering)."""
 
 from __future__ import annotations
 

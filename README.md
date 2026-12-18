@@ -2,7 +2,7 @@
 
 面向材料科学仪器与自主实验室售前研究团队的**宿主控制型证据研究与客户评估系统**。系统基于公开资料，按**学术**与**产业**双轨自动执行检索、回读、核验与七维评分，输出可回溯原件的候选分档、七维雷达图、结构化工作簿与人工复核清单。
 
-[业务设计 V2](<docs/材料领域潜在商业客户发掘 Agent 设计方案 V2.md>) · [技术设计](<docs/材料客户发掘 Agent 与 Harness 技术设计.md>) · [架构与实现](docs/ARCHITECTURE.md) · [数据契约](docs/CONTRACTS.md)
+[业务设计](<docs/材料领域潜在商业客户发掘 Agent 设计方案.md>) · [技术设计](<docs/材料客户发掘 Agent 与 Harness 技术设计.md>) · [架构与实现](docs/ARCHITECTURE.md) · [数据契约](docs/CONTRACTS.md)
 
 ---
 
@@ -102,7 +102,7 @@ flowchart LR
 ```text
 .
 ├── config/                 # 版本化业务规则（Q 卡、来源、双轨手册、评分表、阈值、策略）
-├── docs/                   # 业务设计 V2、技术设计、架构说明、数据契约、来源与修改记录
+├── docs/                   # 业务设计、技术设计、架构说明、数据契约、来源与修改记录
 ├── fixtures/               # 离线脱敏样例与回放清单
 ├── mca_harness/            # 核心 Python 包（runtime / tools / evidence / decision / reporting）
 ├── scripts/                # 本机嵌入/精排模型下载器、数据与试验脚本
@@ -238,7 +238,7 @@ $env:MCA_SKIP_DOTENV = '1'
 
 | 文档 | 内容 |
 | --- | --- |
-| [业务设计方案 V2](<docs/材料领域潜在商业客户发掘 Agent 设计方案 V2.md>) | 业务目标、双轨流程、七维评分表与准入规则 |
+| [业务设计方案](<docs/材料领域潜在商业客户发掘 Agent 设计方案.md>) | 业务目标、双轨流程、七维评分表与准入规则 |
 | [Agent 与 Harness 技术设计](<docs/材料客户发掘 Agent 与 Harness 技术设计.md>) | 分层架构、工具契约、账本事务、预算与审计规范 |
 | [架构与实现说明](docs/ARCHITECTURE.md) | 设计到代码模块映射、运行时状态机与内层循环 |
 | [数据契约](docs/CONTRACTS.md) | 结构化接口、事件、检索漏斗与输出字段契约 |
