@@ -509,6 +509,8 @@ def detect_track(path) -> str | None   # 学术表 / 企业表 / 混合
 * `reporting/estimates.py` 对本机会可回查条目逐句匹配冻结规则的判断键、必需事实类别、可选类别和时效。一个档位须由同一句独立支持，不跨引文或行拼接，不累计条数。信息等级只控制可用性。检索摘录与日期不明的材料至多支持 1 档，论文摘要至多 2 档，过期、未来、元数据、独立范围和缺少定位的条目不产生预估。引用中的模型提议值不参与。已截止或关闭的原采购窗口不据此推高意愿，有必需模块的集成维度不靠线索补档，集成 4–5 档仅沿用已核值。
 * 每维保留最高成立的新增预估及其来源，相同档位沿用原有材料顺序。详报在复核段落优先展示该条目。工作簿和 CSV 在同一行追加「线索预估档位（待核）」与「预估依据」，计分状态仍为未计分。未估分的材料继续留在复核队列。评分、资格、排序、窗口和正式覆盖率均不读取该值。
 * 卡片支持统计要求原件与问题的判断键匹配，每轴同卡计一次。跨卡取得的评分可在图上显示，不补记其他卡的首查或支持。首查按同机会、同卡任务的外部传输启动回执去重，文档回读与本地复核不能代替首查。仅有旧覆盖事件时标明历史口径，模拟另列。
+* 雷达图“依据 / 待查”按同机会、同维已核档位的 `claim_ids` 去重计数。每条引用均须通过原件与范围检查，反证 0 档同样保留依据数。缺档时列出该维待查主题，冲突时提示核对冲突。仅有回读、没有可核对首查记录时，图中标明缺少回执，报告保留逐卡明细。
+* 学术摘录中出现另一具名课题组时，后续省略主语的材料也按原主体切换处理，待目标重新具名后恢复。含试样或样品的逐件手动操作可作为待核工作量线索，单独出现最多预估痛点 1 档。仪器或设备购置费按金额与归属核对购买力，意愿需要独立的采购或建设表述。
 * 信息等级位于独立栏。信息覆盖为同机会各维中最高信息等级大于 L0 的维数和对应权重之和。独立范围不回填主机会。缺少信息视图的旧调用只能标示已核点。正式评分、信息等级和 Q 卡回执分别统计。简报、详报、Chainlit 预览与历史导入直接引用报告 PNG，前端不重新计算图形。已保存的历史附件不自动重绘。
 * 详细版列出本机会未形成评分的内部待核问题。已核 0 档不重复提问，冲突单列核对范围与日期，主体有歧义时只提示消歧。已排除、窗口终结、截止待结果或已过期的机会不生成这份清单。该步骤不调用模型、不发出联系请求。
 相关原文由正文链接访问，已定位的 PDF 可跳至对应页。
@@ -570,6 +572,18 @@ def export_csv_dir(dir_path, *, run, receipt, entities, opportunities, claims, d
 日期用 `YYYY-MM-DD` 文本，空值留空；不得写入公式（防外部内容当公式执行）。
 有复核行时，在原配置的工作表后追加「人工复核」。按机会列出执行单位、范围、冻结引用状态、维度、等级、来源、日期、位置、摘录、疑点、下一步、已知来源链接及可用的追溯编号。Excel 和 CSV 沿用同一组数据，外部文本另做公式前缀转义。旧调用不传画像时保持既有表结构。
 
+### 售前初评、检索改写和候选复判
+
+- `build_presales_assessments(run, config, views, *, traceable)` 按机会 ID 返回 `PresalesAssessment`。从同批次的实体、机会、评分、已核原件、观察和信息画像派生，拒绝串用其他主体或机会的档位。未取得可核出处的线索不得进入估值。旧快照不回填新字段。
+- `metrics.json` 的 `presales_assessments` 只含每机会的派生数值和状态。覆盖为百分数，`verified_weight` 表示已核，`available_weight` 包括可补空的估值，`information_weight` 表示信息覆盖。未达门槛的 `match_strength`、未齐七维的 `verified_total`、无法稳定判定的 `business_tier` 均为空。另有 `lower`、`upper`、`scope_verified`、`compliance`、`window`、`action`、`research_order`、`representative`。指标文件不写线索原文或链接。研究顺序按轨从 1 开始，停止项为空，不覆盖 `OpportunityScore.rank`。
+- `export_workbook` 和 `export_csv_dir` 接受可选 `presales_assessments` 映射，有记录时附「售前初评与行动」表。独立导出与发布使用相同快照、原件核对和初评逻辑。
+- 同一规划轮中，`available_cards` 逐卡声明 `search_mode` 和 `proposal_params`。必查卡改词只填 `query`，旧卡补查需含 `query`、`sources` 和 `revisit_basis`，受保护的首轮作者检索留给宿主。
+- 必查卡的 `sources` 缺省、为空或与原清单一致但顺序不同均沿用宿主清单。只允许附带与宿主同类型、同值的 `filters`、`year` 和 `max_results`。改变工具、增减或重复来源、改动其他参数时回退。词序和中文短语内空格可变，但须能按本卡词表和同机会画像完整、无歧义地解释，并通过主体和任务约束。
+- 完整首查中的 `query_sanitized` 事件以 `kind=rewrite_gate` 记录卡、模式、原因、词来源和 `normalizations`。三个 SHA-256 字段 `suggested_sha256`、`accepted_query_sha256`、`task_query_sha256` 分别对应模型建议、通过审查的改词和最终任务词。未采纳时没有采纳指纹，旧事件允许缺少新字段。按任务和来源联查 `upstream_request_started`、`actual_params.source_queries` 与 `discovery_routes`。没有来源最终词时只报告任务采用情况。
+- 学术网站正文的主、附引文分别定位。优先逐字匹配，排版恢复仅允许模型折行、汉字间空白和保留词边界的水平空白差异。只接受实际送达片段中唯一的原文位置，同一位置重复展示按一次计。返回原件连续字符和从 1 开始的正文坐标，不跨原件或原文行拼接。对 `DIR-MATERIAL-TASK` 拒绝明确指向他人操作的引文，排版恢复的主引文还须明确目标人或团队。摘要、论文和带专用定位的表格沿用原路径。
+- Q05 的 `evidence_followup_result` 在跨入口暂停时记录 `status=paused`、`reason=q05_cross_route_empty`、`consecutive_empty_projects`、`empty_threshold` 和 `paused_projects`。最后一项是本次候选生成中暂停的不同编号数，反复生成候选时不得累加推算节约的请求数。只按同批次、同机会、实际发送成功且观察明确为空的不同编号累计，跨入口、重试和恢复不重复计数。有效命中重置连续计数。
+- S29 试点限产业 Q08、Q27 和学术 Q27。候选放在 `actual_params.semantic_read_candidates`，不写常规命中。`semantic_review` 的 `kind=candidate_review` 记录候选编号、模型锚定任务、结果或回退原因和选中回读任务。每机会最多一批五项、一次模型请求和一份额外原件。按锚定任务和选中任务的模型、外查传输开始事件核实用量。没有模型、无可用额度或返回不合规均保留常规路径。
+
 ## 7. 运行时与 CLI（Lead 拥有，供参考）
 
 - `runtime/planner.py`：`Planner` 协议 + `HeuristicPlanner`（确定性，读 `item.raw["claims"]` 与关键词规则）
@@ -578,6 +592,13 @@ def export_csv_dir(dir_path, *, run, receipt, entities, opportunities, claims, d
 - `runtime/runner.py`：外层阶段机（受理→归属→编排→执行→核验→缺口→冻结→报告），
   每机会检查点、幂等、预算、停止条件、审计事件。
 - `cli.py`：`doctor / ingest / run / resume / report / export / accept / mcp-probe / fixtures`。
+
+### 7.1 可选的规划、阅读和补证字段
+
+- 规划输入的 `gap_search.targets` 逐项给出维度、目标、查询词和可选卡片来源。可以因预算裁剪而缺省。来源模板仍可能替换查询词。
+- 阅读输出可使用 `semantic_claims`。每项包含 `document_id`、`judgment_key`、`fact`、`citations`、`attribution`、`subject`、`subject_citation`、`polarity`、`strength` 和 `missing_conditions`。主引文在前，主体引文编号从 1 开始。切断否定或条件的换行不构成句界。结构化候选和传统 `claims` 中同文档、同判断键的重合引文按结构化判断处理。
+- 独立复核返回支持时，`assessment` 还须确认归属、极性、强度和全部引文编号。只有条件完整的直接事实才可申请相应档位。缺少组合条件可另交独立低档事实。模型输出不直接填写已核分。
+- 复核事件可附 `saved_lead`，其中 `start` 和 `end` 为原文从 1 开始的闭区间。未获可用支持时可附 `recovery_action`，仅针对单一维度时附 `recovery_dimension`。缺口事件可附 `recovery_actions`，按维度记录动作。旧事件缺字段时保持原路径。动作是补证建议，不是已执行回执。
 
 ## 8. Fixture 格式（Lead 创建公共记录；各任务自建测试夹具）
 
