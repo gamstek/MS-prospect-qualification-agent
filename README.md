@@ -2,7 +2,7 @@
 
 面向材料科学仪器与自主实验室售前研究团队的**宿主控制型证据研究与客户评估系统**。系统基于公开资料，按**学术**与**产业**双轨自动执行检索、回读、核验与七维评分，输出可回溯原件的候选分档、七维雷达图、结构化工作簿与人工复核清单。
 
-[业务设计 V2](<docs/材料领域潜在商业客户发掘 Agent 设计方案 V2.md>) · [技术设计](<docs/材料客户发掘 Agent 与 Harness 技术设计.md>) · [架构与实现](docs/ARCHITECTURE.md) · [数据契约](docs/CONTRACTS.md) · [修改记录](docs/MODIFICATION-RECORD.md)
+[业务设计 V2](<docs/材料领域潜在商业客户发掘 Agent 设计方案 V2.md>) · [技术设计](<docs/材料客户发掘 Agent 与 Harness 技术设计.md>) · [架构与实现](docs/ARCHITECTURE.md) · [数据契约](docs/CONTRACTS.md)
 
 ---
 
@@ -244,5 +244,4 @@ $env:MCA_SKIP_DOTENV = '1'
 | [数据契约](docs/CONTRACTS.md) | 结构化接口、事件、检索漏斗与输出字段契约 |
 | [来源维护指南](docs/DATA_SOURCES.md) | 36 个 S 来源登记、连接器扩展与故障处理 |
 | [证据追溯说明](docs/TRACEABILITY.md) | 引文定位、独立来源家族与核验理由码 |
-| [修改记录](docs/MODIFICATION-RECORD.md) | 各轮迭代范围、离线对照数据与回归验证记录 |
 | [项目开发与提交规范](AGENTS.md) | 分支规范、Python 工程约束、LFS 与 Git 提交草稿要求 |
