@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import unittest
 from dataclasses import replace
@@ -476,3 +477,28 @@ class RetrievalFunnelTests(unittest.TestCase):
             self.assertEqual(funnel["primary"]["totals"]["attempted_cards"], 1)
             self.assertEqual(funnel["primary"]["by_source"]["S01"]["empty_searches"], 1)
             self.assertEqual(metrics["accepted_claims"], 0)
+            row = metrics["presales_assessments"][opp.opportunity_id]
+            self.assertIsNone(row["match_strength"])
+            self.assertIsNone(row["verified_total"])
+            self.assertEqual((row["lower"], row["upper"]), (0, 100))
+            self.assertEqual(row["action"], "identify")
+            self.assertNotIn("axes", row)
+
+            def assessment_rows(path: Path) -> list[tuple[str, ...]]:
+                if path.is_dir():
+                    sheet = next(path.glob("*_售前初评与行动.csv"))
+                    with sheet.open(encoding="utf-8-sig", newline="") as stream:
+                        return [tuple(values) for values in csv.reader(stream)]
+                from openpyxl import load_workbook
+
+                book = load_workbook(path, read_only=True)
+                try:
+                    return list(book["售前初评与行动"].values)
+                finally:
+                    book.close()
+
+            published = assessment_rows(Path(publication["files"]["workbook"]))
+            separate = assessment_rows(Path(app.export_workbook(folder, Path(tmp) / "out.xlsx")))
+            self.assertEqual(published, separate)
+            self.assertEqual(len(published), 2)
+            self.assertIn("待评估，先消歧或找原件", published[1])

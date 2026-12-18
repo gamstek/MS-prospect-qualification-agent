@@ -220,6 +220,12 @@ class OpenAlexConnector(BaseConnector):
             if (institution_id or author_id) and not self._matched_authorship(
                 work, author, institution_id, author_id,
             ):
+                if request.card_id == "Q02" and institution_id and author:
+                    from ...runtime.academic_relations import retain_relationship_candidate
+
+                    candidate, _ = self._parse_work(work, primary, rank)
+                    if candidate is not None:
+                        retain_relationship_candidate(routing, candidate, author)
                 continue
             item, abstract = self._parse_work(work, primary, rank)
             if item is not None:
@@ -849,7 +855,7 @@ def _work_info(work: Mapping[str, Any]) -> dict:
     doc_type = DocType.OTHER if work_type in {"dataset", "software", "erratum"} else DocType.PAPER
     authorships: list[dict] = []
     institutions: list[str] = []
-    for authorship in work.get("authorships") or []:
+    for byline_position, authorship in enumerate(work.get("authorships") or [], start=1):
         if not isinstance(authorship, Mapping):
             continue
         author = authorship.get("author") or {}
@@ -861,7 +867,19 @@ def _work_info(work: Mapping[str, Any]) -> dict:
             affiliations = [util.public_event_text(value, 220)
                             for value in (authorship.get("raw_affiliation_strings") or ())[:4]
                             if isinstance(value, str) and value.strip()]
-            row = {"name": name, "institutions": util.distinct_ordered(units)}
+            row = {
+                "name": util.public_event_text(name, 140),
+                "institutions": [util.public_event_text(unit, 220)
+                                 for unit in util.distinct_ordered(units)[:12]],
+                "byline_position": byline_position,
+            }
+            for key, value in (
+                ("display_name", author.get("display_name")),
+                ("openalex_author_id", author.get("id")),
+                ("orcid", author.get("orcid")),
+            ):
+                if value:
+                    row[key] = util.public_event_text(value, 140)
             if affiliations:
                 row["affiliations"] = affiliations
             position = authorship.get("author_position")

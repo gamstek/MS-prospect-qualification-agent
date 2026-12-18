@@ -16,13 +16,33 @@ from __future__ import annotations
 import dataclasses
 import re
 import sqlite3
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 from urllib.parse import urlsplit
 
 from ... import util
-from ...domain import AccessLevel, DocType, ObsStatus, RC
+from ...domain import RC, AccessLevel, DocType, ObsStatus, WindowStatus
 from ...errors import StoreError
-from ..securities_identity import SecuritiesAlias, securities_discovery_candidate, verified_securities_alias
+from ...runtime.candidate_review import (
+    CARDS,
+    HARD_STOP,
+    MAX_CANDIDATES,
+    POOL,
+    REASONS,
+    SOURCE,
+    TECHNICAL,
+    campus_life_title,
+    candidate_in_period,
+    instruction_in_candidate,
+    public_candidate_url,
+    technical_paraphrases,
+    topic_terms,
+)
+from ..securities_identity import (
+    SecuritiesAlias,
+    securities_discovery_candidate,
+    verified_securities_alias,
+)
 from ..web_search import (
     BochaSearchProvider,
     SearchAuthError,
@@ -387,6 +407,101 @@ class BochaSearchConnector(BaseConnector):
             return "institution_lead"
         return ""
 
+    @classmethod
+    def _review_candidate(
+        cls, hit: SearchHit, request: SearchRequest, ctx: ConnectorContext, *,
+        reason: str, mode: str, alias: SecuritiesAlias | None,
+    ) -> dict[str, Any]:
+        """Retain an in-period result on a same-subject publisher for controlled review."""
+        scope = request.opportunity or {}
+        filters = request.filters
+        date = util.parse_date(hit.published_at)
+        if (
+            request.sources != (SOURCE,)
+            or request.card_id not in CARDS.get(request.track, ())
+            or scope.get("opportunity_type") != "research_task"
+            or scope.get("window_status") in {
+                status.value for status in WindowStatus if status.terminal_for_new_purchase
+            }
+            or any(scope.get(key) for key in (
+                "parent_opportunity_id", "project_ref", "site", "lot_ref",
+                "project_id", "project_no", "package_no",
+            ))
+            or reason not in REASONS
+            or ctx.policy is None
+            or not public_candidate_url(hit.url, ctx.policy)
+            or not date
+            or not candidate_in_period(
+                date.isoformat(), filters.get("candidate_review_since", ""),
+                filters.get("candidate_review_cutoff", ""),
+            )
+        ):
+            return {}
+        text = util.nfkc(f"{hit.title} {hit.snippet}")
+        if (HARD_STOP.search(text) or instruction_in_candidate(text)
+                or campus_life_title(util.nfkc(hit.title))):
+            return {}
+        if TECHNICAL.search(text):
+            basis = "technical_terms"
+        elif technical_paraphrases(text):
+            basis = "technical_paraphrase"
+        else:
+            basis = "topic_unconfirmed"
+        name, unit = cls._target_context(request)
+        if request.track == "industry":
+            from ..industry_originals import issuer_candidate_publisher
+
+            if not cls._issuer_scope(request):
+                return {}
+            route = filters.get("verified_industry_original") or {}
+            domain = filters.get("verified_candidate_issuer_host", "")
+            if route and route.get("domain") != domain:
+                return {}
+            publisher = issuer_candidate_publisher(
+                hit.url, hit.title, hit.snippet, issuer=name, route=route.get("kind", ""),
+                domain=domain, alias=alias,
+            )
+            subject_anchor = (
+                "named_issuer" if util.norm_for_match(name) in util.norm_for_match(text)
+                else "verified_issuer_website"
+            )
+        else:
+            from .academic_portal import faculty_candidate_campus, institution_labels
+
+            if mode not in {"open", "domain", "q_coverage_revisit"} or (
+                filters.get("verified_evidence_followup")
+                and not filters.get("verified_academic_construction")
+            ):
+                return {}
+            institution = util.norm_for_match(unit)
+            execution = util.norm_for_match(str(scope.get("execution_unit") or ""))
+            campus = faculty_candidate_campus(unit, hit.url, hit.title, hit.site, ctx.policy)
+            own_labels = tuple(util.norm_for_match(label) for label in institution_labels(unit))
+            remaining = util.norm_for_match(text)
+            for label in own_labels:
+                remaining = remaining.replace(label, "")
+            if (
+                not campus or not institution or execution != institution
+                or re.search(r"大学|研究所|其他院校|外部单位|university", remaining, re.I)
+            ):
+                return {}
+            publisher = "academic_institution"
+            team = util.norm_for_match(str((request.entity or {}).get("group_name") or ""))
+            named = cls._target_name_in(text, request) or (
+                len(team) >= 6 and team in util.norm_for_match(text)
+            )
+            subject_anchor = "named_research_subject" if named else "campus_publisher"
+        if not publisher or (basis == "topic_unconfirmed" and subject_anchor in {
+            "campus_publisher", "verified_issuer_website",
+        }):
+            return {}
+        return {
+            "id": util.make_id("CAN", request.card_id, SOURCE, hit.url),
+            "url": hit.url, "source": SOURCE, "reason": reason, "publisher": publisher,
+            "date": date.isoformat(), "review_basis": basis, "subject_anchor": subject_anchor,
+            "title_terms": topic_terms(hit.title), "snippet_terms": topic_terms(hit.snippet),
+        }
+
     @staticmethod
     def _doc_type(hit: SearchHit, source_id: str) -> DocType:
         if ANNUAL_REPORT_TITLE.search(hit.title) and "摘要" not in hit.title:
@@ -719,11 +834,40 @@ class BochaSearchConnector(BaseConnector):
                            (self._setting(source_id, "query_hints") or ()) if str(term).strip())
         rejected = 0
         rejected_details: list[dict[str, Any]] = []
+        pending_review: dict[str, dict[str, Any]] = {}
+
+        def retain_candidate(hit: SearchHit, reason: str) -> bool:
+            key = util.url_key(hit.url)
+            if key in pending_review:
+                return True
+            if len(pending_review) >= max(MAX_CANDIDATES, request.max_results):
+                return False
+            candidate = self._review_candidate(
+                hit, request, ctx, reason=reason, mode=mode, alias=alias,
+            )
+            if candidate:
+                pending_review[key] = candidate
+                return True
+            return False
+
         for hit in hits:
             if not is_public_result(hit.url, ""):
                 rejected += 1
                 continue
             text = f"{hit.title} {hit.snippet}"
+            if source_id == SOURCE and request.card_id in CARDS.get(request.track, ()):
+                if instruction_in_candidate(text):
+                    rejected += 1
+                    rejected_details.append({
+                        "source_id": source_id, "reason": "metadata_instruction",
+                    })
+                    continue
+                if campus_life_title(util.nfkc(hit.title)):
+                    rejected += 1
+                    rejected_details.append({
+                        "source_id": source_id, "reason": "campus_life_context",
+                    })
+                    continue
             host_match = bool(domain and self._host_matches(hit.url, (domain,)))
             if institution_scope:
                 matched, reason = institution_procurement_candidate(
@@ -859,6 +1003,8 @@ class BochaSearchConnector(BaseConnector):
                     keyword_match = any(term in text.casefold() for term in hint_terms)
                     if not (host_match or keyword_match):
                         rejected += 1
+                        if self._host_matches(hit.url, allow_hosts):
+                            retain_candidate(hit, "query_hint_missing")
                         continue
                 elif not self._host_matches(hit.url, allow_hosts):
                     rejected += 1
@@ -888,6 +1034,11 @@ class BochaSearchConnector(BaseConnector):
                     scored.append((5, hit))
                     continue
                 rejected += 1
+                if (
+                    not securities and (not industry_route or not domain or host_match)
+                    and retain_candidate(hit, reason)
+                ):
+                    continue
                 parts = urlsplit(hit.url)
                 public_url = parts._replace(netloc=parts.netloc.rsplit("@", 1)[-1],
                                             query="", fragment="").geturl()
@@ -908,6 +1059,14 @@ class BochaSearchConnector(BaseConnector):
         payload["relevance_filtered"] = rejected
         if rejected_details:
             payload["relevance_rejected"] = rejected_details[:10]
+        if pending_review:
+            normal_urls = {util.url_key(hit.url) for hit in hits}
+            review = [
+                candidate for key, candidate in pending_review.items() if key not in normal_urls
+            ]
+            review.sort(key=lambda candidate: candidate["review_basis"] == "topic_unconfirmed")
+            if review:
+                payload[POOL] = review[:MAX_CANDIDATES]
         if not hits:
             return self.empty(
                 per_source={sid: source_status(sid, ObsStatus.EMPTY, count=0,

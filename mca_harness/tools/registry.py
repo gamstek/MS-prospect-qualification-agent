@@ -23,6 +23,8 @@ from __future__ import annotations
 import re
 import time
 from collections.abc import Callable
+from copy import copy
+from dataclasses import replace
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
@@ -45,6 +47,11 @@ from ..errors import BlockedSource, ContractError, PolicyDenied, StoreError, Too
 from ..events import Event, EventType
 from ..experiment_review import PROBE_CARD, find_experiment_focus
 from ..runtime.async_runtime import RunCancelled
+from ..runtime.candidate_review import (
+    CARDS, HARD_STOP, KIND, MAX_CANDIDATES, POOL, SOURCE,
+    candidate_read_blocked, eligible_candidates,
+    public_candidate_url,
+)
 from ..runtime.policy import full_q_coverage
 from ..runtime.q_coverage import coverage_revisit_sources
 from ..runtime.scheduling import (
@@ -64,6 +71,8 @@ from .base import (
     TOOL_SEARCH_RECORDS,
     ConnectorContext,
     ExecutionResult,
+    HttpRequest,
+    HttpResponse,
     ReadRequest,
     SearchRequest,
     SourceStatus,
@@ -647,13 +656,29 @@ class ToolRegistry:
         request.filters.pop("verified_academic_work", None)
         request.filters.pop("preserve_q30_query", None)
         request.filters.pop("verified_industry_original", None)
+        request.filters.pop("verified_candidate_issuer_host", None)
+        request.filters.pop("candidate_review_since", None)
+        request.filters.pop("candidate_review_cutoff", None)
         request.filters.pop("verified_experiment_probe", None)
+        if self.store and SOURCE in sources and card.card_id in CARDS.get(request.track, ()):
+            cutoff = util.parse_date(self.store.get_run(task.run_id).cutoff_date)
+            if cutoff:
+                request.filters["candidate_review_cutoff"] = cutoff.isoformat()
+                request.filters["candidate_review_since"] = util.window_start(
+                    cutoff, self.config.thresholds.default_window_months,
+                ).isoformat()
         if probe_query:
             request.filters["verified_experiment_probe"] = True
         if industry_route:
             request.filters["verified_industry_original"] = {"kind": followup["stage"], "domain": industry_route["domain"]}
+            if industry_route.get("candidate_review_allowed"):
+                request.filters["verified_candidate_issuer_host"] = industry_route["domain"]
             if industry_route["stock_code"]:
                 request.entity["attrs"] = {**(request.entity.get("attrs") or {}), "stock_code": industry_route["stock_code"]}
+        elif (not self.offline_only and str(getattr(opportunity, "track", "")) == "industry"
+              and card.card_id in CARDS["industry"] and SOURCE in sources and not followup):
+            if host := self._candidate_issuer_host(task, opportunity, entity):
+                request.filters["verified_candidate_issuer_host"] = host
         for key in ("academic_named_grants", "verified_profile_recovery_host", "academic_reference_title",
                     "academic_material_topic", "academic_need_topic", "verified_academic_construction",
                     "verified_academic_funding_program",
@@ -1126,6 +1151,7 @@ class ToolRegistry:
         entity: Entity,
     ) -> dict[str, Any]:
         """Reconstruct the issuer route on both search and read from the linked original."""
+        from ..evidence.financial_tables import issuer_annual_cover
         from .industry_originals import environmental_decision_route, issuer_original_routes
 
         original = self._linked_original(task, followup.get("origin_document_id"))
@@ -1154,6 +1180,8 @@ class ToolRegistry:
                 )
             else:
                 route = routes.get(followup.get("stage")) or {}
+                if route and followup.get("stage") in {"official_profile", "investment_archive"}:
+                    route["candidate_review_allowed"] = bool(issuer_annual_cover(text, issuer))
         if (
             not route
             or task.tool != TOOL_SEARCH_RECORDS
@@ -1207,6 +1235,160 @@ class ToolRegistry:
                 detail={"reason_code": RC.P_DEPENDENCY_UNMET},
             )
         return True
+
+    def _candidate_issuer_host(
+        self, task: QueryTask, opportunity: Opportunity, entity: Entity,
+    ) -> str:
+        """Resolve one issuer website from the same opportunity's verified annual reports."""
+        from ..evidence.financial_tables import issuer_annual_cover
+        from ..runtime.candidate_review import candidate_scope_allowed
+        from .industry_originals import issuer_original_routes
+
+        if not (
+            self.store and opportunity and entity and candidate_scope_allowed(opportunity)
+            and util.norm_for_match(opportunity.execution_unit)
+            == util.norm_for_match(entity.canonical_name)
+            and util.norm_for_match(opportunity.buyer or "")
+            in {"", util.norm_for_match(entity.canonical_name)}
+        ):
+            return ""
+        observations = self.store.list_observations(task.run_id, task.opportunity_id)
+        cutoff = self.store.get_run(task.run_id).cutoff_date
+        hosts = set()
+        for ref in {ref for obs in observations if obs.tool == TOOL_READ_DOCUMENT
+                    for ref in obs.document_ids}:
+            original = self.store.find_document(ref)
+            if not (
+                original and original.run_id == task.run_id
+                and original.doc_type is DocType.ANNUAL_REPORT
+                and original.publish_date and original.publish_date <= cutoff
+            ):
+                continue
+            try:
+                text = self.store.get_verified_document_text(ref)
+            except StoreError:
+                continue
+            if not issuer_annual_cover(text or "", entity.canonical_name):
+                continue
+            route = issuer_original_routes(
+                original, text or "", entity.canonical_name, self.policy,
+            ).get("official_profile", {})
+            if route and route["domain"] != "gov.cn":
+                hosts.add(util.domain_of(f"https://{route['domain']}/"))
+        return next(iter(hosts)) if len(hosts) == 1 else ""
+
+    def _candidate_read_scope(
+        self, task: QueryTask, opportunity: Opportunity, entity: Entity, source: str, url: str,
+    ) -> dict[str, Any]:
+        """Replay the scoped hit and host selection before giving it to the reader."""
+        marker = task.params.get(KIND)
+        search_id = task.params.get("search_task_id")
+        if (
+            self.offline_only or not self.store or not opportunity or not entity
+            or opportunity.run_id != entity.run_id or opportunity.entity_id != entity.entity_id
+            or opportunity.opportunity_id != task.opportunity_id
+            or not isinstance(marker, Mapping) or not isinstance(search_id, str)
+            or task.card_id != "READ" or source != SOURCE or task.sources != (SOURCE,)
+            or task.depends_on != (search_id,)
+            or task.params.get("document_ref") or task.params.get("fixture_id")
+            or task.params.get("historical_paper") or task.params.get("attachment_parent_id")
+            or task.params.get("expected_type") != "html"
+            or not public_candidate_url(url, self.policy)
+        ):
+            return {}
+        try:
+            search = self.store.get_task(search_id, task.run_id)
+        except StoreError:
+            return {}
+        card = self.config.cards.get(search.card_id)
+        if not card or SOURCE not in card.source_ids:
+            return {}
+        observations = self.store.list_observations(task.run_id, task.opportunity_id)
+        claims = self.store.list_claims(task.opportunity_id, task.run_id)
+        if candidate_read_blocked(url, observations, claims):
+            return {}
+        staged = self.store.staged_tool_result(task.run_id, search_id)
+        cutoff = self.store.get_run(task.run_id).cutoff_date
+        _, refused = self.store.external_request_activity(task.run_id, task.opportunity_id)
+        related = [obs for obs in observations if obs.task_id == search_id]
+        if staged:
+            related.append(staged[0])
+        for obs in related:
+            if obs.observation_id != marker.get("observation_id"):
+                continue
+            for candidate in eligible_candidates(
+                obs, search, opportunity, self.policy, cutoff, refused,
+            ):
+                if candidate["url"] == url and candidate["id"] == marker.get("candidate_id"):
+                    break
+            else:
+                continue
+            break
+        else:
+            return {}
+        entries = self.store.list_events(
+            task.run_id, opportunity_id=task.opportunity_id, event_type=EventType.SEMANTIC_REVIEW,
+        )
+        if not any(
+            event.get("task_id") == search_id and event["payload"].get("kind") == KIND
+            and event["payload"].get("model_requests") == 1
+            and event["payload"].get("selected") == {
+                "read_task_id": task.task_id, "search_task_id": search_id, **marker,
+            }
+            for event in entries
+        ):
+            return {}
+        proof = search.params.get("evidence_followup") or {}
+        if str(opportunity.track) == "industry":
+            if proof:
+                route = self._verified_industry_route(search, proof, opportunity, entity)
+                domain = util.domain_of(f"https://{route['domain']}/")
+                host = util.domain_of(url)
+                if not (
+                    route.get("candidate_review_allowed") and (
+                        host == domain and proof.get("stage") == "official_profile"
+                        or proof.get("stage") == "investment_archive"
+                        and (host == domain or host.endswith(f".{domain}"))
+                    )
+                ):
+                    return {}
+            elif util.domain_of(url) != self._candidate_issuer_host(search, opportunity, entity):
+                return {}
+        else:
+            from .connectors.academic_portal import campus_root
+
+            subject = util.norm_for_match(entity.primary_unit or opportunity.execution_unit)
+            if (not subject or subject != util.norm_for_match(opportunity.execution_unit)
+                    or not campus_root(url, self.policy)):
+                return {}
+        return {
+            "kind": KIND, **marker, "search_task_id": search_id,
+            "subject": entity.canonical_name if str(opportunity.track) == "industry"
+            else entity.primary_unit or opportunity.execution_unit,
+            "publisher": candidate["publisher"],
+        }
+
+    def _candidate_reader(self, connector: Any, url: str) -> Any:
+        """Limit the registered original reader to the selected URL and its exact host."""
+        from .reader import DocumentReaderConnector
+
+        if not isinstance(connector, DocumentReaderConnector):
+            return None
+        reader = copy(connector.reader)
+        original_transport = reader.transport
+
+        def transport(request: HttpRequest) -> HttpResponse:
+            def allowed(target: str) -> bool:
+                return (
+                    public_candidate_url(target, self.policy)
+                    and util.url_key(target) == util.url_key(url)
+                    and (request.redirect_allowed is None or request.redirect_allowed(target))
+                )
+
+            return original_transport(replace(request, redirect_allowed=allowed))
+
+        reader.transport = transport
+        return DocumentReaderConnector(reader)
 
     def _academic_evidence_read_scope(self, task: QueryTask, search_id: str, url: str, opportunity, entity) -> dict:
         search = next((candidate for candidate in self.store.list_tasks(task.opportunity_id, task.run_id)
@@ -1356,7 +1538,14 @@ class ToolRegistry:
         institution_search_id = str(params.get("institution_procurement_search_task_id") or "")
         evidence_search_id = str(params.get("evidence_followup_search_task_id") or "")
         environment_parent = str(params.get("environmental_parent_id") or "")
-        if (params.get("candidate_scope") == "affiliation_diagnosis"
+        if KIND in params:
+            read_project_scope = self._candidate_read_scope(
+                task, opportunity, entity, source_id, url,
+            )
+            if not read_project_scope:
+                raise PolicyDenied("探索回读须匹配本机会已复判的公开候选",
+                                   detail={"reason_code": RC.P_DEPENDENCY_UNMET})
+        elif (params.get("candidate_scope") == "affiliation_diagnosis"
                 or params.get("affiliation_candidate_id") or params.get("affiliation_observation_id")):
             from ..runtime.affiliation_conflict import academic_affiliation_candidates
 
@@ -1514,6 +1703,7 @@ class ToolRegistry:
                 raise PolicyDenied("附件发布记录与当前标包的采购人或编号无法核对",
                                    detail={"reason_code": RC.P_DEPENDENCY_UNMET})
         institution_read = bool(institution_search_id)
+        institution_candidate = read_project_scope.get("publisher") == "academic_institution"
         request = ReadRequest(
             url=url,
             document_ref=document_ref,
@@ -1524,11 +1714,16 @@ class ToolRegistry:
             source_id=source_id,
             attachment_parent_id=attachment_parent_id,
             project_scope=read_project_scope,
-            candidate_scope="institution_lead" if institution_read else str(params.get("candidate_scope") or ""),
+            candidate_scope=(
+                "institution_lead" if institution_read or institution_candidate
+                else str(params.get("candidate_scope") or "")
+            ),
             inventory_scope=self._inventory_scope(task, source_id, url),
             lab_attachment_hints=lab_attachment_hints,
         )
         connector = self._read_connector(request)
+        if KIND in params:
+            connector = self._candidate_reader(connector, url)
         if connector is None:
             raise PolicyDenied("本批没有可用的读原件连接器",
                                detail={"reason_code": RC.P_TOOL_NOT_ALLOWED})
@@ -2065,6 +2260,16 @@ class ToolRegistry:
                 item.identifiers["academic_work_followup"] = work_scope
             merged.items = items
             documents = []
+        seen = {util.url_key(item.url) for item in merged.items}
+        candidates = []
+        for result in results:
+            for candidate in (result.request or {}).get(POOL, ()):
+                key = util.url_key(candidate["url"])
+                if key not in seen and len(candidates) < MAX_CANDIDATES:
+                    seen.add(key)
+                    candidates.append(candidate)
+        if candidates:
+            merged.request[POOL] = candidates
         budget_constrained = budget_blocked or self._any_budget_exhausted(results)
         if merged.status.usable:
             # 已成功/部分成功的观察不写预算停止原因（Lead 集成修 3）
@@ -2301,11 +2506,14 @@ class ToolRegistry:
             return self._finalize(task, plan, result, documents=(), now=now,
                                   started=started, retry_count=0)
         ctx.reserve_request = lambda: self._charge_request(task, reserve=reserve)[0]
+        scope = plan.request.project_scope
+        if scope.get("kind") == KIND:
+            ctx.reserve_request = lambda: False
         result = self._safe_call_read(connector, plan.request, ctx, source_id=source_id)
         retry_count = 0
         # Q05 has independent official originals for different fact types. Keep the
         # remaining requests available for the other facets if one publisher is down.
-        if source_id != "S43" and retryable(result):
+        if source_id != "S43" and scope.get("kind") != KIND and retryable(result):
             result, retried, _budget_blocked = self._maybe_retry(
                 connector, plan.request, ctx, result, search=False,
                 task=task, reserve=reserve)
@@ -2313,10 +2521,52 @@ class ToolRegistry:
                 retry_count = 1
         documents = finalize_documents(result.documents, run_id=run_id, now=now,
                                        fallback_source_id=source_id)
-        scope = plan.request.project_scope
         # Parsing failures retain metadata and their actionable diagnosis. Evidence binding needs text.
-        binding_kind = scope.get("kind") if result.stop_reason != "PDF_PARSE_FAILED" else None
-        if binding_kind == "affiliation_diagnosis" and documents:
+        binding_kind = scope.get("kind") if (
+            result.stop_reason != "PDF_PARSE_FAILED" or scope.get("kind") == KIND
+        ) else None
+        if binding_kind == KIND and documents:
+            from .connectors.academic_portal import publisher_matches
+            from .industry_originals import issuer_candidate_conflict
+
+            subject = scope["subject"]
+            cutoff = self.store.get_run(run_id).cutoff_date
+            bound = []
+            for original in documents:
+                document = original.document
+                excerpt = f"{document.title} {original.text[:1500]}"
+                if (
+                    not public_candidate_url(document.url, self.policy)
+                    or util.url_key(document.url) != util.url_key(plan.request.url)
+                    or document.access_level not in (
+                        AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT,
+                    )
+                    or document.publish_date and document.publish_date > cutoff
+                    or HARD_STOP.search(excerpt)
+                ):
+                    continue
+                if scope["publisher"] == "academic_institution":
+                    if not publisher_matches(subject, document.title, original.text):
+                        continue
+                elif (
+                    issuer_candidate_conflict(excerpt, subject)
+                    or scope["publisher"] == "issuer_disclosure"
+                    and util.norm_for_match(subject) not in util.norm_for_match(
+                        original.text[:3500]
+                    )
+                ):
+                    continue
+                document.identifiers[KIND] = {
+                    key: scope[key] for key in ("candidate_id", "observation_id", "search_task_id")
+                }
+                bound.append(original)
+            documents = bound
+            if not documents:
+                result = make_result(
+                    task.tool, ObsStatus.EMPTY, request_count=result.request_count,
+                    request=plan.request.to_dict(), stop_reason=RC.P_DEPENDENCY_UNMET,
+                )
+        elif binding_kind == "affiliation_diagnosis" and documents:
             root = campus_root(scope["url"], self.policy)
             documents = [original for original in documents if root and original.text
                          and campus_root(original.document.url, self.policy) == root]
@@ -2472,7 +2722,7 @@ class ToolRegistry:
             stop_reason = stop_reason_for(status)
         actual_params = plan.request.to_dict() if hasattr(plan.request, "to_dict") else {}
         if isinstance(result.request, Mapping):
-            for key in ("discovery_routes", "relevance_filtered", "relevance_rejected",
+            for key in ("discovery_routes", "relevance_filtered", "relevance_rejected", POOL,
                         "source_queries", "source_receipts", "historical_original"):
                 if key in result.request:
                     actual_params[key] = result.request[key]

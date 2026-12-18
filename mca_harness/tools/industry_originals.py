@@ -114,6 +114,54 @@ def _intake_project(excerpt: str, issuer: str) -> bool:
     return False
 
 
+def issuer_candidate_publisher(
+    url: str, title: str, snippet: str, *, issuer: str,
+    route: str, domain: str, alias: SecuritiesAlias | None,
+) -> str:
+    """Identify same-issuer discovery metadata whose wording warrants semantic review.
+
+    Args:
+        url: Public URL already verified against the domain policy.
+        title: Public search title.
+        snippet: Public search excerpt.
+        issuer: The canonical legal entity name.
+        route: Type of the already authorized follow-up or an ordinary card.
+        domain: Official site from the same opportunity's original, or disclosure domain.
+        alias: A securities alias verified independently of this search.
+    """
+    host = util.domain_of(url)
+    domain = util.domain_of(f"https://{domain}/") if domain else ""
+    excerpt = util.norm_for_match(f"{title} {snippet}")
+    subject = util.norm_for_match(issuer)
+    if not subject:
+        return ""
+    if issuer_candidate_conflict(excerpt, issuer):
+        return ""
+    codes = set(re.findall(r"(?:股票|证券|公司)代码:?(\d{6})(?!\d)", excerpt))
+    if codes and (not alias or codes != {alias.stock_code}):
+        return ""
+    if route == "investment_archive":
+        if (
+            domain == "cninfo.com.cn"
+            and (host == domain or host.endswith(f".{domain}"))
+            and subject in excerpt
+            and re.search(r"募投|募集资金", excerpt)
+        ):
+            return "issuer_disclosure"
+    elif route in {"official_profile", ""} and domain and domain != "gov.cn" and host == domain:
+        return "issuer_website"
+    return ""
+
+
+def issuer_candidate_conflict(excerpt: str, issuer: str) -> bool:
+    """Reject competing company names and explicit agency in an exploration original."""
+    subject = util.norm_for_match(issuer)
+    remaining = util.norm_for_match(excerpt).replace(subject, "") if subject else excerpt
+    return bool(re.search(
+        r"有限公司|有限责任公司|集团公司|另[一其]|外部单位|关联企业|兄弟单位", remaining,
+    ))
+
+
 def industry_official_hit(
     kind: str, url: str, title: str, excerpt: str, *, named: bool, policy: Policy,
     issuer: str = "", alias: SecuritiesAlias | None = None,
