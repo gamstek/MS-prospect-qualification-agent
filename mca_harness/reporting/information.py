@@ -49,7 +49,7 @@ from ..evidence.automation_scope import (
     public_instrument_training,
 )
 from ..evidence.independence import distinct_source_families, independent_source_count
-from ..evidence.lab_capacity import PAIN_PRODUCTION_CAPACITY
+from ..evidence.automation_scope import PAIN_PRODUCTION_CAPACITY
 from ..evidence.verifier import citation_issue, scoring_source_issue, window_months_for
 from ..runtime.academic_seeds import paper_funding_seeds
 from .estimates import estimate_leads

@@ -765,6 +765,32 @@ def _local_scope(scope: _Scope, passage: str, current: str) -> str:
     return current
 
 
+_SIGNAL_PROTOTYPES = {
+    Dimension.DIRECTION: (
+        "材料科学实验研发、样品制备、性能表征、中试验证、配方优化与检测测试",
+        "公司股票简称、证券代码、注册资本、法定代表人、工商登记封面信息",
+    ),
+    Dimension.AUTOMATION: (
+        "实验室部署自动化控制软件、程序控制脚本、LIMS电子记录、自动进样或闭环数据回传",
+        "仅列出仪器或设备名称、目录登记信息，未提及软件控制、脚本、自动运行或数据系统",
+    ),
+    Dimension.INTEGRATION: (
+        "实验仪器或软件接口协议、样品载具规格、自动上下样对接、数据导出API与系统集成",
+        "将制备完成的少量样品邮寄或备货给下游客户进行商业送样或试用",
+    ),
+}
+
+
+def _passes_signal_semantics(dimension: Dimension, passage: str) -> bool:
+    pair = _SIGNAL_PROTOTYPES.get(dimension)
+    if pair is None:
+        return True
+    from ..runtime.retrieval_relevance import contrastive_semantic_match
+
+    verdict = contrastive_semantic_match(passage, pair[0], pair[1])
+    return verdict is not False
+
+
 def extract_signals(
     text: str,
     *,
@@ -845,6 +871,8 @@ def extract_signals(
         ):
             continue
         for dimension in _dimensions(value, scope.academic, topic):
+            if not _passes_signal_semantics(dimension, passage):
+                continue
             separate = current == "separate" or scope.shared_only
             if (dimension is Dimension.AUTOMATION and scope.academic
                     and public_instrument_training(f"{title}\n{passage}")):

@@ -263,20 +263,3 @@ def context_summary(ctx: PlanningContext) -> dict[str, Any]:
     if ctx.coverage_revisit_cards:
         summary["coverage_revisit_cards"] = list(ctx.coverage_revisit_cards)
     return summary
-
-
-def days_between(start: _dt.date, end: _dt.date) -> int:
-    return (end - start).days
-
-
-def score_summary(score: OpportunityScore | None) -> dict[str, Any]:
-    if score is None:
-        return {}
-    return {
-        "s": score.s, "l": score.l, "u": score.u, "coverage": score.coverage,
-        "tier": score.tier.value if score.tier else None,
-        "dimensions": {
-            key: {"anchor": dim.anchor, "claims": list(dim.claim_ids)}
-            for key, dim in score.dimensions.items()
-        },
-    }

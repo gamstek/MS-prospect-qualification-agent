@@ -24,7 +24,7 @@ from mca_harness.runtime.evidence_recovery import original_recoveries, paper_rec
 from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.react import ReActPlanner
 from mca_harness.runtime.runner import ResearchRunner
-from mca_harness.runtime.stop_rules import academic_progress, academic_progress_delta
+from mca_harness.runtime.policy import academic_progress, academic_progress_delta
 from mca_harness.tools.base import (
     ConnectorContext, HttpResponse, ReadRequest, SearchRequest, scheduled_transport,
 )

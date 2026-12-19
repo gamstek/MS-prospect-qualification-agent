@@ -13,9 +13,9 @@ from ..reader import html_to_text
 from ..procurement_attachments import guangdong_procurement_attachments
 from ..base import aggregate_results, combine_status
 from .base import (
-    BaseConnector, ConnectorContext, HttpRequest, ReadRequest, SearchRequest, ToolDocument, ToolResult,
-    TransportError, build_document, build_item, classify_http_status, html_headers, make_result,
-    source_status, urllib_transport,
+    BaseConnector, ConnectorContext, HttpRequest, ReadRequest, SearchRequest, ToolDocument,
+    ToolResult, TransportError, build_document, build_item, classify_http_status, html_headers,
+    single_source_result, source_status, urllib_transport,
 )
 from .procurement import _NOTICE_SUFFIX, _target_names
 
@@ -168,14 +168,14 @@ class GuangdongPublicTradingConnector(BaseConnector):
             _TRADE_REF.fullmatch(reference) or request.filters.get("trade_site_code") or gd_match
         )
 
-    def _result(self, status: ObsStatus, request, *, tool=None, error=None, items=(), documents=(), count=1):
+    def _result(self, status: ObsStatus, request, *, tool=None, error=None, items=(),
+                documents=(), count=1):
         source_id = request.source_id if tool else (request.sources or self.source_ids)[0]
-        source_id = source_id or self.source_ids[0]
-        result = make_result(tool or self.name, status, request=request.to_dict(), error=error,
-                             items=items, documents=documents, request_count=count,
-                             per_source={source_id: source_status(
-                                 source_id, status, count=len(items) + len(documents), error=error,
-                                 limited=status in {ObsStatus.BLOCKED, ObsStatus.DEGRADED})})
+        result = single_source_result(
+            tool or self.name, source_id or self.source_ids[0], status,
+            request=request.to_dict(), error=error, items=items, documents=documents,
+            request_count=count, limited=status in {ObsStatus.BLOCKED, ObsStatus.DEGRADED},
+        )
         result.retry_allowed = False
         return result
 

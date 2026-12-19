@@ -36,7 +36,7 @@ from mca_harness.domain import (
 )
 from mca_harness.evidence import verifier
 from mca_harness.evidence.verifier import VerifyContext
-from mca_harness.tools.academic_funding import INDEX_FUNDING_RECORDS, index_funding_line
+from mca_harness.academic_papers import INDEX_FUNDING_RECORDS, index_funding_line
 
 CFG = config_mod.load_config(ROOT / "config")
 RUN_ID = "R-VERIFY"

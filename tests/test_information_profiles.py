@@ -37,7 +37,7 @@ from mca_harness.reporting import workbook
 from mca_harness.reporting.information import build_information_profiles
 from mca_harness.reporting.information_types import InformationProfile
 from mca_harness.store import open_store
-from mca_harness.tools.academic_funding import index_funding_line, index_funding_records
+from mca_harness.academic_papers import index_funding_line, index_funding_records
 from tests.report_stub import offline_report_writer
 from tests.test_scoring import (
     CFG,

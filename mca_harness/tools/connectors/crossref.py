@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
@@ -19,7 +20,7 @@ from urllib.parse import urlencode
 
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
-from ..academic_funding import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
+from ...academic_papers import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
 from ..academic_identity import author_metadata_lines, author_name_keys
 from ..reader import strip_markup
 from .base import (
@@ -35,12 +36,15 @@ from .base import (
     classify_http_status,
     declared_access_level,
     html_headers,
+    normalize_doi as _doi_of,
     source_family_for,
     source_status,
     urllib_transport,
+    year_start as _year_start,
 )
 
 BASE_URL = "https://api.crossref.org/works"
+_logger = logging.getLogger(__name__)
 DEFAULT_ROWS_LIMIT = 100
 
 
@@ -265,8 +269,8 @@ class CrossrefConnector(BaseConnector):
                 per_source = int((source.supports or {}).get("per_source_limit") or 0)
                 if per_source > 0:
                     limit = min(limit, per_source)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("source %s per_source_limit skipped: %s", source_id, exc)
         return max(1, min(wanted, limit))
 
     @staticmethod
@@ -423,49 +427,13 @@ class CrossrefConnector(BaseConnector):
     def _failure(self, request: SearchRequest, sources: tuple[str, ...], status: ObsStatus,
                  error: str, started: float, *, latency: int | None = None,
                  body: str = "") -> ToolResult:
-        try:
-            mapped = ObsStatus(str(status))
-        except ValueError:
-            mapped = ObsStatus.DEGRADED
-        if latency is None:
-            latency = int((time.perf_counter() - started) * 1000)
         text = error + (f" | body={body}" if body else "")
-        per_source = {
-            sid: source_status(sid, mapped, error=text,
-                               limited=mapped is ObsStatus.BLOCKED, latency_ms=latency)
-            for sid in (sources or self.source_ids)
-        }
-        if mapped is ObsStatus.BLOCKED:
-            return self.blocked(text, per_source=per_source, request=request.to_dict(),
-                                stop_reason="ACCESS_DENIED")
-        return self.degraded(text, per_source=per_source, request=request.to_dict())
+        return self._sources_failure(request, sources, status, text, started, latency=latency)
 
 
 # --------------------------------------------------------------------------- #
 # parsing helpers
 # --------------------------------------------------------------------------- #
-def _year_start(year: str) -> str:
-    date = util.parse_date(year)
-    if date:
-        return date.strftime("%Y-%m-%d")
-    digits = "".join(ch for ch in year if ch.isdigit())
-    if len(digits) >= 4:
-        return f"{digits[:4]}-01-01"
-    return year
-
-
-def _doi_of(value: str) -> str:
-    text = str(value or "").strip()
-    lowered = text.lower()
-    if "doi.org/" in lowered:
-        text = text[lowered.index("doi.org/") + len("doi.org/"):]
-    elif lowered.startswith("doi:"):
-        text = text[4:]
-    if text.startswith("10.") and len(text) > 6:
-        return text.strip()
-    return ""
-
-
 def _date_parts(value: Any) -> str | None:
     """Crossref ``issued``/``published`` 的 date-parts 转 ISO 日期。"""
     if not isinstance(value, Mapping):

@@ -2,7 +2,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
-from mca_harness.chainlit_history_title_backfill import backfill_research_subjects, read_research_subject
+from mca_harness.chainlit_history_import import backfill_research_subjects, read_research_subject
 from mca_harness.domain import Entity, Opportunity, OpportunityScore, Run, RunStatus, Track
 from mca_harness.store import Store
 

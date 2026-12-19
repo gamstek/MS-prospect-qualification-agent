@@ -402,3 +402,105 @@ def review_payload(search: QueryTask, candidates: Sequence[Relevance]) -> str:
             ],
         }
     )
+
+
+# --------------------------------------------------------------------------- #
+# dense multilingual semantic scoring & near-duplicate clustering (local E5)
+# --------------------------------------------------------------------------- #
+def _cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = sum(x * x for x in a) ** 0.5
+    nb = sum(y * y for y in b) ** 0.5
+    return dot / (na * nb) if na > 0.0 and nb > 0.0 else 0.0
+
+
+def semantic_relevance_scores(
+    profile_text: str, candidates: Sequence[str],
+) -> list[float] | None:
+    """Score candidates against a profile using the pinned local E5 model.
+
+    Returns cosine similarities in ``[-1, 1]`` or ``None`` when the local
+    embedding runtime is unavailable. Callers remain safe without ONNX.
+    """
+    profile = util.norm_text(profile_text)
+    if not profile or not candidates:
+        return None
+    from .local_embedding import local_embedding
+
+    encoder = local_embedding()
+    if encoder is None:
+        return None
+    texts = [profile, *(util.norm_text(item) or " " for item in candidates)]
+    vectors = encoder(texts)
+    if len(vectors) != len(texts):
+        return None
+    query_vec = vectors[0]
+    return [_cosine(query_vec, vec) for vec in vectors[1:]]
+
+
+def cluster_near_duplicates(
+    texts: Sequence[str], *, threshold: float = 0.90,
+) -> list[int]:
+    """Return index of the first representative item for each semantic cluster.
+
+    Uses E5 cosine similarity when available, otherwise character-bigram
+    Jaccard similarity — collapsing syndicated reprints across arbitrary hosts
+    without domain blacklists.
+    """
+    if len(texts) <= 1:
+        return list(range(len(texts)))
+    from .local_embedding import local_embedding
+
+    encoder = local_embedding()
+    if encoder is not None:
+        vectors = encoder([util.norm_text(t) or " " for t in texts])
+        if len(vectors) == len(texts):
+            reps: list[int] = []
+            for idx, vec in enumerate(vectors):
+                if all(_cosine(vec, vectors[r]) < threshold for r in reps):
+                    reps.append(idx)
+            return reps
+
+    # Stdlib fallback: character bigram Jaccard for CJK/English titles.
+    def _bigrams(value: str) -> set[str]:
+        norm = util.norm_for_match(value).casefold()
+        if len(norm) < 2:
+            return {norm} if norm else set()
+        return {norm[i:i + 2] for i in range(len(norm) - 1)}
+
+    grams = [_bigrams(t) for t in texts]
+    reps = []
+    for idx, cur in enumerate(grams):
+        if not cur:
+            continue
+        is_dup = False
+        for r in reps:
+            other = grams[r]
+            union = len(cur | other)
+            if union and (len(cur & other) / union) >= threshold:
+                is_dup = True
+                break
+        if not is_dup:
+            reps.append(idx)
+    return reps
+
+
+def contrastive_semantic_match(
+    excerpt: str,
+    positive_prototype: str,
+    negative_prototype: str,
+    *,
+    margin: float = 0.0,
+) -> bool | None:
+    """Zero-shot E5 contrastive check against positive vs. distractor descriptions.
+
+    Returns ``True`` when ``sim(excerpt, positive) - sim(excerpt, negative) >= margin``,
+    ``False`` otherwise, or ``None`` when the local embedding model is unavailable.
+    """
+    text = util.norm_text(excerpt)
+    if not text:
+        return None
+    scores = semantic_relevance_scores(text, (positive_prototype, negative_prototype))
+    if scores is None or len(scores) != 2:
+        return None
+    return (scores[0] - scores[1]) >= margin

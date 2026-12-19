@@ -280,12 +280,18 @@ class Policy:
         host = util.domain_of(url)
         if not host:
             return False
-        if any(host == d or host.endswith("." + d) for d in (self.get("denied_domains", ()) or ())):
+        if any(
+            host == (dd := d.removeprefix("www.")) or host.endswith("." + dd)
+            for d in (self.get("denied_domains", ()) or ())
+        ):
             return False
         allow = self.allowed_domains
         if not allow:
             return True
-        return any(host == d or host.endswith("." + d) for d in allow)
+        return any(
+            host == (ad := d.removeprefix("www.")) or host.endswith("." + ad)
+            for d in allow
+        )
 
     @property
     def pii(self) -> Mapping[str, Any]:

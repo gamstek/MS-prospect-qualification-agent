@@ -12,7 +12,7 @@ from mca_harness.runtime.context import ReadingContext, build_reading_context
 from mca_harness.runtime.context_budget import ContextBudget, pack_reading_context
 from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.react import ArticleReading, ReActPlanner
-from mca_harness.runtime.reading_citations import align_news_citation
+from mca_harness.runtime.reading_passages import align_news_citation
 from mca_harness.runtime.reading_passages import Passage, select_passages
 from tests.test_acceptance import AcceptanceBase
 

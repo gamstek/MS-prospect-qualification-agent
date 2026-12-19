@@ -54,7 +54,20 @@ from ..domain import (
 from ..errors import McaError, StoreError
 from ..evidence.gap import G_WINDOW_UNKNOWN
 from ..evidence.procurement import academic_procurement_followup_stages, official_academic_lot_event, official_lot_event
-from ..evidence.verifier import PERSONAL_DIRECTION_REASON, ExperimentReview, requires_experiment_evidence
+from ..evidence.verifier import (
+    PERSONAL_DIRECTION_REASON,
+    WORKFLOW_EQUIVALENCE_SUPPORTED,
+    ExperimentReview,
+    VerifyContext,
+    detect_conflicts,
+    procurement_attachment_facts,
+    public_grant_facts,
+    requires_experiment_evidence,
+    shared_inventory_facts,
+    verified_grant_award_fact,
+    verify_batch,
+    verify_claim,
+)
 from ..events import Event, EventType
 from ..experiment_review import PROBE_CARD, experiment_review, find_experiment_focus, new_timeline_stages, probe_item_state
 from ..store import Store
@@ -98,20 +111,32 @@ from .lead_followup import (
 from .original_followup import ARCHIVE_KIND, archive_followups, archive_read_rejection
 from .research_review import research_review
 from .planner import HeuristicPlanner, Planner, academic_connectors
-from .planned_reads import observed_candidate, owned_documents, select_retained_passages, unseen_passages
-from .policy import PolicyEnforcer, full_q_coverage
+from .policy import (
+    AcademicProgress,
+    PolicyEnforcer,
+    SourceBandit,
+    academic_progress,
+    academic_progress_delta,
+    full_q_coverage,
+    made_progress,
+    reached_no_new_fact,
+    stale_rounds_after,
+)
 from .q_coverage import (
     card_lineage, coverage_blocker, coverage_cards, coverage_receipt, coverage_revisit_sources,
     task_question_card,
 )
 from .q_review import plan_q_review, q_review_passages, rejection_passages
-from .rejection_audit import (
-    CONTEXT, RECHECK_KIND, WORDING, hard_rejection, reader_rejection_kind, rejection_kind,
-)
 from .query_guard import sanitize_search_query
 from . import retrieval_relevance
 from .read_ranking import ReadCandidate, faculty_profile_rank, reorder_read_candidates
-from .reading_passages import execution_reread_passages
+from .reading_passages import (
+    execution_reread_passages,
+    observed_candidate,
+    owned_documents,
+    select_retained_passages,
+    unseen_passages,
+)
 from .retrieval_depth import RetrievalCandidate, RetrievalDepthPlan, RetrievalRoute, route_retrieval_depth
 from .retrieval_routes import (
     ALIAS_ROUTE,
@@ -130,11 +155,17 @@ from .scheduling import timestamp as dispatch_timestamp
 from .scheduling import release_unsent_request, unsent_request
 from .semantic_review import SemanticReview, needs_semantic_review, review_high_impact
 from .verification_recovery import (
-    apply_recovery, matches_recheck, recovery_plan, rejection_recovery, review_instruction,
-)
-from .stop_rules import (
-    AcademicProgress, academic_progress, academic_progress_delta, made_progress,
-    reached_no_new_fact, stale_rounds_after,
+    CONTEXT,
+    RECHECK_KIND,
+    WORDING,
+    apply_recovery,
+    hard_rejection,
+    matches_recheck,
+    reader_rejection_kind,
+    recovery_plan,
+    rejection_kind,
+    rejection_recovery,
+    review_instruction,
 )
 
 TERMINAL_WINDOWS = {"awarded", "terminated", "accepted", "operational"}
@@ -863,6 +894,8 @@ class ResearchRunner:
                 stop_reason = self._check_round(run, opportunity, prior_claims)
                 if stop_reason:
                     break
+                if rounds > 0:
+                    self.enforcer.record_round(run_id, opportunity_id)
                 try:
                     stop_reason = self._round(
                         run, opportunity, entity, rounds, now=self.clock(), errors=errors,
@@ -1198,7 +1231,27 @@ class ResearchRunner:
                 -item.priority,
             ),
         )
+        # Reward sources by real information gain (accepted claims + full-text docs),
+        # not HTTP ok, so zero-yield sources yield priority automatically.
+        bandit = SourceBandit()
+        doc_claims: dict[str, int] = {}
+        for claim in claims:
+            if claim.status is ClaimStatus.ACCEPTED and claim.document_id:
+                doc_claims[claim.document_id] = doc_claims.get(claim.document_id, 0) + 1
+        for obs in observations:
+            if obs.task_id not in by_task:
+                continue
+            gain = 0.0
+            for doc_id in obs.document_ids:
+                gain += 0.5 if doc_claims.get(doc_id) else 0.15
+                gain += 0.5 * min(1, doc_claims.get(doc_id, 0))
+            if obs.status is ObsStatus.OK and obs.items and gain == 0.0:
+                gain = 0.25
+            for sid in obs.per_source:
+                bandit.record(sid, "gap", min(1.0, gain))
         for gap in ordered_gaps:
+            missing_dim = gap.dimension is not None and gap.dimension not in covered_dims
+            dim_weight = 1.0 if missing_dim else 0.5
             for card_id in gap.suggested_cards:
                 if (opportunity.track is Track.ACADEMIC and card_id == "Q01"
                         and has_accepted_identity and counts.get("Q01", 0) >= 1):
@@ -1211,7 +1264,7 @@ class ResearchRunner:
                 proposal = heuristic.search_for_card(card, context)
                 if proposal is None:
                     continue
-                for source in card.source_ids:
+                for source in bandit.rank_sources(card.source_ids, "gap", weight=dim_weight):
                     declaration = self.config.sources.get(source)
                     meta = runtime.get(source, {})
                     if (not declaration or not declaration.enabled_by_default
@@ -1934,7 +1987,6 @@ class ResearchRunner:
     def _recover_pending_observations(self, run: Run, opportunity: Opportunity,
                                       entity: Entity, *, now: str, round_index: int = 0) -> int:
         """Read + verify observations that were committed before a crash."""
-        from ..evidence.verifier import VerifyContext, verify_batch
 
         if not self.config.policy.permitted("claim_submit"):
             return 0
@@ -3991,6 +4043,14 @@ class ResearchRunner:
         gaps = self.store.list_gaps(opportunity.opportunity_id, run_id=run.run_id, status="open")
         card_gaps = {card: gap for gap in reversed(gaps) for card in gap.suggested_cards}
         used = {ref for task in tasks for ref in task.params.get("retained_passages", ())}
+        reread_counts: dict[str, int] = {}
+        for task in tasks:
+            ref_doc = task.params.get("document_ref")
+            if task.params.get("retained_passages") and ref_doc:
+                reread_counts[ref_doc] = reread_counts.get(ref_doc, 0) + 1
+        max_rereads = max(
+            0, int(self.config.thresholds.budgets.get("retained_rereads_per_doc_max", 2)),
+        )
         seen: set[str] = set()
         recoveries = []
         for observation in reversed(observations):
@@ -3998,7 +4058,7 @@ class ResearchRunner:
                 continue
             fields = observation.article_reading.get("missing_fields", ())
             for doc_id in observation.document_ids:
-                if doc_id in seen:
+                if doc_id in seen or reread_counts.get(doc_id, 0) >= max_rereads:
                     continue
                 seen.add(doc_id)
                 missing = [item for item in fields if item.get("document_id") == doc_id
@@ -4978,11 +5038,11 @@ class ResearchRunner:
                         }, "按主题命中 DOI 回读方法和补充信息",
                             {"kind": "material_original", "identifier": dois[0],
                              "origin_task_id": obs.task_id, "origin_item_id": ranked[0].item_id})
+        cutoff = util.parse_date(run.cutoff_date)
+        scope = self.config.thresholds.default_window_months
         if (not task_papers and remaining() >= grant_reserve + 3
                 and not any((task.params.get("academic_discovery") or {}).get("kind") == "paper_attribution"
                             for task in tasks)):
-            cutoff = util.parse_date(run.cutoff_date)
-            scope = self.config.thresholds.default_window_months
             author_hits = []
             names = {util.norm_for_match(value).casefold() for value in
                      (name, *entity.aliases, *profile_aliases, discovery_pinyin_name(name)) if value}
@@ -5014,7 +5074,12 @@ class ResearchRunner:
             cleaned = util.norm_text(value)
             if not cleaned or len(cleaned) > 40:
                 return False
-            return not any(sep in cleaned for sep in ("，", "。", "课题组", "研究方向", "荣获"))
+            if any(sep in cleaned for sep in ("，", "。", "课题组", "研究方向", "荣获")):
+                return False
+            # Reject bare single-token ASCII abbreviations/formulas without domain context.
+            if cleaned.isascii() and " " not in cleaned and len(cleaned) <= 6:
+                return False
+            return True
 
         topic = next(
             (value for value in topics
@@ -5024,8 +5089,15 @@ class ResearchRunner:
         if (has_person_anchor and topic and budget.requests_remaining > grant_reserve
                 and budget.model_calls_used + 2 < self.enforcer.model_calls_per_opportunity
                 and callable(getattr(self.planner, "inspect_article", None))
-                and len(searched_topics) < int(self.config.thresholds.budgets.get("paper_need_searches_max", 2))):
-            search("Q02", "S03", topic, topic, {"to_publication_date": run.cutoff_date},
+                and len(searched_topics) < int(
+                    self.config.thresholds.budgets.get("paper_need_searches_max", 2)
+                )):
+            date_filters = {"to_publication_date": run.cutoff_date}
+            if cutoff is not None:
+                date_filters["from_publication_date"] = util.window_start(
+                    cutoff, scope,
+                ).isoformat()
+            search("Q02", "S03", topic, topic, date_filters,
                    f"围绕{topic}查同行论文摘要，寻找可核实的需求苗头",
                    {"kind": "paper_need", "identifier": topic}, read=False)
         return attempted
@@ -5119,22 +5191,29 @@ class ResearchRunner:
                 if info.get("author_affiliation_status") != "matched":
                     continue
                 doi, pmcid = normal_doi(info.get("doi")), normal_pmcid(info.get("pmcid"))
+                oa_locs = list(info.get("oa_locations") or ())[:6]
                 if doi in attempted or pmcid in attempted or doi in readable or pmcid in readable:
                     continue
-                if not pmcid and publisher_route(doi) in publisher_reads:
+                if not pmcid and not oa_locs and publisher_route(doi) in publisher_reads:
                     continue  # A DOI-only S39 search would return the same publisher URL.
                 # Exact arXiv originals compete in the budget-ranked direct-read stage.
                 if pmcid or (doi and not doi.startswith("10.48550/arxiv.")):
                     priority, fields = paper_task_priority(item), missing.get(doi, set())
-                    if not (priority or doi in focus or fields or pmcid or publisher_route(doi)):
+                    has_route = bool(pmcid or publisher_route(doi) or oa_locs)
+                    if not (priority or doi in focus or fields or has_route):
                         continue
                     papers.append((-priority, doi not in focus, -len(fields),
-                                   not bool(pmcid or publisher_route(doi)), item.rank or 999,
-                                   doi, pmcid, item.item_id))
-        for _, _, _, _, _, doi, pmcid, item_id in sorted(papers):
-            task = self._queue_targeted_followup(run, opportunity, "Q02", doi or pmcid, doi or pmcid,
-                ("S39",), {"doi": doi, "pmcid": pmcid, "origin_item_id": item_id},
-                "按已核论文标识定位公开方法、作者分工与致谢", now=now)
+                                   not has_route, item.rank or 999,
+                                   doi, pmcid, oa_locs, item.item_id))
+        for _, _, _, _, _, doi, pmcid, oa_locs, item_id in sorted(papers, key=lambda r: r[:7]):
+            filters: dict[str, Any] = {"doi": doi, "pmcid": pmcid, "origin_item_id": item_id}
+            if oa_locs:
+                filters["oa_locations"] = oa_locs
+            task = self._queue_targeted_followup(
+                run, opportunity, "Q02", doi or pmcid, doi or pmcid,
+                ("S39",), filters,
+                "按已核论文标识定位公开方法、作者分工与致谢", now=now,
+            )
             if task is not None:
                 return task
         return None
@@ -5343,6 +5422,14 @@ class ResearchRunner:
             key = util.norm_for_match(title)
             if key in titles or re.search(r"办公楼|产业大厦|宿舍", title):
                 continue
+            from .retrieval_relevance import contrastive_semantic_match
+
+            if contrastive_semantic_match(
+                title,
+                "材料实验室研发 中试验证 配方合成 表征测试 质控分析",
+                "发电 电网 能源站 光伏 风电 储能 电力调度 办公楼 宿舍 基础设施建设",
+            ) is False:
+                continue
             scope = project_scope(self.store, self.config, run, parent, entity, document_id, title)
             if scope is None or (scope["kind"] == "environmental_approval" and not scope["laboratory_project"]):
                 continue
@@ -5360,8 +5447,6 @@ class ResearchRunner:
             if scope["kind"] == "budget" and self.config.policy.permitted("claim_submit"):
                 from ..evidence.project_trace import (annual_project_budget_facts, annual_project_capital_facts,
                                                       annual_project_progress_facts)
-                from ..evidence.verifier import VerifyContext, verify_claim
-
                 text = self.store.get_document_text(document_id) or ""
                 context = VerifyContext(run_id=run.run_id, cutoff=util.parse_date(run.cutoff_date),
                                         config=self.config, store=self.store, opportunity=child, entity=entity,
@@ -5391,7 +5476,6 @@ class ResearchRunner:
         if (parent.opportunity_type == "procurement_lot" or not self.config.policy.permitted("claim_submit")
                 or academic and (discovered_from is not None or not workflow_enabled(self.config, Track.ACADEMIC))):
             return
-        from ..evidence.verifier import VerifyContext, verify_claim
 
         cutoff = util.parse_date(run.cutoff_date)
         origin = discovered_from or parent
@@ -6484,7 +6568,6 @@ class ResearchRunner:
                                        entity: Entity, result: Any, *,
                                         now: str) -> ReadingContext | None:
         from ..evidence.issuer_facts import issuer_report_proposals
-        from ..evidence.verifier import VerifyContext, verify_batch
 
         if self.cancel_token.cancelled:
             raise RunCancelled(self.cancel_token.reason)
@@ -6803,7 +6886,6 @@ class ResearchRunner:
 
     def _recheck_personal_directions(self, run: Run, opportunity: Opportunity, entity: Entity, *, now: str) -> int:
         """Retry a saved direction when another original now proves both appointments."""
-        from ..evidence.verifier import VerifyContext, verify_claim
 
         if opportunity.track is not Track.ACADEMIC or not self.config.policy.permitted("claim_submit"):
             return 0
@@ -7011,7 +7093,6 @@ class ResearchRunner:
             return 0
 
         from ..evidence.gap import BUSINESS_GAP_CODES, G_MISSING_DIMENSION, build_gaps
-        from ..evidence.verifier import VerifyContext, verify_batch, verify_claim
 
         gaps = build_gaps(opportunity, score, claims, self.config, run_id=run_id)
         focus = sorted((gap for gap in gaps if gap.reason_code in BUSINESS_GAP_CODES
@@ -7253,7 +7334,6 @@ class ResearchRunner:
         decisions: list[ClaimDecision], *, now: str,
     ) -> None:
         """Reread one bound original and independently verify one candidate."""
-        from ..evidence.verifier import WORKFLOW_EQUIVALENCE_SUPPORTED, VerifyContext, verify_claim
         from .candidate_review import KIND as CANDIDATE_REVIEW
         from .candidate_review import POOL
 
@@ -7538,13 +7618,11 @@ class ResearchRunner:
                               scoring_reviews: tuple[ClaimProposal, ...] = (),
                               current_observations: tuple[ToolObservation, ...] = (),
                                submission_trace: list[tuple[str, Any]] | None = None) -> list[ClaimDecision]:
-        from ..evidence.verifier import (VerifyContext, procurement_attachment_facts, public_grant_facts,
-                                         shared_inventory_facts, verified_grant_award_fact, verify_batch)
         from ..evidence.project_trace import (annual_project_capital_facts, annual_project_progress_facts,
                                               project_trace_facts)
         from ..evidence.academic_originals import (university_original_facts, university_research_funding_fact,
                                                    university_sample_method_fact)
-        from ..evidence.site_originals import site_automation_trial_fact
+        from ..evidence.issuer_facts import site_automation_trial_fact
         from ..evidence.issuer_facts import issuer_report_proposals, overlaps_issuer_automation_mention
 
         observation = result.observation
@@ -7660,7 +7738,6 @@ class ResearchRunner:
         if not self.config.policy.permitted("claim_submit"):
             return
         from ..evidence.lot_dossier import lot_dossier_facts
-        from ..evidence.verifier import VerifyContext, verify_batch
 
         claims = self.store.list_claims(opportunity.opportunity_id, run.run_id)
         eligible = {cl.document_id for cl in claims if cl.status is ClaimStatus.ACCEPTED}
@@ -7834,7 +7911,6 @@ class ResearchRunner:
     # ------------------------------------------------------------------ #
     def _verify_conflicts(self, opportunity: Opportunity, run_id: str, *,
                           now: str) -> list[Claim]:
-        from ..evidence.verifier import detect_conflicts
 
         claims = self.store.list_claims(opportunity.opportunity_id, run_id)
         documents = self._documents(run_id)

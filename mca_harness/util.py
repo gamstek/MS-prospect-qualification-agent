@@ -105,11 +105,6 @@ def iso_date(value: str | _dt.date | _dt.datetime | None) -> str | None:
     return parsed.strftime(ISO_DATE) if parsed else None
 
 
-def iso_datetime(value: str | _dt.datetime | None) -> str | None:
-    parsed = parse_datetime(value)
-    return parsed.strftime(ISO_DATETIME) if parsed else None
-
-
 def add_months(value: _dt.date, months: int) -> _dt.date:
     """Calendar-month arithmetic with day clamping (2026-03-31 - 1m = 2026-02-28)."""
     year = value.year + (value.month - 1 + months) // 12
@@ -137,13 +132,6 @@ def in_window(value: _dt.date | None, cutoff: _dt.date, months: int) -> bool:
 def months_between(earlier: _dt.date, later: _dt.date) -> int:
     """Whole calendar months between two dates (used for recency ranking)."""
     return (later.year - earlier.year) * 12 + (later.month - earlier.month)
-
-
-def date_or_none(value: Any) -> _dt.date | None:
-    try:
-        return parse_date(value)
-    except (TypeError, ValueError):
-        return None
 
 
 # --------------------------------------------------------------------------- #
@@ -402,45 +390,9 @@ def write_text(path: str | Path, text: str) -> Path:
     return p
 
 
-def read_jsonl(path: str | Path) -> list[dict]:
-    rows: list[dict] = []
-    p = Path(path)
-    if not p.exists():
-        return rows
-    with open(p, "r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if line:
-                rows.append(json.loads(line))
-    return rows
-
-
-def append_jsonl(path: str | Path, row: Mapping[str, Any]) -> None:
-    p = Path(path)
-    ensure_dir(p.parent)
-    with open(p, "a", encoding="utf-8", newline="\n") as fh:
-        fh.write(canonical_json(dict(row)) + "\n")
-
-
 # --------------------------------------------------------------------------- #
 # small collection helpers
 # --------------------------------------------------------------------------- #
-def as_tuple(value: Any) -> tuple:
-    if value is None:
-        return ()
-    if isinstance(value, tuple):
-        return value
-    if isinstance(value, str):
-        return (value,)
-    if isinstance(value, Iterable):
-        return tuple(value)
-    return (value,)
-
-
-def as_dict(value: Any) -> dict:
-    return dict(value) if isinstance(value, Mapping) else {}
-
-
 def unique(items: Iterable[Any], key=None) -> list[Any]:
     seen: set = set()
     out: list[Any] = []
@@ -455,13 +407,6 @@ def unique(items: Iterable[Any], key=None) -> list[Any]:
 
 def chunked(items: Sequence[Any], size: int) -> list[list[Any]]:
     return [list(items[i: i + size]) for i in range(0, len(items), size)]
-
-
-def first_non_empty(*values: Any) -> Any:
-    for value in values:
-        if value is not None and value != "" and value != []:
-            return value
-    return None
 
 
 def to_jsonable(obj: Any) -> Any:
@@ -609,10 +554,6 @@ def procurement_project_refs(text: str) -> list[str]:
 
 
 
-def now_filename_stamp() -> str:
-    return utc_now().strftime("%Y%m%dT%H%M%SZ")
-
-
 def distinct_ordered(items: Iterable[str]) -> list[str]:
     return list(dict.fromkeys(i for i in items if i))
 
@@ -629,10 +570,3 @@ def to_number(value: Any) -> float | None:
 def contains_any(haystack: str, needles: Iterable[str]) -> bool:
     text = nfkc(haystack).lower()
     return any(n and n.lower() in text for n in needles)
-
-
-def split_terms(text: str) -> list[str]:
-    """Split a bilingual query template on the documented ``/`` separator."""
-    if not text:
-        return []
-    return [part.strip() for part in re.split(r"[/／]", text) if part.strip()]

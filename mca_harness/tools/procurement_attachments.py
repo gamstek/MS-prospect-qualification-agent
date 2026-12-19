@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote, unquote, urljoin, urlsplit
 
 from .. import util
+from .base import extract_anchor_links
 
 
 GD_ATTACHMENT_HOST = "ygp.gdzwfw.gov.cn"
@@ -92,43 +92,19 @@ def _ordered(entries: list[dict[str, str]]) -> list[dict[str, str]]:
     return list(unique.values())[:MAX_PUBLIC_ATTACHMENTS]
 
 
-class _LinkedFiles(HTMLParser):
-    def __init__(self, page_url: str) -> None:
-        super().__init__(convert_charrefs=True)
-        self.page_url = page_url
-        self.files: list[dict[str, str]] = []
-        self.link: dict[str, str] = {}
-        self.label: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs) -> None:
-        if tag == "a":
-            self.link = dict(attrs)
-            self.label = []
-
-    def handle_data(self, data: str) -> None:
-        if self.link:
-            self.label.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag != "a" or not self.link:
-            return
-        link, self.link = self.link, {}
-        href = link.get("href")
-        if not href or href.startswith(("#", "javascript:")):
-            return
-        url = urljoin(self.page_url, href)
-        name = link.get("title") or "".join(self.label).strip() or link.get("download")
-        if name and (entry := _file_entry(self.page_url, url, name)):
-            self.files.append(entry)
-
-
 def html_procurement_attachments(page_url: str, html: str) -> list[dict[str, str]]:
     if util.domain_of(page_url) not in PUBLISHER_HOSTS:
         return []
-    parser = _LinkedFiles(page_url)
-    parser.feed(html)
-    parser.close()
-    return _ordered(parser.files)
+    files: list[dict[str, str]] = []
+    for link, inner in extract_anchor_links(html):
+        href = link.get("href")
+        if not href or href.startswith(("#", "javascript:")):
+            continue
+        url = urljoin(page_url, href)
+        name = link.get("title") or inner.strip() or link.get("download")
+        if name and (entry := _file_entry(page_url, url, name)):
+            files.append(entry)
+    return _ordered(files)
 
 
 def guangdong_procurement_attachments(page_url: str, columns: list[Any]) -> list[dict[str, str]]:

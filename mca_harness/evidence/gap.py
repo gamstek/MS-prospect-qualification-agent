@@ -30,6 +30,9 @@ from ..domain import (
     OpportunityScore,
     RC,
     Track,
+    enum_value as _value,
+    parse_dimension as _dim,
+    record_attr as _attr,
 )
 
 G_MISSING_DIMENSION = "G_MISSING_DIMENSION"
@@ -69,29 +72,6 @@ _MAX_CARDS = 2
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _value(value: Any) -> Any:
-    return getattr(value, "value", value)
-
-
-def _dim(value: Any) -> Dimension | None:
-    if value is None:
-        return None
-    if isinstance(value, Dimension):
-        return value
-    try:
-        return Dimension(str(value))
-    except ValueError:
-        return None
-
-
 def _status(claim: Any) -> str:
     return str(_value(_attr(claim, "status", "")) or "")
 

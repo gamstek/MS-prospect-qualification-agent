@@ -118,7 +118,7 @@ class _Stage:
                 f"**{heading}**\n\n" + "\n".join(f"- {entry}" for entry in entries)
                 for heading, entries in (
                     ("当前依据与判断", self.analysis.values()),
-                    ("正在分析", self.in_progress.values() if active else ()),
+                    ("正在分析", dict.fromkeys(self.in_progress.values()) if active else ()),
                     ("原件核验结果", self.verification.values()),
                     ("尚待核实", self.questions.values()),
                     ("拟采取的行动", self.next_steps.values()),
@@ -206,12 +206,13 @@ class ProgressLog:
     def _analysis_text(entries: dict[str, str], value: object, *, prefix: str = "") -> None:
         text = public_event_text(value, maxsize)
         if _INTERNAL_REF.search(text):
-            starts_with_label = _INTERNAL_REF.match(text) is not None
             text = _INTERNAL_REF_LIST.sub("", text)
             text = re.sub(r"[（(]\s*[至、/；,，\s-]*[）)]", "", text)
-            text = text.strip(" ，")
-            if starts_with_label:
-                text = _LABEL_PREFIX.sub("", text, count=1)
+            text = re.sub(r"[/／]\d{2,}\b", "", text)
+            text = re.sub(r"(?:基于观察|以补|把|覆盖)\s*(?:至|与)?\s*(?=[。，；：:\s]|的|$)", "", text)
+            text = re.sub(r"[,，、;；:：]\s*(?=[）)])", "", text)
+            text = re.sub(r"[ \t]{2,}", " ", text).strip(" ，")
+            text = _LABEL_PREFIX.sub("", text, count=1)
         if key := norm_for_match(text):
             entries.setdefault(key, prefix + _MARKDOWN.sub(r"\\\1", text))
 

@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
-from ..domain import AccessLevel, DocumentVersion
+from ..domain import AccessLevel, DocumentVersion, enum_value as _value, record_attr as _attr
 
 #: access levels that only reproduce another source's metadata/abstract
 _INDEX_LIKE = frozenset({AccessLevel.INDEX.value, AccessLevel.METADATA.value, AccessLevel.ABSTRACT.value})
@@ -27,18 +27,6 @@ _MIN_TITLE_CHARS = 8
 # --------------------------------------------------------------------------- #
 # small helpers (claims/documents may be dataclasses or plain mappings)
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _value(value: Any) -> Any:
-    return getattr(value, "value", value)
-
-
 def _as_list(value: Any) -> list:
     if value is None:
         return []

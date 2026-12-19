@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
+
+from .. import util
 
 AUTOMATION_CONTEXT_REASON = "AUTOMATION_CONTEXT_ONLY"
 PUBLIC_TRAINING_REASON = "公共仪器培训只证明平台活动，须核本人或课题组的实际实验操作。"
@@ -121,3 +123,97 @@ def manual_experiment_without_digital_records(passage: str) -> bool:
         and _NO_DIGITAL_RECORD.search(clause)
         for clause in automation_clauses(passage)
     )
+
+
+# --------------------------------------------------------------------------- #
+# production capacity vs. lab operating evidence (merged from lab_capacity.py)
+# --------------------------------------------------------------------------- #
+PAIN_PRODUCTION_CAPACITY = "PAIN_PRODUCTION_CAPACITY"
+
+_CAP_PRODUCTION = re.compile(
+    r"产能|产销|产量|产值|销量|销售量|库存量|年产|产线|生产(?!基地)|"
+    r"生产基地.{0,6}利用率|吨[/每]年|吨·年-1|"
+    r"(?:production|manufacturing)(?:capacity|line|output|volume)|tonnes?/(?:year|yr)",
+    re.I,
+)
+_CAP_LAB = re.compile(
+    r"实验室|试验室|实验设备|试验设备|仪器|样品|试样|制样|送样|送检|检测|检验|"
+    r"测量|表征|复测|返测|上机|化验|质检|签核|批次放行|laboratory|samples?|instruments?",
+    re.I,
+)
+_CAP_BURDEN = re.compile(
+    r"排队|积压|等待|延误|瓶颈|耗时|工时|周转|利用率|复测|返测|吞吐|重复操作|"
+    r"backlog|queue|waitingtime|turnaround|utili[sz]ation",
+    re.I,
+)
+_CAP_SPARE = re.compile(r"余量充足|富余|空闲|(?:无|无需|没有|未出现)(?:排队|等待|积压|瓶颈|困难)")
+_CAP_UNOBSERVED = re.compile(r"未披露|未报告|未提供|未统计|未记录|暂无数据|尚待核实")
+_CAP_NUMBER = re.compile(r"\d+(?:,\d{3})*(?:\.\d+)?%?")
+_CAP_BOUNDARY = re.compile(r"[。;!?\r\n]|,(?!\d)")
+
+
+def _production_row(source: str, excerpt: str) -> bool:
+    start = source.find(excerpt)
+    if start < 0:
+        return False
+    end = start + len(excerpt)
+    before = re.split(r"[。;!?]", source[max(0, start - 120) : start])[-1]
+    after = re.split(r"[。;!?]", source[end : end + 24])[0]
+    return bool(_CAP_PRODUCTION.search(before + excerpt + after))
+
+
+def _lab_clause(clause: str, level: int) -> bool:
+    if (
+        not _CAP_LAB.search(clause)
+        or _CAP_PRODUCTION.search(clause)
+        or _CAP_UNOBSERVED.search(clause)
+    ):
+        return False
+    if level == 0:
+        return bool(_CAP_SPARE.search(clause))
+    if level == 1 and re.search(r"预约|须知|操作规程", clause):
+        return True
+    if _CAP_SPARE.search(clause) or not _CAP_BURDEN.search(clause):
+        return False
+    return level < 4 or bool(_CAP_NUMBER.search(clause))
+
+
+def _lab_clauses(part: str, level: int) -> list[str]:
+    return [
+        util.norm_text(clause)
+        for clause in _CAP_BOUNDARY.split(util.nfkc(part))
+        if _lab_clause(util.norm_for_match(clause), level)
+    ]
+
+
+def lab_capacity_evidence(
+    text: str, passages: Sequence[str], fact: str, *, level: int
+) -> str | None:
+    """Isolate laboratory observations when production data are cited."""
+    excerpts = tuple(util.norm_for_match(part) for part in passages)
+    if not any(_CAP_PRODUCTION.search(part) for part in excerpts):
+        fragments = [
+            part for part in excerpts
+            if re.search(r"\d|利用率|余量|负荷|百分之", part) and not _CAP_LAB.search(part)
+        ]
+        if not fragments:
+            return None
+        source = util.norm_for_match(text)
+        if not any(_production_row(source, part) for part in fragments):
+            return None
+
+    observations = [clause for part in passages for clause in _lab_clauses(part, level)]
+    assertion = util.norm_for_match(fact)
+    if _CAP_PRODUCTION.search(assertion):
+        assertion = util.norm_for_match("。".join(_lab_clauses(fact, level)))
+        if not assertion:
+            return ""
+    numbers = set(_CAP_NUMBER.findall(assertion))
+    matches = []
+    for clause in observations:
+        value = util.norm_for_match(clause)
+        if "利用率" in assertion and "利用率" not in value:
+            continue
+        if numbers <= set(_CAP_NUMBER.findall(value)):
+            matches.append(clause)
+    return "。\n".join(matches)

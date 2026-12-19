@@ -33,7 +33,29 @@ from decimal import Decimal
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
-from ..academic_papers import COOPERATIVE_PAPER_TASK_REASON
+from ..academic_papers import (
+    COOPERATIVE_PAPER_TASK_REASON,
+    INDEX_FUNDING_RECORDS,
+    cited_paper_affiliation_matches,
+    index_funding_line,
+    index_funding_records,
+    indexed_author_affiliation_matches,
+    is_bound_joint_paper_digital_workflow,
+    is_indexed_paper,
+    paper_study_attributed,
+    topic_only_abstract,
+)
+from .academic_originals import (
+    PROFILE_SNAPSHOT,
+    academic_profile_has_subject,
+    academic_snapshot_available,
+    academic_snapshot_day,
+    faculty_site_profile_origin,
+    is_university_research_funding_fact,
+    is_university_sample_method_fact,
+    profile_direction_observed_day,
+    university_original_matches,
+)
 from ..config import Config
 from ..domain import (
     AccessLevel,
@@ -53,16 +75,16 @@ from ..domain import (
     ToolObservation,
     Track,
     entity_unit_matches,
+    enum_value as _value,
     opportunity_unit_matches,
+    parse_dimension as _dimension,
+    record_attr as _attr,
 )
 from ..errors import VerificationError
 from ..runtime.semantic_claims import (
     WORKFLOW_EQUIVALENCE_KINDS, SemanticClaimProposal, workflow_equivalence_kind,
 )
 from ..store import Store
-from ..tools.academic_funding import (
-    INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records,
-)
 from ..tools.academic_identity import author_metadata_lines
 from ..tools.annual_project_rows import construction_budget_rows
 from ..tools.procurement_attachments import attachment_role
@@ -77,7 +99,10 @@ from .financial_tables import (
     ISSUER_RD_EXPENSE_WEAK_REASON, annual_revenue_cells, cited_annual_issuer_rd_expense, cited_annual_revenue,
     is_issuer_rd_expense_disclosure,
 )
-from .lab_capacity import PAIN_PRODUCTION_CAPACITY, lab_capacity_evidence
+from .automation_scope import (
+    PAIN_PRODUCTION_CAPACITY,
+    lab_capacity_evidence,
+)
 from .procurement import academic_procurement_role
 
 #: facts that exist only as qualification evidence (never a score anchor)
@@ -368,7 +393,7 @@ _YUAN_LABEL = re.compile(
     rf"(?:合同|中标|成交)(?:金额|总价)\s*(?:\(\s*(?P<scale>[万亿]?)\s*元\s*\))?"
     rf"\s*:\s*(?:人民币|¥)?\s*(?P<number>{_NUMBER})(?![\d.,万亿])"
 )
-_YUAN_UNIT = re.compile(r"(?:金额单位|单位)\s*:\s*(?P<scale>[万亿]?)\s*元")
+_YUAN_UNIT = re.compile(r"(?:金额单位|单位)\s*[:：]\s*(?P<scale>[万亿]?)\s*元")
 _YUAN_SCALE = {"": 1, "万": 10_000, "亿": 100_000_000}
 _HONOR_ONLY_CANDIDATE = re.compile(
     r"荣誉与奖励|优秀博士论文|科学技术(?:进步)?奖|技术发明奖|荣获|获奖|表彰|"
@@ -492,29 +517,6 @@ class VerifyContext:
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _value(value: Any) -> Any:
-    return getattr(value, "value", value)
-
-
-def _dimension(value: Any) -> Dimension | None:
-    if value is None:
-        return None
-    if isinstance(value, Dimension):
-        return value
-    try:
-        return Dimension(str(value))
-    except ValueError:
-        return None
-
-
 def _support(value: Any) -> str:
     return str(_value(value) or "support")
 
@@ -529,8 +531,6 @@ def index_only_document(doc: Any) -> bool:
 
 def scoring_source_issue(claim: Any, doc: Any, cutoff: str | _dt.date | None) -> str:
     """Check the original's reading level and date basis for scoring and publication."""
-    from ..academic_papers import topic_only_abstract
-    from .academic_originals import profile_direction_observed_day
 
     if topic_only_abstract(doc):
         return "只提供主题文献线索，缺少评估对象归属"
@@ -765,7 +765,6 @@ def _reported_paper_batches(passages: Sequence[str]) -> bool:
 def _cooperative_paper_task_issue(
     proposal: ClaimProposal, doc: DocumentVersion, ctx: VerifyContext, passages: Sequence[str],
 ) -> str:
-    from ..academic_papers import cited_paper_affiliation_matches
 
     observations = ctx.store.list_observations(ctx.run_id, ctx.opportunity.opportunity_id) if ctx.store else ()
     if (not cited_paper_affiliation_matches(doc, proposal.citations, ctx.entity, ctx.opportunity,
@@ -934,6 +933,47 @@ def _yuan(match: re.Match) -> Decimal:
     return Decimal(match["number"].replace(",", "")) * _YUAN_SCALE[match["scale"] or ""]
 
 
+_SPLIT_COMMA_DIGITS = re.compile(r"(,\d{1,2})\s+(?=\d{1,2}(?:,\d{3})*(?:\.\d+)?(?![\d.,]))")
+_SPLIT_DEC_DIGITS = re.compile(r"(\.\d)\s+(?=\d(?![\d.,]))")
+_SPLIT_DOT_DIGITS = re.compile(r"(\.)\s+(?=\d{1,2}(?![\d.,]))")
+_SPLIT_BEFORE_DOT = re.compile(r"(\d)\s+(\.\d{1,2}(?![\d.,]))")
+
+
+def _dewrap_pdf_numbers(text: str) -> str:
+    """Rejoin currency/table numbers split mid-token across PDF line wraps."""
+    fixed = text
+    for _ in range(3):
+        updated = _SPLIT_COMMA_DIGITS.sub(r"\1", fixed)
+        updated = _SPLIT_BEFORE_DOT.sub(r"\1\2", updated)
+        updated = _SPLIT_DOT_DIGITS.sub(r"\1", updated)
+        updated = _SPLIT_DEC_DIGITS.sub(r"\1", updated)
+        if updated == fixed:
+            break
+        fixed = updated
+    return fixed
+
+
+def _locate_raw_span(probe: str, text: str) -> int | None:
+    """Return the unique raw offset of ``probe`` in ``text``, tolerating whitespace wraps."""
+    pos = text.find(probe)
+    if pos >= 0:
+        return None if text.find(probe, pos + 1) >= 0 else pos
+    compact_probe = "".join(probe.split())
+    if len(compact_probe) < 6:
+        return None
+    offsets: list[int] = []
+    compact_chars: list[str] = []
+    for idx, ch in enumerate(text):
+        if not ch.isspace():
+            offsets.append(idx)
+            compact_chars.append(ch)
+    compact_text = "".join(compact_chars)
+    hit = compact_text.find(compact_probe)
+    if hit < 0 or compact_text.find(compact_probe, hit + 1) >= 0:
+        return None
+    return offsets[hit]
+
+
 _EQUIPMENT_FEE = re.compile(r"(?:仪器|设备)购置(?:经)?费")
 _UNCOMMITTED_FEE = re.compile(
     r"未|无|不予|尚待|拟|计划|申请中|预计|估算|取消|撤销|报价|限价|上限|建议|若|假设|"
@@ -976,11 +1016,13 @@ def _quote_detail_issue(doc: Any, dimension: Dimension, fact: str, passages: Seq
     if asserted:
         cited = set()
         for passage in passages:
-            cited.update(_yuan(match) for match in _YUAN_AMOUNT.finditer(passage))
-            cited.update(_yuan(match) for match in _YUAN_LABEL.finditer(passage))
-            if units := _YUAN_UNIT.search(passage):
-                cited.update(Decimal(number.replace(",", "")) * _YUAN_SCALE[units["scale"]]
-                             for number in re.findall(rf"(?<![\d.,]){_NUMBER}(?![\d.,])", passage))
+            dewrapped = _dewrap_pdf_numbers(passage)
+            cited.update(_yuan(match) for match in _YUAN_AMOUNT.finditer(dewrapped))
+            cited.update(_yuan(match) for match in _YUAN_LABEL.finditer(dewrapped))
+            if units := _YUAN_UNIT.search(dewrapped):
+                scale = _YUAN_SCALE[units["scale"]]
+                found = re.findall(rf"(?<![\d.,]){_NUMBER}(?![\d.,])", dewrapped)
+                cited.update(Decimal(n.replace(",", "")) * scale for n in found)
         ids = _attr(doc, "identifiers", {}) or {}
         for row in ids.get("project_rows", ()):
             amount = str(row.get("funding") or "").replace(",", "")
@@ -995,6 +1037,30 @@ def _quote_detail_issue(doc: Any, dimension: Dimension, fact: str, passages: Seq
                 unit = row.get("budget_unit")
                 if unit in {"元", "万元", "亿元"} and any(util.find_quote(row["row_quote"], q).found for q in passages):
                     cited.add(Decimal(row["budget_amount"]) * _YUAN_SCALE[unit.removesuffix("元")])
+        if not asserted.issubset(cited) and text:
+            # Inherit ONLY the unambiguous table unit header (never numbers from other
+            # sentences) for numbers already present inside the de-wrapped quote.
+            for passage in passages:
+                probe = passage.strip()
+                dewrapped = _dewrap_pdf_numbers(probe)
+                nums = re.findall(rf"(?<![\d.,]){_NUMBER}(?![\d.,])", dewrapped)
+                if len(probe) < 6 or not nums:
+                    continue
+                pos = _locate_raw_span(probe, text)
+                if pos is None:
+                    continue
+                block_start = max(
+                    0,
+                    text.rfind("\n\n", 0, pos) + 2 if "\n\n" in text[:pos] else 0,
+                    pos - 1200,
+                )
+                headers = list(_YUAN_UNIT.finditer(text[block_start:pos]))
+                if not headers:
+                    continue
+                # Require unambiguous unit header in the table block.
+                if len({h["scale"] for h in headers}) == 1:
+                    scale = _YUAN_SCALE[headers[-1]["scale"]]
+                    cited.update(Decimal(number.replace(",", "")) * scale for number in nums)
         if not asserted.issubset(cited):
             return "事实所述金额需要在同一引文或经核对的原表行中定位"
 
@@ -1140,7 +1206,6 @@ def _corroborated_direction_origin(ctx: VerifyContext, doc: DocumentVersion,
     """Bind a personal direction across appointments without assigning experimental work."""
     from ..tools.connectors.academic_portal import campus_root, institution_mentioned
     from ..runtime.academic_seeds import grant_campus_entry_url
-    from .academic_originals import academic_profile_has_subject
 
     entity = ctx.entity
     list_claims = getattr(ctx.store, "list_claims", None)
@@ -1392,7 +1457,6 @@ def _paper_workflow_signal(
 
 
 def _paper_study_linked(ctx: VerifyContext, doc: DocumentVersion, proposal: ClaimProposal) -> bool:
-    from ..academic_papers import paper_study_attributed
 
     if ctx.entity is None:
         return False
@@ -1790,7 +1854,6 @@ def verify_claim(
     if (_attr(doc, "identifiers", {}) or {}).get("candidate_scope") == "affiliation_diagnosis":
         return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
                        ("任职冲突原件仅用于核对身份与任职期间。",), now, doc)
-    from ..academic_papers import indexed_author_affiliation_matches, is_indexed_paper, topic_only_abstract
 
     if topic_only_abstract(doc):
         return _review(proposal, ctx, dim, RC.R_REVIEW_REQUIRED,
@@ -1825,7 +1888,6 @@ def verify_claim(
                       == util.norm_for_match(_attr(ctx.opportunity, "execution_unit", "") or ""))
     if (support == Support.SUPPORT.value and config.thresholds.get("qualification.bounded_weak_evidence", False)):
         if judgment_key == "PUR-WEAK":
-            from .academic_originals import is_university_research_funding_fact
 
             research_funding = is_university_research_funding_fact(proposal, doc, text, ctx.entity,
                                                                    ctx.opportunity, config)
@@ -1844,7 +1906,6 @@ def verify_claim(
                 doc, text, ctx.opportunity, issuer=_attr(ctx.entity, "canonical_name", ""),
                 fact=fact, citations=proposal.citations)
         elif judgment_key == "INT-PARTIAL":
-            from .academic_originals import is_university_sample_method_fact
 
             sample_method = is_university_sample_method_fact(proposal, doc, text, ctx.entity,
                                                               ctx.opportunity, config)
@@ -1855,7 +1916,7 @@ def verify_claim(
                 proposal, doc, text, ctx.opportunity, config, documents=ctx.documents.values(),
                 text_for=lambda doc_id: _document_text(ctx.documents.get(doc_id), ctx))
         elif judgment_key == "AUT-PARTIAL" and _attr(ctx.opportunity, "opportunity_type", "") == "site_research":
-            from .site_originals import is_site_automation_trial_fact
+            from .issuer_facts import is_site_automation_trial_fact
 
             trial_system = is_site_automation_trial_fact(proposal, doc, text, ctx.entity, ctx.opportunity, config)
     issuer = _attr(ctx.entity, "canonical_name", "")
@@ -1962,7 +2023,6 @@ def verify_claim(
         if (not paper_workflow and judgment_key == "AUT-MENTION" and support == Support.SUPPORT.value
                 and own_unit_claim and _access(doc) in {"full_text", "article_text"}
                 and config.thresholds.get("qualification.bounded_joint_paper_digital_workflow", False)):
-            from ..academic_papers import is_bound_joint_paper_digital_workflow
 
             joint_paper_workflow = is_bound_joint_paper_digital_workflow(
                 proposal, doc, text, ctx.entity, ctx.opportunity, config,
@@ -2118,11 +2178,6 @@ def verify_claim(
             and entity.identity_status != "ambiguous"
             and doc.doc_type in {DocType.NEWS, DocType.OTHER, DocType.FACILITY_NOTICE}
             and support in {Support.SUPPORT.value, Support.BACKGROUND.value}):
-        from .academic_originals import (
-            academic_profile_has_subject, academic_snapshot_available, academic_snapshot_day,
-            faculty_site_profile_origin, university_original_matches,
-        )
-
         excerpt = util.norm_for_match(quote_norm).casefold()
         named_profile = academic_profile_has_subject(doc, text, entity)
         profile_original = bool(personal_direction_origin) or (
@@ -2506,7 +2561,6 @@ def verify_claim(
     if personal_direction_origin:
         reasons.append(f"{PERSONAL_DIRECTION_REASON}{personal_direction_origin}")
     if profile_snapshot:
-        from .academic_originals import PROFILE_SNAPSHOT
 
         reasons.append(PROFILE_SNAPSHOT)
         if profile_origin is not None:

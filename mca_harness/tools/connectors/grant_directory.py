@@ -12,7 +12,7 @@ from ...domain import AccessLevel, DocType, ObsStatus
 from ..reader import strip_markup
 from .base import (
     BaseConnector, ConnectorContext, HttpRequest, SearchRequest, ToolResult, TransportError,
-    build_item, classify_http_status, html_headers, make_result, source_status,
+    build_item, classify_http_status, html_headers, single_source_result,
     urllib_transport,
 )
 
@@ -120,10 +120,10 @@ class GrantDirectoryConnector(BaseConnector):
                 break
         status = ObsStatus.OK if items else ObsStatus.EMPTY
         latency_ms = int((time.perf_counter() - started) * 1000)
-        return make_result(self.name, status, items=items, request=payload,
-                           request_count=1, latency_ms=latency_ms,
-                           per_source={source_id: source_status(source_id, status,
-                                                                count=len(items), latency_ms=latency_ms)})
+        return single_source_result(
+            self.name, source_id, status, items=items, request=payload,
+            request_count=1, latency_ms=latency_ms,
+        )
 
     @staticmethod
     def _official_article_url(value: str) -> str:
@@ -138,6 +138,7 @@ class GrantDirectoryConnector(BaseConnector):
 
     def _failure(self, source_id: str, payload: dict[str, Any], status: ObsStatus,
                  message: str, reason: str, *, request_count: int = 1) -> ToolResult:
-        return make_result(self.name, status, request=payload, error=message, stop_reason=reason,
-                           request_count=request_count, per_source={source_id: source_status(
-                               source_id, status, error=message, limited=status is ObsStatus.BLOCKED)})
+        return single_source_result(
+            self.name, source_id, status, request=payload, error=message,
+            stop_reason=reason, request_count=request_count,
+        )

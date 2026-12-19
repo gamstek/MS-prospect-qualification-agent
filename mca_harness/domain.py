@@ -582,6 +582,32 @@ def _as_list(value) -> list:
     return list(value)
 
 
+def record_attr(obj: Any, name: str, default: Any = None) -> Any:
+    """Read a field from either a domain dataclass or a plain mapping."""
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(name, default)
+    return getattr(obj, name, default)
+
+
+def enum_value(value: Any) -> Any:
+    """Return an enum's ``.value`` when present, otherwise the value itself."""
+    return getattr(value, "value", value)
+
+
+def parse_dimension(value: Any) -> Dimension | None:
+    """Parse a :class:`Dimension` from an enum or string, returning ``None`` if invalid."""
+    if value is None:
+        return None
+    if isinstance(value, Dimension):
+        return value
+    try:
+        return Dimension(str(value))
+    except ValueError:
+        return None
+
+
 # --------------------------------------------------------------------------- #
 # records
 # --------------------------------------------------------------------------- #

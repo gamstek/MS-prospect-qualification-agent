@@ -33,6 +33,8 @@ from ..domain import (
     Tier,
     Track,
     WindowStatus,
+    enum_value as _value,
+    record_attr as _attr,
 )
 
 _BAN_FACT_CLASS = "compliance.rebuttal_blocked"
@@ -48,18 +50,6 @@ _TRACK_ORDER = {track.value: index for index, track in enumerate((Track.ACADEMIC
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _value(value: Any) -> Any:
-    return getattr(value, "value", value)
-
-
 def _window(opportunity: Opportunity) -> str:
     return str(_value(_attr(opportunity, "window_status", "unknown")) or "unknown")
 

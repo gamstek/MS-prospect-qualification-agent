@@ -44,7 +44,7 @@ from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
 from ..decision.scoring import _evidence_digest as _score_evidence_digest
-from ..domain import DIMENSIONS, ClaimStatus, Dimension, Track
+from ..domain import DIMENSIONS, ClaimStatus, Dimension, Track, record_attr as _attr
 from .report import (
     _as_items,
     _claim_map,
@@ -198,14 +198,6 @@ _BASE_LIMITATIONS: tuple[str, ...] = (
 # --------------------------------------------------------------------------- #
 # small tolerant accessors (domain records or plain mappings)
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
 def _enum_str(value: Any) -> str:
     """Return the stable string value of an enum / scalar (``""`` for None)."""
     if value is None:
@@ -740,10 +732,6 @@ def build_analysis(*, run: Any, receipt: Any, entities: Any, opportunities: Any,
 # --------------------------------------------------------------------------- #
 # validation
 # --------------------------------------------------------------------------- #
-def _add(errors: list[str], warnings: list[str], *, error: bool, message: str) -> None:
-    (errors if error else warnings).append(str(message))
-
-
 def _type_error(errors: list[str], where: str, key: str, expected: str) -> None:
     errors.append(f"{where} 字段 {key} 类型错误：应为 {expected}")
 
@@ -1236,10 +1224,6 @@ def _display(value: Any, *, limit: int = 220) -> str:
         return _MARKER
     text = str(value).strip()
     return text if text else _MARKER
-
-
-def _md_display(value: Any, *, limit: int = 220) -> str:
-    return _md(_display(value, limit=limit), limit=limit)
 
 
 def _conclusion_track(conclusion: Mapping[str, Any]) -> str:

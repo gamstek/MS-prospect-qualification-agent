@@ -3,18 +3,18 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import re
 import sqlite3
+from sys import maxsize
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 from uuid import NAMESPACE_URL, uuid5
 
 from mca_harness import util
-from mca_harness.chainlit_history_titles import ResearchSubject
 from mca_harness.domain import Entity, Run, RunStatus
 from mca_harness.store import Store
 
@@ -336,3 +336,109 @@ async def import_run_history(layer: LocalHistoryDataLayer, runs_root: Path, user
         if imported == limit:
             break
     return imported
+
+
+# --------------------------------------------------------------------------- #
+# subject titles (merged from chainlit_history_titles.py)
+# --------------------------------------------------------------------------- #
+def _clean_subject_text(value: str) -> str:
+    cleaned = util.public_event_text(value)
+    pairs = {('"', '"'), ("'", "'"), ("“", "”"), ("‘", "’")}
+    if len(cleaned) >= 2 and (cleaned[0], cleaned[-1]) in pairs:
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
+@dataclass(frozen=True)
+class ResearchSubject:
+    """Normalized subject identity used in local conversation titles."""
+
+    name: str
+    track: str
+    unit: str = ""
+
+    def __post_init__(self) -> None:
+        name = _clean_subject_text(self.name)
+        if not name or self.track not in {"academic", "industry"}:
+            raise ValueError("A title subject requires a name and research track")
+        unit = _clean_subject_text(self.unit) if self.track == "academic" else ""
+        if util.norm_text(unit).casefold() == util.norm_text(name).casefold():
+            unit = ""
+        object.__setattr__(self, "name", name)
+        object.__setattr__(self, "unit", unit)
+
+    @property
+    def identity(self) -> tuple[str, str, str]:
+        return (
+            self.track,
+            util.norm_text(self.name).casefold(),
+            util.norm_text(self.unit).casefold(),
+        )
+
+
+def subject_title(subjects: Sequence[ResearchSubject]) -> str:
+    """Format one or more research subjects into a compact sidebar title."""
+    first = subjects[0]
+    if len(subjects) == 1:
+        return f"{first.name} · {first.unit}" if first.unit else first.name
+    return f"{first.name}、{subjects[1].name}（{len(subjects)} 个对象）"
+
+
+# --------------------------------------------------------------------------- #
+# legacy title backfill (merged from chainlit_history_title_backfill.py)
+# --------------------------------------------------------------------------- #
+def read_research_subject(run_dir: Path, run_id: str) -> ResearchSubject | None:
+    """Read the canonical subject of a finished or scored partial run."""
+    try:
+        ledger = Path(run_dir).resolve(strict=True) / "ledger.sqlite"
+        if ledger.resolve(strict=True) != ledger or not ledger.is_file():
+            return None
+    except (OSError, RuntimeError):
+        return None
+    record = _read_archive(ledger, set(), wanted_run_ids={run_id}, accept_scored_partial=True,
+                           read_committed=ledger.parent.parent.name != "archive")
+    if record is None:
+        return None
+    return research_subject(record.entity)
+
+
+def _find_subjects(
+    runs_root: Path, pending_ids: set[str], limit: int,
+) -> dict[str, tuple[ResearchSubject, str]]:
+    subjects = {}
+    for ledger in _candidate_ledgers(runs_root, maxsize):
+        record = _read_archive(ledger, set(), wanted_run_ids=pending_ids,
+                               accept_scored_partial=True,
+                               read_committed=ledger.parent.parent == runs_root)
+        if record is None or (subject := research_subject(record.entity)) is None:
+            continue
+        subjects[record.run.run_id] = (
+            subject,
+            legacy_archive_title(record.entity, record.created_at),
+        )
+        pending_ids.remove(record.run.run_id)
+        if len(subjects) == limit or not pending_ids:
+            break
+    return subjects
+
+
+async def backfill_research_subjects(
+    layer: LocalHistoryDataLayer, runs_root: Path, user_id: str, *, limit: int = 200,
+) -> int:
+    """Index available legacy links in a bounded batch without writing to their ledgers."""
+    if limit <= 0:
+        return 0
+    pending = await layer.list_unlabeled_research_runs(user_id)
+    if not pending:
+        return 0
+    subjects = await asyncio.to_thread(
+        _find_subjects, Path(runs_root).resolve(), {run_id for _, run_id in pending}, limit,
+    )
+    updated = 0
+    for thread_id, run_id in pending:
+        if run_id in subjects:
+            subject, legacy_title = subjects[run_id]
+            updated += await layer.record_research_subject(
+                thread_id, user_id, run_id, subject, legacy_title=legacy_title,
+            )
+    return updated

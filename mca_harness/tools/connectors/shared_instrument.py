@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from html.parser import HTMLParser
 from typing import Mapping
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
@@ -15,7 +14,8 @@ from .academic_portal import PortalLookup, campus_root, institution_labels, inst
 from .base import (
     BaseConnector, ConnectorContext, HttpRequest, ReadRequest, SearchRequest,
     ToolDocument, ToolResult, TransportError, build_document, build_item,
-    classify_http_status, html_headers, make_result, source_status, urllib_transport,
+    classify_http_status, extract_anchor_links, html_headers, single_source_result,
+    urllib_transport,
 )
 
 
@@ -38,31 +38,6 @@ _CATALOG_LINK = re.compile(r"大型仪器|共享仪器|开放仪器|仪器设备
 _CATALOG_NAVIGATION = re.compile(r"公告|新闻|采购|购置|招标|制度|须知|操作指南|收费标准|收费规则|更多", re.I)
 _CATEGORY_LABEL = re.compile(r"(?:学院|中心|部门|课题组|分类|类别|平台)(?:\s*[(（]\s*\d+\s*[)）])?$")
 _SEARCH_FIELD = re.compile(r"仪器|设备|关键词|关键字|^(?:q|query|search|keywords?)$|instrument|equipment", re.I)
-
-
-class _InstrumentRecordLinks(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.links: list[tuple[str, str]] = []
-        self.href = ""
-        self.label: list[str] = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            self.href = dict(attrs).get("href") or ""
-            self.label = []
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self.href:
-            label = util.norm_text("".join(self.label))
-            if label:
-                self.links.append((self.href, label))
-            self.href = ""
-            self.label = []
-
-    def handle_data(self, data):
-        if self.href:
-            self.label.append(data)
 
 
 def _terms(request: SearchRequest) -> list[str]:
@@ -201,13 +176,14 @@ class SharedInstrumentConnector(BaseConnector):
             if looks_like_challenge(html[:800]):
                 return self._result(self.name, source_id, ObsStatus.BLOCKED, payload, len(attempts),
                                     "目录需要访问验证", "CAPTCHA_CHALLENGE")
-            links = _InstrumentRecordLinks()
-            links.feed(html)
-            links.close()
             items = []
             seen = set()
             institution = str(directory.get("institution") or unit)
-            for href, label in links.links:
+            for attrs, inner in extract_anchor_links(html):
+                href = attrs.get("href") or ""
+                label = util.norm_text(inner)
+                if not href or not label:
+                    continue
                 item_url = urljoin(base, href.removeprefix("gini-ajax:"))
                 record_id = self._record_id(item_url, directory)
                 if not record_id or record_id in seen or not allowed(item_url):
@@ -459,8 +435,9 @@ class SharedInstrumentConnector(BaseConnector):
                 "catalog_institution": institution, "discovery_route": "official_instrument_inventory"}
 
     @staticmethod
-    def _result(tool, source_id, status, payload, requests, error=None, reason=None, *, items=(), documents=()):
-        return make_result(tool, status, items=items, documents=documents, request=payload, request_count=requests,
-                           per_source={source_id: source_status(source_id, status, count=len(items) + len(documents),
-                                                                error=error, limited=status is ObsStatus.BLOCKED)},
-                           error=error, stop_reason=reason)
+    def _result(tool, source_id, status, payload, requests, error=None, reason=None, *,
+                items=(), documents=()):
+        return single_source_result(
+            tool, source_id, status, items=items, documents=documents, request=payload,
+            request_count=requests, error=error, stop_reason=reason,
+        )

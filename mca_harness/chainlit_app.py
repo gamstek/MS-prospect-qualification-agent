@@ -45,7 +45,7 @@ from mca_harness.chainlit_history_import import (
     report_attachment_url,
 )
 from mca_harness.chainlit_history_store import LocalHistoryDataLayer, ResearchJob
-from mca_harness.chainlit_history_title_backfill import backfill_research_subjects, read_research_subject
+from mca_harness.chainlit_history_import import backfill_research_subjects, read_research_subject
 from mca_harness.chainlit_progress import ProgressLog
 from mca_harness.domain import RunStatus
 from mca_harness.env import load_dotenv
@@ -128,7 +128,12 @@ async def local_page_resources(request: Request, call_next):
             return PlainTextResponse("此请求必须由本机研究界面发起。", status_code=403)
     if request.url.path.endswith("/project/threads") and time.monotonic() >= _history_refresh_at:
         await restore_run_history()
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except RuntimeError as exc:
+        if str(exc) == "No response returned.":
+            return PlainTextResponse("", status_code=499)
+        raise
     if response.headers.get("content-type", "").startswith("text/html"):
         # Use the packaged frontend and system fonts when no network is available.
         response.headers["Content-Security-Policy"] = LOCAL_PAGE_POLICY

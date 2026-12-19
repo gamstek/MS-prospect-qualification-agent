@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import re
-from html.parser import HTMLParser
 from itertools import zip_longest
 from typing import Mapping
 from urllib.parse import urlencode, urldefrag, urljoin, urlsplit
@@ -14,35 +13,9 @@ from ..reader import decode_body, looks_like_challenge
 from ..web_search import is_public_result
 from .base import (
     BaseConnector, ConnectorContext, HttpRequest, SearchRequest, ToolResult, TransportError,
-    build_item, classify_http_status, html_headers, make_result, source_status, urllib_transport,
+    build_item, classify_http_status, extract_anchor_links, html_headers, single_source_result,
+    urllib_transport,
 )
-
-
-class _ArticleLinks(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.links: list[tuple[str, str]] = []
-        self.href = ""
-        self.title = ""
-        self.text: list[str] = []
-
-    def handle_starttag(self, tag, attrs):
-        if tag == "a":
-            fields = dict(attrs)
-            self.href = fields.get("href") or ""
-            self.title = fields.get("title") or ""
-            self.text = []
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self.href:
-            title = util.norm_text(self.title or "".join(self.text))
-            if title:
-                self.links.append((self.href, title))
-            self.href = ""
-
-    def handle_data(self, data):
-        if self.href:
-            self.text.append(data)
 
 
 def _aliases(record: Mapping) -> tuple[str, ...]:
@@ -118,14 +91,12 @@ class CompanySiteConnector(BaseConnector):
             return self._result(source_id, ObsStatus.BLOCKED, payload, 0,
                                 error="缺少通用网页发现凭据，无法动态发现企业官网")
         try:
-            response = self.provider.search(query, count=limit)
+            hits = self.provider.search(query, count=limit)
         except Exception as exc:  # pragma: no cover - defensive fallback
             return self._result(source_id, ObsStatus.DEGRADED, payload, 1, error=str(exc))
-        if response.status is not ObsStatus.OK:
-            return self._result(source_id, response.status, payload, 1, error=response.error)
         items = []
         seen: set[str] = set()
-        for hit in response.hits:
+        for hit in hits:
             url = str(getattr(hit, "url", "") or "").strip()
             title = util.norm_text(str(getattr(hit, "title", "") or ""))
             if not url or not title or not is_public_result(url):
@@ -143,7 +114,7 @@ class CompanySiteConnector(BaseConnector):
                 identifiers["candidate_execution_unit"] = scope_hint
             items.append(build_item(
                 title=title, url=url, source_id=source_id,
-                publisher=str(getattr(hit, "site_name", "") or name),
+                publisher=str(getattr(hit, "site", "") or getattr(hit, "site_name", "") or name),
                 source_family=f"web:{host}", doc_type=DocType.NEWS,
                 access_level=AccessLevel.METADATA,
                 publish_date=getattr(hit, "published_at", None),
@@ -264,11 +235,12 @@ class CompanySiteConnector(BaseConnector):
 
     @staticmethod
     def _article_candidates(html, page_url, allowed, company, unit, keyword, scoped):
-        parser = _ArticleLinks()
-        parser.feed(html)
-        parser.close()
         candidates = []
-        for href, title in parser.links:
+        for attrs, inner in extract_anchor_links(html):
+            href = attrs.get("href") or ""
+            title = util.norm_text(attrs.get("title") or inner)
+            if not href or not title:
+                continue
             try:
                 url = urldefrag(urljoin(page_url, href)).url
                 path = urlsplit(url).path
@@ -290,7 +262,7 @@ class CompanySiteConnector(BaseConnector):
             (i for i, term in enumerate(terms) if term in item[1]), len(terms))))
 
     def _result(self, source_id, status, payload, requests, *, items=(), error=None, reason=None):
-        return make_result(self.name, status, items=items, request=payload, request_count=requests,
-                           per_source={source_id: source_status(source_id, status, count=len(items),
-                                                                error=error, limited=status is ObsStatus.BLOCKED)},
-                           error=error, stop_reason=reason)
+        return single_source_result(
+            self.name, source_id, status, items=items, request=payload,
+            request_count=requests, error=error, stop_reason=reason,
+        )

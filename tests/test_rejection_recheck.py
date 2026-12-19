@@ -13,7 +13,7 @@ from mca_harness.evidence.verifier import verify_claim
 from mca_harness.runtime.candidate_review import POOL
 from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.react import ReActPlanner
-from mca_harness.runtime.rejection_audit import RECHECK_KIND, rejection_kind
+from mca_harness.runtime.verification_recovery import RECHECK_KIND, rejection_kind
 from mca_harness.runtime.runner import ResearchRunner
 from mca_harness.tools.base import ExecutionResult
 from tests import test_semantic_equivalence as examples

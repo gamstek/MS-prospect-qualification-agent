@@ -17,6 +17,7 @@ import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from typing import Any, Callable, Iterable, Mapping, Sequence
 from urllib.parse import quote, urlsplit
 
@@ -746,10 +747,37 @@ def dedupe_documents(documents: Iterable[ToolDocument]) -> list[ToolDocument]:
     return [by_id[doc_id] for doc_id in order]
 
 
-def merge_documents_texts(documents: Iterable[ToolDocument]) -> tuple[list[ToolDocument], dict[str, str]]:
-    docs = dedupe_documents(documents)
-    texts = {d.document.document_id: d.text for d in docs if d.text}
-    return docs, texts
+class AnchorLinkParser(HTMLParser):
+    """Minimal ``<a>`` link collector yielding ``(attributes, inner_text)`` pairs."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.links: list[tuple[dict[str, str], str]] = []
+        self._attrs: dict[str, str] | None = None
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            self._attrs = {k: (v or "") for k, v in attrs}
+            self._chunks = []
+
+    def handle_data(self, data: str) -> None:
+        if self._attrs is not None:
+            self._chunks.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._attrs is not None:
+            self.links.append((self._attrs, "".join(self._chunks)))
+            self._attrs = None
+            self._chunks = []
+
+
+def extract_anchor_links(html: str) -> list[tuple[dict[str, str], str]]:
+    """Extract ``(attributes, inner_text)`` pairs for all ``<a>`` elements in ``html``."""
+    parser = AnchorLinkParser()
+    parser.feed(html)
+    parser.close()
+    return parser.links
 
 
 def aggregate_results(tool: str, results: Sequence[ToolResult], *,
@@ -849,6 +877,7 @@ def source_family_for(*, doi: str = "", url: str = "", title: str = "",
 
 __all__ = [
     "ALLOWED_ACTIONS",
+    "AnchorLinkParser",
     "DEFAULT_USER_AGENT",
     "ExecutionResult",
     "HttpRequest",
@@ -878,12 +907,12 @@ __all__ = [
     "dedupe_items",
     "degraded_result",
     "empty_result",
+    "extract_anchor_links",
     "finalize_documents",
     "fingerprint_text",
     "html_headers",
     "item_identity",
     "make_result",
-    "merge_documents_texts",
     "per_source_statuses",
     "retryable",
     "source_decl",

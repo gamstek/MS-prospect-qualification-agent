@@ -28,7 +28,7 @@ from .chainlit_conversation_index import SavedFollowup
 from .chainlit_conversation_input import ResearchInput
 from .chainlit_progress import SEARCH_STAGE_TITLE, clean_saved_analysis_markdown
 
-from mca_harness.chainlit_history_titles import ResearchSubject, subject_title
+from mca_harness.chainlit_history_import import ResearchSubject, subject_title
 
 
 _Result = TypeVar("_Result")

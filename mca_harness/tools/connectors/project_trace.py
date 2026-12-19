@@ -9,13 +9,13 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
-from ..base import (HttpRequest, TransportError, aggregate_results, build_item, combine_status,
-                    html_headers, source_status, urllib_transport)
+from ..base import (AnchorLinkParser, HttpRequest, TransportError, aggregate_results,
+                    build_item, combine_status, extract_anchor_links, html_headers,
+                    source_status, urllib_transport)
 from ..reader import decode_body, looks_like_challenge
 from ..web_search import SEARCH_ACCESS_STOPS
 from .bocha import BochaSearchConnector
 from .cninfo import CninfoConnector
-from .company_site import _ArticleLinks
 
 
 _CAPACITY = re.compile(r"(\d+(?:\.\d+)?)万吨")
@@ -43,11 +43,11 @@ _DECLARED_PROJECT_ALIAS = re.compile(
 )
 
 
-class _ArchiveLinks(_ArticleLinks):
-    def __init__(self):
+class _ArchiveLinks(AnchorLinkParser):
+    def __init__(self) -> None:
         super().__init__()
         self.has_results_box = False
-        self.result_links = []
+        self.result_links: list[tuple[str, str]] = []
         self._div_depth = 0
 
     def handle_starttag(self, tag, attrs):
@@ -63,7 +63,11 @@ class _ArchiveLinks(_ArticleLinks):
         count = len(self.links)
         super().handle_endtag(tag)
         if self._div_depth and len(self.links) > count:
-            self.result_links.append(self.links[-1])
+            attrs, inner = self.links[-1]
+            href = attrs.get("href") or ""
+            title = util.norm_text(attrs.get("title") or inner)
+            if href and title:
+                self.result_links.append((href, title))
         if tag == "div" and self._div_depth:
             self._div_depth -= 1
 
@@ -133,12 +137,14 @@ def parent_acceptance_matches(text: str, scope: dict, *, require_site: bool = Tr
 
 
 def project_attachment_links(html: str, url: str, policy, *, environment: bool = False) -> list[dict]:
-    parser = _ArticleLinks()
-    parser.feed(html)
     links = {}
     accepted_titles = (r"环评|环境影响报告|审批决定|批复" if environment else
                        r"验收报告|监测报告|校准证书|运行台账|检测报告|设备清单|采购附件|投资概算")
-    for href, title in parser.links:
+    for attrs, inner in extract_anchor_links(html):
+        href = attrs.get("href") or ""
+        title = util.norm_text(attrs.get("title") or inner)
+        if not href or not title:
+            continue
         candidate = urljoin(url, href)
         parts = urlsplit(candidate)
         if (parts.hostname != urlsplit(url).hostname or not parts.path.lower().endswith(".pdf")

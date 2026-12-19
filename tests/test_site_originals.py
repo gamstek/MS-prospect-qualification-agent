@@ -1,7 +1,10 @@
 from dataclasses import replace
 
 from mca_harness import domain
-from mca_harness.evidence.site_originals import is_site_automation_trial_fact, site_automation_trial_fact
+from mca_harness.evidence.issuer_facts import (
+    is_site_automation_trial_fact,
+    site_automation_trial_fact,
+)
 from tests.test_acceptance import AcceptanceBase
 
 

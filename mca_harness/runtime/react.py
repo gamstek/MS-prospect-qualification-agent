@@ -56,7 +56,7 @@ from .planning_output import (
     parse_planned_action,
     planning_tool,
 )
-from .reading_citations import align_news_citation
+from .reading_passages import align_news_citation
 from .reading_passages import (
     academic_news_original,
     execution_reread_passages,

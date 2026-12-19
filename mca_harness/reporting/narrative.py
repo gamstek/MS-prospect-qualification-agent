@@ -493,11 +493,20 @@ class _ReportWriter:
         refs = preferred[:1]
         focused = {"case": brief["case"], "topics": {topic: {**block, "refs": refs}},
                    "evidence": {ref: brief["evidence"][ref] for ref in refs}}
+        required_status = []
+        status_field = {"assessment": "分档", "procurement": "采购状态"}.get(topic)
+        if status_field and (status := brief["case"].get(status_field)):
+            field_name = (
+                "gaps" if topic == "procurement" and status == WindowStatus.UNKNOWN.value_cn
+                else "findings"
+            )
+            required_status.append(f"{field_name} 必须原样包含「{status}」。")
         message = {**focused, "要求": (
             "只写这一个小节，只使用给出的原件和冻结状态。程序会附上给定的原件编号。"
             "有原件时用一两句写出它实际记载的具体事情。缺证时写明尚待核实的事项。"
             "用中文叙述，所有金额、数字、日期和编号都留给原件链接。正文不要写阿拉伯数字。"
             "按要求填写人工复核动作，并保留给定的分档或采购窗口。"
+            + "".join(required_status)
         )}
         answer = self._request_draft(focused, message, section=topic)
         if isinstance(answer, Mapping) and isinstance(row := answer.get(topic), Mapping):

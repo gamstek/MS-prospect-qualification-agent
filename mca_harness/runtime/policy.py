@@ -8,10 +8,17 @@ proposal is recorded in the audit log with a reason code and never executed.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 from .. import util
+from ..academic_papers import (
+    PAPER_NEED_LEAD,
+    paper_identity,
+    paper_task_material,
+    paper_task_priority,
+)
 from ..config import Config
 from ..domain import (
     RC, ActionName, ActionProposal, Opportunity, QueryTask, validate_action,
@@ -185,3 +192,134 @@ class PolicyEnforcer:
     def require(self, condition: bool, code: str, message: str) -> None:
         if not condition:
             raise PolicyDenied(message, detail={"reason": code})
+
+
+# --------------------------------------------------------------------------- #
+# stop rules (merged from stop_rules.py)
+# --------------------------------------------------------------------------- #
+class AcademicProgress(NamedTuple):
+    anchors: frozenset[tuple[str, int]]
+    passed: frozenset[str]
+    leads: frozenset[str]
+
+
+def academic_progress(score, observations, cutoff: str | None = None) -> AcademicProgress:
+    """Snapshot scored anchors, passed workflow steps, and viable academic leads."""
+    workflow = getattr(score, "business_workflow", None)
+    qualification = getattr(score, "qualification", {})
+    passed = {
+        step for step in ("association", "intent", "need")
+        if getattr(getattr(workflow, step, None), "status", None) == "passed"
+    }
+    if qualification.get("status") == "pass":
+        passed.add("qualification")
+    anchors = {
+        (key, value.anchor)
+        for key, value in getattr(score, "dimensions", {}).items()
+        if value.anchor is not None
+    }
+    leads = set()
+    lead_kinds = {"project_number", "instrument_model", "instrument_name",
+                  "testing_lab", "test_method"}
+    for observation in observations:
+        for item in observation.items:
+            if cutoff and item.publish_date and item.publish_date > cutoff:
+                continue
+            ids = item.identifiers or {}
+            priority = (paper_task_priority(item)
+                        if ids.get("author_affiliation_status") == "matched" else 0)
+            if ((priority >= 2 or (priority == 1 and paper_task_material(item)))
+                    and (ref := paper_identity(item))):
+                leads.add(f"paper:{ref}")
+            if ids.get("search_mode") == "academic_named_funding_program" and item.url:
+                leads.add(f"funding:{item.url}")
+        for lead in (observation.article_reading or {}).get("leads", ()):
+            if lead.get("kind") in lead_kinds and lead.get("value"):
+                leads.add(f'{lead["kind"]}:{str(lead["value"]).casefold()}')
+            if (lead.get("kind") == PAPER_NEED_LEAD and lead.get("value")
+                    and lead.get("verify_next")
+                    and lead.get("document_id") in observation.document_ids):
+                leads.add(f'{PAPER_NEED_LEAD}:{str(lead["value"]).casefold()}')
+    return AcademicProgress(frozenset(anchors), frozenset(passed), frozenset(leads))
+
+
+def academic_progress_delta(before: AcademicProgress, after: AcademicProgress) -> dict:
+    """Compute dimension improvements, newly passed steps, and new lead count."""
+    earlier = dict(before.anchors)
+    improved = sorted(key for key, anchor in after.anchors if anchor > earlier.get(key, -1))
+    return {
+        "improved_dimensions": improved,
+        "passed_steps": sorted(after.passed - before.passed),
+        "relevant_new_leads": len(after.leads - before.leads),
+    }
+
+
+def made_progress(*, accepted_delta: int, new_leads: int) -> bool:
+    """Return True when a round gained accepted facts or new deduplicated leads."""
+    return accepted_delta > 0 or new_leads > 0
+
+
+def stale_rounds_after(*, progress: bool, round_index: int, had_executions: bool,
+                       stale_before: int, limit: int) -> int:
+    """Return updated consecutive no-progress round count (round 0 never counts)."""
+    if round_index < 1 or not had_executions:
+        return 0 if progress else int(stale_before)
+    return 0 if progress else int(stale_before) + 1
+
+
+def reached_no_new_fact(stale_rounds: int, limit: int) -> bool:
+    """Return True when consecutive no-progress rounds reach ``limit``."""
+    return int(stale_rounds) >= max(1, int(limit))
+
+
+# --------------------------------------------------------------------------- #
+# VOI / Empirical-Bayes Beta-Bernoulli source scheduling
+# --------------------------------------------------------------------------- #
+@dataclass
+class SourceBandit:
+    """Empirical-Bayes source scheduler weighted by missing-dimension VOI.
+
+    Uses a mildly conservative ``Beta(prior_alpha, prior_beta)`` posterior
+    so a small number of zero-yield pulls quickly demotes empty sources
+    while proven high-yield sources keep priority, with decaying exploration.
+    """
+
+    prior_alpha: float = 1.0
+    prior_beta: float = 2.0
+    exploration: float = 0.15
+    _pulls: dict[tuple[str, str], int] = field(default_factory=dict)
+    _rewards: dict[tuple[str, str], float] = field(default_factory=dict)
+
+    def record(self, source_id: str, dimension: str, reward: float) -> None:
+        key = (str(source_id), str(dimension))
+        self._pulls[key] = self._pulls.get(key, 0) + 1
+        self._rewards[key] = self._rewards.get(key, 0.0) + max(0.0, min(1.0, float(reward)))
+
+    def score(self, source_id: str, dimension: str, *, weight: float = 1.0) -> float:
+        key = (str(source_id), str(dimension))
+        pulls = self._pulls.get(key, 0)
+        rewards = self._rewards.get(key, 0.0)
+        posterior = (rewards + self.prior_alpha) / (pulls + self.prior_alpha + self.prior_beta)
+        bonus = self.exploration / math.sqrt(pulls + 1)
+        return max(0.0, float(weight)) * (posterior + bonus)
+
+    def rank_sources(
+        self, sources: Iterable[str], dimension: str, *, weight: float = 1.0,
+    ) -> list[str]:
+        scored = [
+            (self.score(sid, dimension, weight=weight), idx, sid)
+            for idx, sid in enumerate(sources)
+        ]
+        scored.sort(key=lambda row: (-row[0], row[1]))
+        return [sid for _, _, sid in scored]
+
+
+def should_early_exit(
+    coverage_history: Sequence[float], *, window: int = 2, min_delta: float = 1.0,
+) -> bool:
+    """Return True when the last ``window`` transitions each gained < ``min_delta``."""
+    need = max(1, int(window)) + 1
+    if len(coverage_history) < need:
+        return False
+    tail = coverage_history[-need:]
+    return all((tail[i + 1] - tail[i]) < min_delta for i in range(need - 1))

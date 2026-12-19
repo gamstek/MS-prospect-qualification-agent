@@ -13,7 +13,7 @@ from ...domain import AccessLevel, DocType, ObsStatus
 from .base import (
     BaseConnector, ConnectorContext, HttpRequest, ReadRequest, SearchRequest,
     ToolDocument, ToolResult, TransportError, build_document, build_item,
-    classify_http_status, html_headers, make_result, source_family_for,
+    classify_http_status, html_headers, single_source_result, source_family_for,
     source_status, urllib_transport,
 )
 from .paper_supplements import FIGSHARE_ARTICLES, read_supplement, search_supplement, supplement_record_url
@@ -254,11 +254,55 @@ class OpenPaperMethodsConnector(BaseConnector):
         payload = request.to_dict()
         doi = normal_doi(request.filters.get("doi"))
         pmcid = normal_pmcid(request.filters.get("pmcid"))
+        oa_locs = request.filters.get("oa_locations") or ()
+        if not pmcid and oa_locs:
+            for loc in oa_locs:
+                if not isinstance(loc, Mapping):
+                    continue
+                for cand_url in (loc.get("landing_page_url"), loc.get("pdf_url")):
+                    hit = re.search(r"/(PMC[1-9]\d*)(?:/|$)", str(cand_url or ""), re.I)
+                    if hit:
+                        pmcid = normal_pmcid(hit.group(1))
+                        if pmcid:
+                            break
+                if pmcid:
+                    break
         alternative_doi = normal_doi(request.filters.get("alternative_doi")) if doi and not pmcid else ""
         paper_title = util.norm_text(str(request.filters.get("paper_title") or ""))
         if not doi and not pmcid and not (24 <= len(paper_title) <= 240):
             return self._failure(self.name, source_id, payload, ObsStatus.BLOCKED,
                                  "PAPER_IDENTIFIER_REQUIRED", "以 DOI 或 PMCID 精确定位全文", count=0)
+        if not pmcid and doi and oa_locs:
+            direct_oa = [
+                (r, u)
+                for r, u in resolve_oa_candidates(doi=doi, openalex_locations=oa_locs)
+                if r in {"openalex_oa_pdf", "openalex_oa_page"}
+                and urlsplit(u).hostname not in {"doi.org", "dx.doi.org", "www.doi.org"}
+                and (ctx.policy is None or ctx.policy.domain_allowed(u))
+            ]
+            # Prefer real open-archive PDFs/pages ahead of slow/gated publisher APIs.
+            direct_oa.sort(key=lambda pair: (
+                0 if any(h in pair[1] for h in ("pmc.ncbi.nlm.nih.gov", "europepmc.org",
+                                                 "hal.science", "mdpi.com", "arxiv.org")) else 1,
+                0 if pair[0] == "openalex_oa_pdf" else 1,
+            ))
+            if direct_oa:
+                best_route, best_url = direct_oa[0]
+                payload["discovery_routes"] = {
+                    source_id: {"provider": best_route, "domain": urlsplit(best_url).hostname,
+                                "query": doi},
+                }
+                return self.ok(
+                    items=[build_item(
+                        title=paper_title or doi, url=best_url, source_id=source_id,
+                        source_family=source_family_for(doi=doi, url=best_url),
+                        doc_type=DocType.PAPER, access_level=AccessLevel.METADATA, rank=1,
+                        identifiers={"doi": doi, "discovery_route": best_route,
+                                     "oa_candidates": [u for _, u in direct_oa[:4]]},
+                    )],
+                    request=payload, request_count=0,
+                    per_source={source_id: source_status(source_id, ObsStatus.OK, count=1)},
+                )
         route = publisher_route(doi) if not pmcid else ""
         if route and (not ctx.policy or ctx.policy.domain_allowed(route)):
             arxiv_id = arxiv_id_for_doi(doi)
@@ -314,6 +358,39 @@ class OpenPaperMethodsConnector(BaseConnector):
             if matches:
                 candidates = matches
         if len(candidates) != 1:
+            oa_locs = request.filters.get("oa_locations") or ()
+            if not candidates and doi and oa_locs:
+                oa_cands = [
+                    (route, cand_url)
+                    for route, cand_url in resolve_oa_candidates(
+                        doi=doi, pmcid=pmcid, openalex_locations=oa_locs,
+                    )
+                    if route in {"openalex_oa_pdf", "openalex_oa_page"}
+                    and (ctx.policy is None or ctx.policy.domain_allowed(cand_url))
+                ]
+                if oa_cands:
+                    best_route, best_url = oa_cands[0]
+                    payload["discovery_routes"][source_id]["fallback"] = best_route
+                    oa_item = build_item(
+                        title=paper_title or doi,
+                        url=best_url,
+                        source_id=source_id,
+                        source_family=source_family_for(doi=doi, url=best_url),
+                        doc_type=DocType.PAPER,
+                        access_level=AccessLevel.METADATA,
+                        rank=1,
+                        identifiers={
+                            "doi": doi,
+                            "discovery_route": best_route,
+                            "oa_candidates": [u for _, u in oa_cands[:4]],
+                        },
+                    )
+                    return self.ok(
+                        items=[oa_item],
+                        request=payload,
+                        request_count=1,
+                        per_source={source_id: source_status(source_id, ObsStatus.OK, count=1)},
+                    )
             if (not candidates and doi and not pmcid and ctx.policy is not None
                     and ctx.policy.domain_allowed(FIGSHARE_ARTICLES)
                     and (ctx.reserve_request is None or ctx.reserve_request())):
@@ -364,9 +441,14 @@ class OpenPaperMethodsConnector(BaseConnector):
                 return self._failure(tool, source_id, payload, status,
                                      "PUBLISHER_PAPER_UNAVAILABLE", error, count=count)
             stop_reason = "OPEN_PAPER_BODY_MISSING" if status is ObsStatus.PARTIAL else None
-            return make_result(tool, status, documents=[document], request=payload, request_count=count,
-                               error=error or None, stop_reason=stop_reason,
-                               per_source={source_id: source_status(source_id, status, count=1)})
+            return single_source_result(
+                tool, source_id, status, documents=[document], request=payload,
+                request_count=count, error=error or None, stop_reason=stop_reason,
+            )
+        if (not ctx.offline_only and expected_doi and not _xml_pmcid(request.url)
+                and urlsplit(request.url).hostname != "www.ebi.ac.uk"
+                and ctx.policy is not None and ctx.policy.domain_allowed(request.url)):
+            return self._read_oa_fallback(request, ctx, source_id, payload, expected_doi)
         if ctx.offline_only or not expected_pmcid or (request.document_ref and not expected_doi):
             return self._failure(tool, source_id, payload, ObsStatus.BLOCKED,
                                  "PAPER_ARCHIVE_TARGET_INVALID", "须提供获准的精确开放全文路径", count=0)
@@ -417,9 +499,86 @@ class OpenPaperMethodsConnector(BaseConnector):
             notes=("Europe PMC 正文节选；优先串接 Methods 与 Results" if found_methods
                    else "Europe PMC 正文节选；未找到列明的方法节"),
         )
-        return make_result(tool, ObsStatus.OK, documents=[ToolDocument(document, text)],
-                           request=payload, request_count=1,
-                           per_source={source_id: source_status(source_id, ObsStatus.OK, count=1)})
+        return single_source_result(
+            tool, source_id, ObsStatus.OK, documents=[ToolDocument(document, text)],
+            request=payload, request_count=1,
+        )
+
+    def _read_oa_fallback(
+        self, request: ReadRequest, ctx: ConnectorContext, source_id: str,
+        payload: dict[str, Any], expected_doi: str,
+    ) -> ToolResult:
+        """Read an allowlisted OpenAlex OA PDF/HTML page bound to ``expected_doi``."""
+        from ..reader import extract_pdf_text, html_to_text
+
+        tool = "read_document"
+        try:
+            response = self._get(
+                request.url, "application/pdf,text/html;q=0.9,*/*;q=0.5", ctx,
+            )
+            if response is None:
+                return self._failure(
+                    tool, source_id, payload, ObsStatus.BLOCKED,
+                    "P_POLICY_DENIED", "域白名单不允许该开放获取地址", count=0,
+                )
+            status = classify_http_status(response.status)
+            if status is not ObsStatus.OK:
+                return self._failure(
+                    tool, source_id, payload, status,
+                    "OA_FALLBACK_HTTP_ERROR", f"OA 原件 HTTP {response.status}",
+                )
+            body = response.body or b""
+            if len(body) > _BODY_LIMIT:
+                body = body[:_BODY_LIMIT]
+            ctype = ""
+            for k, v in (response.headers or {}).items():
+                if k.lower() == "content-type":
+                    ctype = str(v).lower()
+                    break
+            title = expected_doi
+            if "pdf" in ctype or body[:5] == b"%PDF-":
+                extracted = extract_pdf_text(body) or ""
+                text = util.norm_text(extracted)
+            else:
+                decoded = body.decode("utf-8", errors="replace")
+                parsed_title, parsed_text = html_to_text(decoded)
+                title = parsed_title or expected_doi
+                text = util.norm_text(parsed_text)
+        except (OSError, TransportError, ValueError) as exc:
+            return self._failure(
+                tool, source_id, payload, ObsStatus.DEGRADED,
+                "OA_FALLBACK_UNAVAILABLE", f"OA 原件读取失败 ({type(exc).__name__})",
+            )
+        if len(text) < 400:
+            return self._failure(
+                tool, source_id, payload, ObsStatus.EMPTY,
+                "OPEN_PAPER_BODY_MISSING", "OA 地址未返回可用正文",
+            )
+        if expected_doi not in text.lower() and expected_doi.split("/", 1)[-1] not in text.lower():
+            return self._failure(
+                tool, source_id, payload, ObsStatus.BLOCKED,
+                "PAPER_ARCHIVE_IDENTIFIER_MISMATCH", "OA 原件正文未能核对目标 DOI",
+            )
+        limit = request.max_chars or 20_000
+        clipped = util.redact_pii(text[:limit])
+        document = build_document(
+            run_id=ctx.run_id, source_id=source_id, url=request.url, text=clipped,
+            title=title, publisher=urlsplit(request.url).hostname or "OpenAlex OA",
+            doc_type=DocType.PAPER,
+            source_family=source_family_for(doi=expected_doi, url=request.url),
+            publish_date=None, event_date=None, fetched_at=ctx.now,
+            access_level=AccessLevel.ARTICLE_TEXT, locator_kind="section",
+            identifiers={
+                "doi": expected_doi,
+                "discovery_route": "openalex_oa_fallback",
+                "methods_available": bool(_METHOD_NAMES.search(clipped)),
+            },
+            notes="OpenAlex OA 瀑布回退获取的公开论文正文（已核对 DOI）",
+        )
+        return single_source_result(
+            tool, source_id, ObsStatus.OK, documents=[ToolDocument(document, clipped)],
+            request=payload, request_count=1,
+        )
 
     def _get(self, url: str, accept: str, ctx: ConnectorContext):
         if ctx.policy is not None and not ctx.policy.domain_allowed(url):
@@ -430,6 +589,56 @@ class OpenPaperMethodsConnector(BaseConnector):
     @staticmethod
     def _failure(tool: str, source_id: str, payload: dict[str, Any], status: ObsStatus,
                  reason: str, message: str, *, count: int = 1) -> ToolResult:
-        return make_result(tool, status, request=payload, error=message, stop_reason=reason,
-                           request_count=count, per_source={source_id: source_status(
-                               source_id, status, error=message, limited=status is ObsStatus.BLOCKED)})
+        return single_source_result(
+            tool, source_id, status, request=payload, error=message,
+            stop_reason=reason, request_count=count,
+        )
+
+
+def resolve_oa_candidates(
+    *,
+    doi: str = "",
+    pmcid: str = "",
+    arxiv_id: str = "",
+    openalex_locations: tuple[Mapping[str, Any], ...] | list[Mapping[str, Any]] = (),
+) -> list[tuple[str, str]]:
+    """Return deduplicated ``(route, url)`` OA candidates ordered by full-text yield."""
+    candidates: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(route: str, url: object) -> None:
+        text = str(url or "").strip()
+        if not text.startswith(("https://", "http://")):
+            return
+        key = util.url_key(text)
+        if key not in seen:
+            seen.add(key)
+            candidates.append((route, text))
+
+    clean_pmc = normal_pmcid(pmcid)
+    if clean_pmc:
+        _add("europe_pmc_xml", f"{BASE_URL}/{clean_pmc}/fullTextXML")
+    clean_doi = normal_doi(doi)
+    resolved_arxiv = (arxiv_id or "").strip() or (
+        arxiv_id_for_doi(clean_doi) if clean_doi else ""
+    )
+    if resolved_arxiv:
+        _add("arxiv_abs", f"https://arxiv.org/abs/{resolved_arxiv}")
+    oa_pdfs: list[str] = []
+    oa_pages: list[str] = []
+    for loc in openalex_locations or ():
+        if not isinstance(loc, Mapping):
+            continue
+        if loc.get("is_oa") is False:
+            continue
+        if loc.get("pdf_url"):
+            oa_pdfs.append(str(loc["pdf_url"]))
+        if loc.get("landing_page_url"):
+            oa_pages.append(str(loc["landing_page_url"]))
+    for url in oa_pdfs:
+        _add("openalex_oa_pdf", url)
+    for url in oa_pages:
+        _add("openalex_oa_page", url)
+    if clean_doi and (pub := publisher_route(clean_doi)):
+        _add("publisher_route", pub)
+    return candidates

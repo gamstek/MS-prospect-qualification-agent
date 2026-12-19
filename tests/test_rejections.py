@@ -15,7 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from mca_harness.domain import ToolObservation  # noqa: E402
-from mca_harness.reporting.rejections import (  # noqa: E402
+from mca_harness.reporting.review_queue import (  # noqa: E402
     collect_rejected,
     write_rejected_candidates,
 )

@@ -22,6 +22,7 @@ Guarantees implemented here:
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections import Counter, deque
@@ -30,6 +31,8 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 from . import util
+
+_logger = logging.getLogger(__name__)
 from .domain import (
     Claim, Conflict, DocumentVersion, Entity, Gap, ObservationItem, ObsStatus, Opportunity,
     OpportunityScore, QueryTask, RC, Run, Snapshot, TaskStatus, ToolObservation, WindowStatus,
@@ -1262,9 +1265,9 @@ class Store:
             try:
                 from .events import Event
                 bus.publish(Event.from_mapping(entry))
-            except Exception:
+            except Exception as exc:
                 # Observers must never break persistence/research.
-                pass
+                _logger.debug("audit event publish failed: %s", exc)
         return event_id
 
     def list_event_rows(self, run_id: str, *, since_seq: int = 0,

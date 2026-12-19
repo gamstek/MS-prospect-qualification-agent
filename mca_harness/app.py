@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import subprocess
+import logging
 import sys
 import tempfile
 from contextlib import suppress
@@ -30,6 +31,8 @@ from .domain import (
 )
 from .errors import ConfigError, ContractError, InputError, McaError, PolicyDenied, StoreError
 from .store import Store, open_store
+
+_logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .runtime.async_runtime import CancellationToken
@@ -671,8 +674,8 @@ def run_batch(run_dir: str | Path, *, offline: bool = True, resume: bool = False
         if callable(close):
             try:
                 close()
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("planner.close() failed: %s", exc)
         # Configured stdio workers belong to this batch. An injected MCP client
         # belongs to the embedding caller and can be shared across batches.
         if mcp_client is None:
@@ -837,7 +840,7 @@ def generate_reports(run_dir: str | Path, *, strict: bool = True,
     config, store, run = _open_run(run_dir)
     reports_dir = Path(run_dir) / "reports"
     generation: dict[str, Any] = {}
-    from .reporting.rejections import write_rejected_candidates
+    from .reporting.review_queue import write_rejected_candidates
     try:
         with tempfile.TemporaryDirectory(prefix=".mca-reports-", dir=Path(run_dir)) as tmp:
             staging = Path(tmp) / "rendered"

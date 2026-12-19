@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from bisect import bisect_right
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 
-from ..domain import AccessLevel, DocType, DocumentVersion, Entity, Track
+from .. import util
+from ..domain import (
+    AccessLevel,
+    DocType,
+    DocumentVersion,
+    Entity,
+    ObservationItem,
+    ToolObservation,
+    Track,
+)
 from ..tools.academic_identity import author_name_keys, discovery_pinyin_name
-from .table_context import table_passages
 
 _HEADING = re.compile(
     r"^[ \t]*(?:【正文节[:：]([^\n】]+)】|"
@@ -525,7 +535,9 @@ def select_paper_passages(ranked: list[Passage], text: str, question: str, limit
 def execution_reread_passages(unread, text_for, gaps) -> tuple[str, ...]:
     """Choose at most two retained passages with specific signals for unresolved paper fields."""
     fields = {}
+    all_fields: dict[str, list[str]] = {}
     for gap in gaps:
+        all_fields.setdefault(gap["document_id"], []).append(gap["field"])
         if (cue := _EXECUTION_REREAD_CUES.get(gap["field"])) is not None:
             fields.setdefault(gap["document_id"], {})[gap["field"]] = cue
     candidates = []
@@ -544,6 +556,36 @@ def execution_reread_passages(unread, text_for, gaps) -> tuple[str, ...]:
         if matches:
             priority = len(matches) + len(matches & section_matches)
             candidates.append((priority, entry["passage_id"], {(document_id, field) for field in matches}))
+    if not candidates and unread and all_fields:
+        # Semantic fallback (HyDE via local E5 or bigram Jaccard) when wording
+        # misses strict regex cues on unread non-reference passages.
+        by_doc: dict[str, list[dict]] = {}
+        for entry in unread:
+            doc_id = entry["document_id"]
+            if doc_id in all_fields and not _REFERENCE_SECTION.search(entry["section"]):
+                by_doc.setdefault(doc_id, []).append(entry)
+        field_dims = {
+            "sample": "direction", "test_method": "direction",
+            "role": "role", "funding": "funding",
+            "pain": "pain", "automation": "automation", "integration": "integration",
+        }
+        for doc_id, entries in by_doc.items():
+            doc_text = text_for(doc_id)
+            if not doc_text:
+                continue
+            wrapped = [
+                Passage(e["passage_id"], e["section"], e["start"], e["end"], e.get("page"))
+                for e in entries
+            ]
+            target_field = all_fields[doc_id][0]
+            dim = field_dims.get(target_field, "direction")
+            margin = 0.02 if dim in {"role", "funding"} else 0.005
+            picked = rank_passages_hyde(
+                wrapped, doc_text, dim, top_k=2,
+                contrastive=(dim != "direction"), min_margin=margin,
+            )
+            if picked:
+                return tuple(p.passage_id for p in picked)
     selected = []
     covered = set()
     while candidates and len(selected) < 2:
@@ -554,3 +596,349 @@ def execution_reread_passages(unread, text_for, gaps) -> tuple[str, ...]:
         covered.update(best[2])
         candidates.remove(best)
     return tuple(selected)
+
+
+# --------------------------------------------------------------------------- #
+# planned read resolution (merged from planned_reads.py)
+# --------------------------------------------------------------------------- #
+_LOCAL_LEVELS = {AccessLevel.ARTICLE_TEXT, AccessLevel.FULL_TEXT, AccessLevel.MANUAL_TRANSCRIPTION}
+
+
+def owned_documents(observations: Sequence[ToolObservation]) -> set[str]:
+    """Return document IDs attached to the current opportunity's observations."""
+    return {document_id for observation in observations for document_id in observation.document_ids}
+
+
+def unseen_passages(document: DocumentVersion, text: str, observations: Sequence[ToolObservation],
+                    max_document_chars: int) -> list[Passage]:
+    """Return retained passages of ``document`` not yet inspected in ``observations``."""
+    if document.access_level not in _LOCAL_LEVELS or not text:
+        return []
+    inspected = {
+        value for observation in observations if document.document_id in observation.document_ids
+        for value in (observation.article_reading or {}).get("inspected_passages", ())
+        if isinstance(value, str)
+    }
+    return [
+        part for part in document_passages(
+            document.document_id, text, document.identifiers or {}, max_document_chars)
+        if part.passage_id not in inspected
+    ]
+
+
+def select_retained_passages(params: Mapping, document: DocumentVersion, text: str,
+                             observations: Sequence[ToolObservation], max_document_chars: int,
+                             question: str) -> tuple[str, ...]:
+    """Resolve known IDs or a legacy character range to at most two real passages."""
+    available = unseen_passages(document, text, observations, max_document_chars)
+    if "passage_ids" in params:
+        refs = params.get("passage_ids")
+        if not isinstance(refs, (list, tuple)) or not all(isinstance(ref, str) for ref in refs):
+            return ()
+        directory = {part.passage_id for part in available}
+        return tuple(dict.fromkeys(ref for ref in refs if ref in directory))[:2]
+    bounds = params.get("offset")
+    if isinstance(bounds, Mapping):
+        bounds = (bounds.get("start"), bounds.get("end"))
+    if bounds is None and ("start" in params or "end" in params):
+        bounds = (params.get("start"), params.get("end"))
+    if bounds is not None:
+        if (not isinstance(bounds, (list, tuple)) or len(bounds) != 2
+                or any(type(value) is not int for value in bounds)
+                or not 0 <= bounds[0] < bounds[1] <= len(text)):
+            return ()
+        available = [part for part in available if part.start < bounds[1] and bounds[0] < part.end]
+    return tuple(part.passage_id for part in rank_passages(available, text, question)[:2])
+
+
+def observed_candidate(params: Mapping, observations: Sequence[ToolObservation]) -> tuple[
+    ToolObservation, ObservationItem,
+] | None:
+    """Resolve a saved search hit. Explicit IDs take precedence over a legacy URL."""
+    observation_id = params.get("observation_id")
+    item_id = params.get("item_id")
+    supplied_url = params.get("url")
+    if bool(observation_id) != bool(item_id):
+        return None
+    for observation in reversed(observations):
+        if not observation.tool.startswith("search_") or not observation.status.usable:
+            continue
+        if observation_id and observation.observation_id != observation_id:
+            continue
+        for item in observation.items:
+            if not item.url or (item_id and item.item_id != item_id):
+                continue
+            if supplied_url and util.url_key(item.url) != util.url_key(str(supplied_url)):
+                continue
+            if item_id or supplied_url:
+                return observation, item
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# news quote alignment (merged from reading_citations.py)
+# --------------------------------------------------------------------------- #
+_HAN = r"[\u3400-\u9fff]"
+_HAN_GAP = rf"(?<={_HAN})(?={_HAN})"
+_HORIZONTAL = r"[ \u00a0\u3000]"
+_MODEL_GAP = re.compile(rf"{_HORIZONTAL}*(?:\r\n?|\n){_HORIZONTAL}*|{_HORIZONTAL}+")
+_HAN_SPACE = re.compile(rf"(?<={_HAN}) (?={_HAN})")
+
+
+def align_news_citation(parts: Sequence[dict], quote: object) -> tuple[dict[str, str] | None, str]:
+    """Return a visible raw quote and its 1-based original character position."""
+    if not isinstance(quote, str) or not quote.strip():
+        return None, "not_visible"
+    for part in parts:
+        offset = part["text"].find(quote)
+        if offset >= 0:
+            return {"quote": quote, "locator": f"正文字符 {part['start'] + offset + 1}"}, ""
+
+    compact = _HAN_SPACE.sub("", _MODEL_GAP.sub(" ", quote.strip()))
+    if not compact or "  " in compact or any(char.isspace() and char != " " for char in compact):
+        return None, "not_visible"
+    tokens = re.split(rf"( |{_HAN_GAP})", compact)
+    pattern = re.compile(
+        "".join(
+            re.escape(token) if index % 2 == 0 else _HORIZONTAL + ("+" if token else "*")
+            for index, token in enumerate(tokens)
+        )
+    )
+    found: set[tuple[int, str]] = set()
+    for part in parts:
+        body = part["text"]
+        offset = 0
+        while (match := pattern.search(body, offset)) is not None:
+            offset = match.start() + 1
+            found.add((part["start"] + match.start(), match[0]))
+            if len(found) > 1:
+                return None, "ambiguous"
+    if found:
+        start, original = found.pop()
+        return {"quote": original, "locator": f"正文字符 {start + 1}"}, ""
+    return None, "not_visible"
+
+
+# --------------------------------------------------------------------------- #
+# annual report table passage pairing (merged from table_context.py)
+# --------------------------------------------------------------------------- #
+_TABLE_TITLE = (
+    r"(?:合并|母公司)利润表|主要会计数据(?:和财务指标)?|(?:公司)?研发投入(?:情况)?"
+    r"|(?:重要的?)?在建工程项目本[年期]变动情况|在建工程情况|募集资金使用情况对照表"
+)
+_TABLE_NUM = r"(?:第[一二三四五六七八九十\d]+[章节]|[（(]?[一二三四五六七八九十\d]+[)）.．、]+)"
+_TABLE_END = r"[ \t|｜]*\r?\n"
+_TABLE_SEP = r"[ \t|｜]+"
+_TABLE_HEADER = re.compile(
+    rf"^[ \t]*(?:{_TABLE_NUM}[ \t]*)?(?P<title>{_TABLE_TITLE}){_TABLE_END}"
+    rf"(?:[ \t]*20\d\d[ \t]*年[ \t]*1[ \t]*[-–—至][ \t]*12[ \t]*月{_TABLE_END})?"
+    r"[ \t]*单位[ \t]*[:：][ \t]*(?:人民币)?[亿万千]?元"
+    rf"(?:[ \t]*币种[ \t]*[:：][ \t]*人民币)?{_TABLE_END}"
+    r"(?P<columns>[ \t|｜]*(?:项目(?:[ \t\r\n]*名称)?|科目|指标|承诺投资项目)"
+    rf"(?:{_TABLE_SEP}附注)?{_TABLE_SEP}(?:20\d\d[ \t]*年|本期|本年|期末|预算|募集资金)"
+    rf"[^。\n]{{0,140}}{_TABLE_END})",
+    re.MULTILINE,
+)
+_TABLE_ROW = re.compile(
+    r"[ \t|｜]*(?:(?:[一二三四五六七八九十]+、|其中[:：]|(?P<minus>减[ \t]*[:：]))[ \t]*)?"
+    r"(?P<label>[\w（）()/、%％-]{2,70})(?: +| *[|｜\t] *)"
+    rf"(?:[一二三四五六七八九十]+、\d+{_TABLE_SEP})?"
+    r"(?P<value>[-+]?\d[\d,.]*[%％]?|[-—]+)"
+    r"(?:[ \t|｜]+[\d.,%％+—\-/]+)*(?:[ \t|｜]+(?:自筹|募集资金|银行贷款))?"
+    r"[ \t|｜]*(?:\r?\n|\Z)"
+)
+_TABLE_CONTINUED = re.compile(rf"[ \t]*(?P<title>{_TABLE_TITLE})[ \t]*[（(]续表?[）)]{_TABLE_END}")
+_TABLE_METRIC = re.compile(
+    r"营业总?收入|营业成本|税金及附加|销售费用|管理费用|研发(?:费用|投入)|利润总额|净利润|归属于.*净利润"
+)
+_TABLE_RD_SHARE = re.compile(r"研发投入(?:总额|金额)?(?:占营业收入的?)?(?:比例|占比|比重)")
+_TABLE_STOP = re.compile(
+    r"(?:小计|合计|总计|项目|项目名称|科目)$|(?:附?表|Table)\d|第[一二三四五六七八九十\d]+[章节]",
+    re.IGNORECASE,
+)
+
+
+def _table_specificity(label: str, title: str, columns: str, question: str) -> int:
+    if "工程" in title or "募集资金" in title:
+        named = (
+            len(label) >= 4
+            and label in question
+            and ("预算" not in question or "预算" in columns)
+            and re.search(
+                rf"(?:^|[\s：:、，。‘“「]|核对|核实|查询|查找){re.escape(label)}"
+                r"(?=$|[\s：:、，。’”」的]|预算|金额|期末|进度)",
+                question,
+            )
+        )
+        return 3 if named else 0
+    metric = re.sub(r"[（(](?:[亿万千]?元|[%％])[）)]$", "", label)
+    exact = metric in question and _TABLE_METRIC.fullmatch(metric)
+    if exact and not (metric == "研发投入" and _TABLE_RD_SHARE.search(question)):
+        target = rf"(?:利润表)?的?[ \t]*{re.escape(metric)}"
+        parent_hit = re.search(r"(?:母公司|单体)" + target, question)
+        group_hit = re.search(r"(?:合并|集团)" + target, question)
+        if parent_hit or group_hit:
+            if (parent_hit and title == "母公司利润表") or (group_hit and title == "合并利润表"):
+                return 3
+            return 0
+    parent = "母公司" in question or "单体" in question
+    group = "合并" in question or "集团" in question
+    if parent != group and not title.startswith("母公司" if parent else "合并"):
+        return 0
+    if _TABLE_RD_SHARE.search(question):
+        if _TABLE_RD_SHARE.fullmatch(metric):
+            return 2
+        return int(metric == "研发费用" and "研发费用" in question)
+    if exact:
+        return 2
+    if metric in {"研发投入金额", "研发投入总额"}:
+        return int("研发投入" in question)
+    return int(metric == "营业收入" and "营收" in question)
+
+
+def table_passages(
+    ranked: Sequence[Passage], text: str, question: str, prior: Sequence[Passage]
+) -> tuple[Passage, ...]:
+    """Locate one complete header and a requested row in an uninterrupted table."""
+    if not re.search(r"收入|营收|利润|研发|成本|税金|费用|预算|工程|项目|募集资金|期末", question):
+        return ()
+    spans = sorted(ranked, key=lambda span: span.start)
+    starts = [span.start for span in spans]
+    order = {span: index for index, span in enumerate(ranked)}
+    preferred = set(prior)
+    best: tuple[Passage, ...] = ()
+    priority = (0, True, len(ranked))
+
+    def covering(start: int, end: int) -> list[Passage]:
+        first = bisect_right(starts, start) - 1
+        last = bisect_right(starts, end - 1) - 1
+        if first < 0 or spans[last].end < end:
+            return []
+        parts = spans[first : last + 1]
+        if any(a.end != b.start or a.page != b.page for a, b in pairwise(parts)):
+            return []
+        return parts
+
+    for header in _TABLE_HEADER.finditer(text):
+        parts = covering(header.start(), header.end() - 1)
+        if not parts:
+            continue
+        page = parts[0].page
+        cursor = header.end()
+        while cursor < len(text):
+            if marker := _TABLE_CONTINUED.match(text, cursor):
+                end = marker.end()
+                if text.startswith(header["columns"], end):
+                    end += len(header["columns"])
+                continuation = covering(cursor, end - 1)
+                if (
+                    not page
+                    or page != parts[0].page
+                    or not continuation
+                    or continuation[0].page != page + 1
+                    or continuation[0].start != cursor
+                    or marker["title"] != header["title"]
+                ):
+                    break
+                page += 1
+                cursor = end
+                parts.extend(continuation)
+            row = _TABLE_ROW.match(text, cursor)
+            if not row or _TABLE_STOP.match(row["label"]):
+                break
+            if row["minus"] and not header["title"].endswith("利润表"):
+                break
+            cursor = row.end()
+            body = covering(row.start(), row.start() + len(row[0].rstrip()))
+            if not body or body[0].page != page:
+                break
+            if len(body) != 1 or not re.search(r"\d", row["value"]):
+                continue
+            match = _table_specificity(row["label"], header["title"], header["columns"], question)
+            if not match:
+                continue
+            score = (-match, body[0] not in preferred, order[body[0]])
+            if score < priority:
+                priority = score
+                best = tuple(dict.fromkeys([*parts, *body]))
+    return best
+
+
+# --------------------------------------------------------------------------- #
+# HyDE-style semantic passage selection (reuses local E5 when available)
+# --------------------------------------------------------------------------- #
+_HYDE_BACKGROUND_PROTOTYPE = (
+    "实际开展材料制备、样品合成、物理或化学表征测试的实验任务与工艺流程。"
+)
+_HYDE_PROTOTYPES = {
+    "direction": "实际开展材料制备、样品合成、物理或化学表征测试的实验任务与工艺流程。",
+    "role": (
+        "作者贡献、实验分工、谁负责制样表征与导师指导，"
+        "Author contributions, performed experiments, supervised."
+    ),
+    "funding": (
+        "致谢、国家自然科学基金、资助经费与批准号，"
+        "Acknowledgements, funded by, Grant No."
+    ),
+    "pain": "制样排队、检测等待、周期过长、人工重复操作、复测返工或数据交接瓶颈。",
+    "purchasing_power": "获批设备预算、科研基金项目经费、专项拨款金额与采购归口单位。",
+    "automation": "自动化控制软件、程序脚本、LIMS/ELN电子台账、自动进样或闭环数据回传。",
+    "willingness": "计划新建、改造或升级实验室平台，发布采购意向、招标公告或试点方案。",
+    "integration": "仪器控制接口、API协议、样品载具规格、自动上下样对接与数据导出格式。",
+    "compliance": "数据安全、访问权限、审计留存、合规认证、本地化部署或安全联锁边界。",
+}
+
+
+def rank_passages_hyde(
+    passages: Sequence[Passage],
+    text: str,
+    dimension: str,
+    *,
+    hypothesis: str = "",
+    top_k: int = 3,
+    contrastive: bool = False,
+    min_margin: float = 0.0,
+) -> list[Passage]:
+    """Rank passages by E5 similarity (or contrastive margin vs body background)."""
+    if not passages or top_k <= 0:
+        return []
+    query = (hypothesis or _HYDE_PROTOTYPES.get(dimension) or dimension).strip()
+    if not query:
+        return list(passages[:top_k])
+    bodies = [text[p.start:p.end] for p in passages]
+    from .local_embedding import local_embedding
+
+    encoder = local_embedding()
+    if encoder is not None:
+        prompts = [query, _HYDE_BACKGROUND_PROTOTYPE, *bodies] if contrastive else [query, *bodies]
+        vecs = encoder(prompts)
+        if len(vecs) == len(prompts):
+            def _cos(a: Sequence[float], b: Sequence[float]) -> float:
+                na = sum(x * x for x in a) ** 0.5 or 1.0
+                nb = sum(x * x for x in b) ** 0.5 or 1.0
+                return sum(x * y for x, y in zip(a, b)) / (na * nb)
+
+            qvec = vecs[0]
+            bvec = vecs[1] if contrastive else None
+            doc_vecs = vecs[2:] if contrastive else vecs[1:]
+            scored = []
+            for idx, (part, vec) in enumerate(zip(passages, doc_vecs)):
+                score = _cos(qvec, vec)
+                if bvec is not None:
+                    score -= _cos(bvec, vec)
+                    if score < min_margin:
+                        continue
+                scored.append((-score, idx, part))
+            scored.sort(key=lambda row: (row[0], row[1]))
+            return [row[2] for row in scored[:top_k]]
+
+    qgrams = {query[i:i + 2] for i in range(max(0, len(query) - 1))} or {query}
+    scored_fb = []
+    for idx, (part, body) in enumerate(zip(passages, bodies)):
+        bgrams = {body[i:i + 2] for i in range(max(0, len(body) - 1))}
+        overlap = len(qgrams & bgrams)
+        if contrastive and overlap < 2:
+            continue
+        scored_fb.append((-overlap, idx, part))
+    scored_fb.sort(key=lambda row: (row[0], row[1]))
+    return [row[2] for row in scored_fb[:top_k]]

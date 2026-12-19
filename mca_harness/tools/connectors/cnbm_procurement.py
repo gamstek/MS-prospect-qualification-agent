@@ -15,7 +15,7 @@ from ..procurement_attachments import html_procurement_attachments
 from ..reader import html_to_text
 from .base import (BaseConnector, ConnectorContext, HttpRequest, ReadRequest, SearchRequest,
                    ToolDocument, ToolResult, TransportError, build_document, build_item,
-                   classify_http_status, html_headers, make_result, source_status, urllib_transport)
+                   classify_http_status, html_headers, single_source_result, urllib_transport)
 
 ORIGIN = "https://c.cnbm.com.cn"
 PORTAL_URL = f"{ORIGIN}/cnbm-portal-view/"
@@ -453,8 +453,9 @@ class CnbmProcurementConnector(BaseConnector):
         return self._result("read_document", sid, payload, ObsStatus.OK, count, documents=(ToolDocument(document, retained),))
 
     @staticmethod
-    def _result(tool, sid, payload, status, count, *, error=None, items=(), documents=(), stop_reason=None):
-        return make_result(tool, status, request=payload, request_count=count, items=items, documents=documents,
-                           error=error, stop_reason=stop_reason,
-                           per_source={sid: source_status(sid, status, count=len(items) or len(documents),
-                                                         error=error, limited=status is ObsStatus.BLOCKED)})
+    def _result(tool, sid, payload, status, count, *, error=None, items=(), documents=(),
+                stop_reason=None):
+        return single_source_result(
+            tool, sid, status, request=payload, request_count=count, items=items,
+            documents=documents, error=error, stop_reason=stop_reason,
+        )

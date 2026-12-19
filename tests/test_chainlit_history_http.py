@@ -18,7 +18,7 @@ class HistoryHttpTests(unittest.TestCase):
             os.environ, {"CHAINLIT_AUTH_SECRET": "test-only-signing-key-for-local-chat-history"},
         ):
             from mca_harness import chainlit_app as ui
-            from mca_harness.chainlit_history_titles import ResearchSubject
+            from mca_harness.chainlit_history_import import ResearchSubject
 
             layer = ui.LocalHistoryDataLayer(Path(directory) / "chat.sqlite")
 

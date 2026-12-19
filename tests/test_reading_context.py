@@ -18,7 +18,7 @@ from mca_harness.runtime.reading_passages import (
     rank_passages,
     select_passages,
 )
-from mca_harness.runtime.table_context import table_passages
+from mca_harness.runtime.reading_passages import table_passages
 from tests.test_acceptance import AcceptanceBase
 
 _CAP = ContextBudget(max_chars=8000, max_document_chars=480)

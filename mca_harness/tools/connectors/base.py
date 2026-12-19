@@ -22,6 +22,7 @@ class Connector(Protocol):
 
 from __future__ import annotations
 
+import time
 from typing import Any, Mapping, Protocol, Sequence, runtime_checkable
 
 from ..base import (
@@ -45,6 +46,7 @@ from ..base import (
     declared_doc_type,
     degraded_result,
     empty_result,
+    extract_anchor_links,
     html_headers,
     make_result,
     per_source_statuses,
@@ -53,10 +55,12 @@ from ..base import (
     source_status,
     urllib_transport,
 )
+from ... import util
 from ...domain import ObsStatus
 
 __all__ = [
     "BaseConnector",
+    "ManualConnector",
     "as_access_level",
     "as_doc_type",
     "Connector",
@@ -75,11 +79,15 @@ __all__ = [
     "classify_http_status",
     "declared_access_level",
     "declared_doc_type",
+    "extract_anchor_links",
     "html_headers",
+    "normalize_doi",
+    "single_source_result",
     "source_decl",
     "source_family_for",
     "source_status",
     "urllib_transport",
+    "year_start",
 ]
 
 
@@ -108,6 +116,54 @@ def blocked_for_sources(tool: str, source_ids: Sequence[str], error: str, *,
     per_source = per_source_statuses(source_ids, ObsStatus.BLOCKED, error=error, limited=limited)
     return blocked_result(tool, error, stop_reason=stop_reason, per_source=per_source,
                           request=request)
+
+
+def single_source_result(tool: str, source_id: str, status: ObsStatus, *,
+                         request: Mapping[str, Any] | None = None,
+                         items: Sequence[Any] = (),
+                         documents: Sequence[Any] = (),
+                         request_count: int = 1,
+                         error: str | None = None,
+                         stop_reason: str | None = None,
+                         limited: bool | None = None,
+                         latency_ms: int = 0) -> ToolResult:
+    """Construct a ``ToolResult`` with a matching single-source ``per_source`` entry."""
+    count = len(items) + len(documents)
+    is_limited = status is ObsStatus.BLOCKED if limited is None else limited
+    return make_result(
+        tool,
+        status,
+        items=items,
+        documents=documents,
+        request=request,
+        request_count=request_count,
+        error=error,
+        stop_reason=stop_reason,
+        latency_ms=latency_ms,
+        per_source={source_id: source_status(
+            source_id, status, count=count, error=error,
+            limited=is_limited, latency_ms=latency_ms)},
+    )
+
+
+def year_start(year: str) -> str:
+    """Normalise a year or date string to ``YYYY-MM-DD`` (falling back to Jan 1)."""
+    parsed = util.parse_date(year)
+    if parsed:
+        return parsed.strftime("%Y-%m-%d")
+    digits = "".join(ch for ch in year if ch.isdigit())
+    return f"{digits[:4]}-01-01" if len(digits) >= 4 else year
+
+
+def normalize_doi(value: str) -> str:
+    """Extract a bare ``10.xxxx/...`` DOI from a URL, ``doi:`` prefix, or raw string."""
+    text = str(value or "").strip()
+    lowered = text.lower()
+    if "doi.org/" in lowered:
+        text = text[lowered.index("doi.org/") + len("doi.org/"):]
+    elif lowered.startswith("doi:"):
+        text = text[4:]
+    return text.strip() if text.startswith("10.") and len(text) > 6 else ""
 
 
 class BaseConnector:
@@ -205,3 +261,100 @@ class BaseConnector:
         return {source_id: SourceStatus(source_id=source_id, status=as_status(status).value,
                                         count=int(count), error=error,
                                         limited=as_status(status) is ObsStatus.BLOCKED)}
+
+
+class ManualConnector(BaseConnector):
+    """Fallback connector that records a blocked gap with manual retry guidance."""
+
+    name = "search_records"
+    connector_type = "manual"
+
+    def __init__(self, source_ids=(), *, name: str | None = None, resolver=None) -> None:
+        super().__init__(name=name, source_ids=source_ids)
+        self._resolver = resolver
+
+    def capability(self) -> dict:
+        return {
+            "tool": self.name,
+            "connector": self.connector_type,
+            "source_ids": list(self.source_ids),
+            "manual_only": True,
+            "supports": [],
+            "note": "无可用自动通道；补齐凭据或授权后由 Agent 重试",
+        }
+
+    def _guidance(self, ctx: ConnectorContext, sources: tuple[str, ...]) -> str:
+        config = getattr(ctx, "config", None)
+        lines: list[str] = []
+        for source_id in sources or self.source_ids:
+            decl = None
+            if self._resolver is not None:
+                try:
+                    decl = self._resolver(source_id)
+                except Exception:
+                    decl = None
+            if decl is None and config is not None:
+                try:
+                    decl = config.source(source_id)
+                except Exception:
+                    decl = None
+            if decl is not None:
+                name = getattr(decl, "name", source_id)
+                url = getattr(decl, "url", "")
+                lines.append(f"{source_id} {name}：本批无可用自动通道，已记为缺口；"
+                             "补齐凭据或授权后由 Agent 自动重试"
+                             + (f"（入口 {url}）" if url else ""))
+            else:
+                lines.append(f"{source_id}：本批无可用自动通道，已记为缺口")
+        return "；".join(lines)
+
+    def _manual_result(self, ctx: ConnectorContext, sources: tuple[str, ...],
+                       request: dict, tool_name: str) -> ToolResult:
+        per_source = per_source_statuses(
+            sources or self.source_ids, ObsStatus.BLOCKED,
+            error="no automatic channel", limited=True,
+        )
+        return blocked_result(
+            tool_name,
+            "MANUAL_ONLY: " + self._guidance(ctx, sources),
+            stop_reason="MANUAL_ONLY",
+            per_source=per_source,
+            request=request,
+        )
+
+    def search(self, request: SearchRequest, ctx: ConnectorContext) -> ToolResult:
+        return self._manual_result(
+            ctx, tuple(request.sources or self.source_ids), request.to_dict(), self.name)
+
+    def read(self, request: ReadRequest, ctx: ConnectorContext) -> ToolResult:
+        sources = (request.source_id,) if request.source_id else tuple(self.source_ids)
+        return self._manual_result(ctx, sources, request.to_dict(), self.name)
+
+    def _sources_failure(self, request: SearchRequest, sources: tuple[str, ...],
+                         status: Any, error: str, started: float, *,
+                         latency: int | None = None,
+                         request_count: int | None = None) -> ToolResult:
+        """Build a blocked/degraded result across ``sources`` with latency tracking."""
+        try:
+            mapped = ObsStatus(str(status))
+        except ValueError:
+            mapped = ObsStatus.DEGRADED
+        if latency is None:
+            latency = int((time.perf_counter() - started) * 1000)
+        per_source = {
+            sid: source_status(
+                sid, mapped, error=error,
+                limited=mapped is ObsStatus.BLOCKED, latency_ms=latency,
+            )
+            for sid in (sources or self.source_ids)
+        }
+        if mapped is ObsStatus.BLOCKED:
+            result = self.blocked(
+                error, per_source=per_source, request=request.to_dict(),
+                stop_reason="ACCESS_DENIED",
+            )
+        else:
+            result = self.degraded(error, per_source=per_source, request=request.to_dict())
+        if request_count is not None:
+            result.request_count = request_count
+        return result

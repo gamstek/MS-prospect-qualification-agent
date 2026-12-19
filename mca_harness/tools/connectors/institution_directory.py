@@ -16,8 +16,8 @@ from ..web_search import is_public_result
 from .academic_portal import PortalLookup, campus_root, institution_mentioned
 from .base import (
     BaseConnector, ConnectorContext, HttpRequest, SearchRequest, ToolResult,
-    TransportError, build_item, classify_http_status, html_headers, make_result,
-    source_status, urllib_transport,
+    TransportError, build_item, classify_http_status, html_headers, single_source_result,
+    urllib_transport,
 )
 from .lab_operations import _ACADEMIC_TOPICS, _INSTRUMENT
 
@@ -651,7 +651,7 @@ class InstitutionDirectoryConnector(BaseConnector):
         return items
 
     def _result(self, source_id, status, payload, *, items=(), requests=1, error=None, reason=None):
-        return make_result(self.name, status, items=items, request=payload, request_count=requests,
-                           per_source={source_id: source_status(source_id, status, count=len(items),
-                                                                error=error, limited=status is ObsStatus.BLOCKED)},
-                           error=error, stop_reason=reason)
+        return single_source_result(
+            self.name, source_id, status, items=items, request=payload,
+            request_count=requests, error=error, stop_reason=reason,
+        )

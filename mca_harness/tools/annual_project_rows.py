@@ -342,6 +342,18 @@ def _split_title_at_page_break(previous: Sequence[str], following: Sequence[str]
     return title, "\n".join(previous[title_start:]), "\n".join(tail)
 
 
+def _is_plausible_project_title(title: str) -> bool:
+    """Reject numeric/delimiter-heavy table bleed regardless of layout or currency."""
+    compact = re.sub(r"\s+", "", title)
+    if not compact:
+        return False
+    letters = sum(
+        1 for ch in compact if "\u3400" <= ch <= "\u9fff" or (ch.isascii() and ch.isalpha())
+    )
+    numeric = sum(1 for ch in compact if ch.isdigit() or ch in ",.%％/")
+    return letters >= 4 and letters / len(compact) >= 0.45 and numeric <= letters
+
+
 def _records_on_page(lines: Sequence[str], page: int, header_page: int, header: str) -> list[dict]:
     output = []
     title_lines: list[str] = []
@@ -369,8 +381,14 @@ def _records_on_page(lines: Sequence[str], page: int, header_page: int, header: 
         wrapped_budget = any(re.search(r"[,.]", part) for part in number_parts)
         name_lines = pending[:title_end] if wrapped_budget else pending
         title = _normalized_title([*name_lines, prefix[:empty_budget.start()] if empty_budget else prefix])
+        # Strip leading percent/source-column bleed left over from the previous row.
+        title = re.sub(
+            r"^[%％\s]+(?:(?:其他|其它|自筹|募股|募集资金|自有资金|贷款)\s*)*",
+            "", title,
+        ).strip()
         title_lines.clear()
-        if not (6 <= len(title) <= 100 and _PROJECT_NAME.search(title)):
+        if not (6 <= len(title) <= 100 and _PROJECT_NAME.search(title)
+                and _is_plausible_project_title(title)):
             continue
         if re.match(r"^(?:合计|小计|总计|其他项目|本期|本年|本公司|其中|公司合计)", title):
             continue

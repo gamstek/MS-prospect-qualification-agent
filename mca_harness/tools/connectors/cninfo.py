@@ -18,8 +18,7 @@ from .base import (
     build_item,
     classify_http_status,
     html_headers,
-    make_result,
-    source_status,
+    single_source_result,
     urllib_transport,
 )
 
@@ -137,10 +136,12 @@ class CninfoConnector(BaseConnector):
         queries = [request.query]
         if annual:
             report_query = f"{fiscal_year}年年度报告" if fiscal_year else "年度报告"
-            # The public full-text index can return nothing for a valid stock code.
-            # Retry with the full publisher name, but still verify the same issuer code.
-            queries = util.distinct_ordered(f"{issuer} {report_query}".strip()
-                                           for issuer in (stock_code or short_name, name) if issuer)
+            # Query the full legal name first because ticker-only matches on CNINFO
+            # can miss the full annual report and return only the summary (摘要).
+            queries = util.distinct_ordered(
+                f"{issuer} {report_query}".strip()
+                for issuer in (name, stock_code or short_name) if issuer
+            )
             if not queries:
                 queries = [report_query]
         route = payload["discovery_routes"][source_id]
@@ -195,21 +196,27 @@ class CninfoConnector(BaseConnector):
             items = self._matching_items(
                 records, source_id, stock_code=stock_code, short_name=short_name,
                 cutoff_date=cutoff_date, annual=annual, fiscal_year=fiscal_year,
-                issuer_names=issuer_names,
+                issuer_names=issuer_names, full_name_query=bool(name and query.startswith(name)),
             )
             attempts[-1].update(returned=len(records), count=len(items))
             if items:
                 break
         status = ObsStatus.OK if items else ObsStatus.EMPTY
-        return make_result(
-            self.name, status, items=items, request=payload, request_count=len(attempts),
-            per_source={source_id: source_status(source_id, status, count=len(items))},
+        return single_source_result(
+            self.name, source_id, status, items=items, request=payload,
+            request_count=len(attempts),
         )
 
     @staticmethod
     def _matching_items(records: list, source_id: str, *, stock_code: str, short_name: str,
                         cutoff_date, annual: bool, fiscal_year: str,
-                        issuer_names: set[str] | None = None) -> list:
+                        issuer_names: set[str] | None = None,
+                        full_name_query: bool = False) -> list:
+        unique_codes = {
+            str(r.get("secCode") or "")
+            for r in records
+            if isinstance(r, Mapping) and str(r.get("secCode") or "")
+        }
         items = []
         for record in records:
             if not isinstance(record, Mapping):
@@ -221,7 +228,22 @@ class CninfoConnector(BaseConnector):
                 continue
             if not stock_code and short_name and not any(
                     short_name in value for value in (issuer, title)):
-                continue
+                # Full-legal-name CNINFO queries match the company name inside the filing,
+                # whereas official secName often drops the city/province prefix (e.g.
+                # "石家庄尚太科技股份有限公司" -> "尚太科技"). Accept only when the
+                # returned stock code is unique and the issuer core name appears in short_name.
+                core_issuer = re.sub(
+                    r"(?:股份|集团|控股|科技|材料|新材|能源|电子|化工)$", "", issuer.lstrip("*ST "),
+                )
+                if not (
+                    full_name_query
+                    and len(unique_codes) == 1
+                    and (
+                        (len(issuer) >= 2 and issuer in short_name)
+                        or (len(core_issuer) >= 2 and core_issuer in short_name)
+                    )
+                ):
+                    continue
             path = str(record.get("adjunctUrl") or "").lstrip("/")
             archive = _ATTACHMENT_PATH.fullmatch(path)
             if not archive or not (date := util.iso_date(archive.group(1))):
@@ -253,8 +275,7 @@ class CninfoConnector(BaseConnector):
 
     def _failure(self, source_id: str, payload: dict[str, Any], status: ObsStatus,
                  error: str, requests: int, *, stop_reason: str | None = None) -> ToolResult:
-        detail = source_status(source_id, status, error=error, limited=status is ObsStatus.BLOCKED)
-        return make_result(
-            self.name, status, request=payload, error=error, request_count=requests,
-            stop_reason=stop_reason, per_source={source_id: detail},
+        return single_source_result(
+            self.name, source_id, status, request=payload, error=error,
+            request_count=requests, stop_reason=stop_reason,
         )

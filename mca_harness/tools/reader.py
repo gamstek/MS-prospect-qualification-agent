@@ -55,6 +55,7 @@ from .base import (
     fingerprint_text,
     html_headers,
     make_result,
+    per_source_statuses,
     source_status,
     urllib_transport,
 )
@@ -122,6 +123,7 @@ class _HtmlTextExtractor(HTMLParser):
         self._cell_starts: list[int | None] = []
         self._buffer: list[str] = []
         self._skip_depth = 0
+        self._in_head = False
         self._in_title = False
 
     # -- HTMLParser hooks ------------------------------------------------- #
@@ -131,6 +133,7 @@ class _HtmlTextExtractor(HTMLParser):
             self._in_title = True
             return
         if name == "head":
+            self._in_head = True
             return
         if name in self.SKIP_TAGS:
             self._skip_depth += 1
@@ -170,6 +173,7 @@ class _HtmlTextExtractor(HTMLParser):
             self._in_title = False
             return
         if name == "head":
+            self._in_head = False
             return
         if name in self.SKIP_TAGS:
             if self._skip_depth:
@@ -196,7 +200,7 @@ class _HtmlTextExtractor(HTMLParser):
         if self._in_title:
             self.title_parts.append(data)
             return
-        if self._skip_depth:
+        if self._skip_depth or self._in_head:
             return
         if data:
             self._buffer.append(data)
@@ -207,7 +211,7 @@ class _HtmlTextExtractor(HTMLParser):
             return
         text = util.norm_text("".join(self._buffer))
         self._buffer.clear()
-        if text:
+        if text and not _looks_like_code_fragment(text):
             self.lines.append(text)
 
     def result(self) -> tuple[str, str]:
@@ -215,6 +219,21 @@ class _HtmlTextExtractor(HTMLParser):
         title = util.norm_text(" ".join(self.title_parts))
         text = "\n".join(self.lines)
         return title, util.norm_text(text) if "\n" not in text else _clean_multiline(text)
+
+
+_CODE_CALL = re.compile(r"[A-Za-z_][\w.]*\([^)]{0,40}\)(?:true|false|null|;|\s*=)")
+_CODE_ASSIGN = re.compile(r"^[!~]?\s*[A-Za-z_$][\w.$]*\s*(?:\(\)|[=:{])")
+
+
+def _looks_like_code_fragment(text: str) -> bool:
+    """Drop leaked CMS/JS template expressions in ``<body>`` regardless of vendor."""
+    if not text or util.has_cjk(text) or len(text) > 160:
+        return False
+    if _CODE_CALL.search(text):
+        return True
+    if _CODE_ASSIGN.search(text) and ("{" in text or "}" in text or ";" in text or "()" in text):
+        return True
+    return False
 
 
 def _clean_multiline(text: str) -> str:
@@ -1686,10 +1705,50 @@ class DocumentReaderConnector:
         return self.reader.read(request, ctx)
 
 
+class HttpHtmlConnector(DocumentReaderConnector):
+    """Public web page reader connector without automatic site search."""
+
+    connector_type = "http_html"
+    serves_any_source = False
+
+    def __init__(self, source_ids=(), *, reader: DocumentReader | None = None,
+                 policy: Any = None, offline_only: bool = False, transport=None,
+                 timeout: float = 20.0, name: str | None = None) -> None:
+        super().__init__(
+            reader or DocumentReader(
+                policy, offline_only=offline_only, transport=transport, timeout=timeout),
+            name=name or "read_document",
+        )
+        self.source_ids = tuple(str(s) for s in source_ids)
+
+    def capability(self) -> dict:
+        return {
+            "tool": self.name,
+            "connector": self.connector_type,
+            "source_ids": list(self.source_ids),
+            "supports": ["url"],
+            "access_level": "full_text",
+            "offline_only": bool(self.reader.offline_only),
+            "note": "只读公开页；无自动站内检索入口，403/验证码记 blocked",
+        }
+
+    def search(self, request, ctx) -> ToolResult:
+        sources = tuple(getattr(request, "sources", ()) or self.source_ids)
+        return blocked_result(
+            self.name,
+            "http_html 连接器只支持读取已知公开页 URL，不提供站内检索；"
+            "请先在人工/官方入口取得链接，再用 read_document 读取",
+            stop_reason="SEARCH_NOT_SUPPORTED",
+            per_source=per_source_statuses(sources, ObsStatus.BLOCKED, limited=True),
+            request=getattr(request, "to_dict", lambda: {})(),
+        )
+
+
 __all__ = [
     "DEFAULT_FIXTURE_DIRNAME",
     "DocumentReader",
     "DocumentReaderConnector",
+    "HttpHtmlConnector",
     "FixtureError",
     "decode_body",
     "default_fixture_root",

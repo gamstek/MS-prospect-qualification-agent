@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import time
 from collections.abc import Callable
@@ -28,6 +29,25 @@ from dataclasses import replace
 from typing import Any, Iterable, Mapping, Sequence
 
 from .. import util
+
+_logger = logging.getLogger(__name__)
+from ..runtime.academic_seeds import (
+    academic_funding_programs,
+    academic_team_profile_query,
+    academic_work_seeds,
+    funded_research_owner,
+    funding_program_lookup_query,
+    grant_campus_entry_url,
+    paper_funding_seeds,
+    paper_grant_publisher,
+    paper_instrument_topic,
+    paper_reference_seeds,
+    procurement_original_leads,
+    profile_funding_seeds,
+    project_procurement_query,
+    verified_faculty_campuses,
+    verified_grant_campuses,
+)
 from ..domain import (
     AccessLevel,
     ClaimStatus,
@@ -573,7 +593,6 @@ class ToolRegistry:
         query = (probe_query or (industry_route["query"] if industry_route else
                                  self._query_for(task, card, opportunity, entity, params)))
         if kind == "project_procurement":
-            from ..runtime.academic_seeds import project_procurement_query
 
             query = project_procurement_query(work_scope["identifier"], work_scope["person"],
                                               work_scope["institution"], work_scope["stage"])
@@ -585,7 +604,6 @@ class ToolRegistry:
             scholar = str(getattr(entity, "canonical_name", "") or "")
             unit = str(getattr(entity, "primary_unit", "") or "")
             if academic_program:
-                from ..runtime.academic_seeds import funding_program_lookup_query
 
                 query = funding_program_lookup_query(scholar, unit, academic_program,
                                                      followup.get("award_year", ""))
@@ -690,7 +708,6 @@ class ToolRegistry:
             request.filters["academic_named_grants"] = True
             request.filters["academic_regional_grant_discovery"] = not regional_project
             if self.store:
-                from ..runtime.academic_seeds import verified_grant_campuses
 
                 observations = self.store.list_observations(task.run_id, task.opportunity_id)
                 documents = {document_id: self.store.find_document(document_id)
@@ -833,7 +850,6 @@ class ToolRegistry:
             request.filters.pop("institution", None)
             request.filters["academic_need_topic"] = identifier
         elif kind == "reference" and card_id == "Q02":
-            from ..runtime.academic_seeds import paper_reference_seeds
 
             original = self._linked_original(task, discovery.get("origin_document_id"))
             seeds = (paper_reference_seeds(original, self.store.get_document_text(original.document_id) or "")
@@ -845,7 +861,6 @@ class ToolRegistry:
             if not request.filters.get("doi"):
                 request.filters["paper_title"] = identifier
         elif kind == "team_profile" and card_id == "Q01":
-            from ..runtime.academic_seeds import academic_team_profile_query
             from .academic_institution import recorded_institution_campus
 
             unit = str(request.entity.get("primary_unit") or "")
@@ -883,7 +898,6 @@ class ToolRegistry:
                 "affiliations": indexed_team_affiliations(observations, entity) if entity else (),
             }
         elif kind == "profile" and card_id == "Q01":
-            from ..runtime.academic_seeds import grant_campus_entry_url
             from .connectors.academic_portal import faculty_candidate_campus
 
             unit = str(request.entity.get("primary_unit") or "")
@@ -932,7 +946,6 @@ class ToolRegistry:
             return "", ""
         original = self.store.get_document_text(document.document_id) or ""
         if followup.get("funding_profile") is True:
-            from ..runtime.academic_seeds import paper_grant_publisher, profile_funding_seeds
 
             if entity is None or not has_original_text:
                 return "", ""
@@ -944,7 +957,6 @@ class ToolRegistry:
         if document.doc_type != DocType.PAPER:
             return "", ""
         if followup.get("funding_acknowledgment") is True:
-            from ..runtime.academic_seeds import paper_funding_seeds, paper_grant_publisher
 
             for seed in paper_funding_seeds(document, original):
                 if seed.identifier == reference and seed.quote in quotes:
@@ -960,7 +972,6 @@ class ToolRegistry:
 
     def _verified_grant_campus(self, task: QueryTask, followup: Mapping[str, Any], reference: str,
                                opportunity, entity) -> dict:
-        from ..runtime.academic_seeds import grant_campus_entry_url, verified_grant_campuses
 
         source = "S29" if followup.get("stage") == "grant_institution" else "S33"
         if (self.offline_only or not self.store or not reference or not entity or not opportunity
@@ -980,7 +991,6 @@ class ToolRegistry:
 
     def _academic_resource_scope(self, task: QueryTask, followup: Mapping[str, Any], document,
                                  opportunity, entity) -> bool:
-        from ..runtime.academic_seeds import funded_research_owner, paper_instrument_topic
 
         if (document is None or entity is None or opportunity is None or task.sources != ("S40",)
                 or task.card_id != "Q04" or str(opportunity.track) != "academic"):
@@ -1006,10 +1016,6 @@ class ToolRegistry:
         if (document is None or task.card_id != _ACADEMIC_WORK_CARDS.get(kind)
                 or not isinstance(quotes, (list, tuple)) or opportunity is None or entity is None):
             return {}
-        from ..runtime.academic_seeds import (
-            academic_work_seeds, paper_instrument_topic, procurement_original_leads,
-            project_procurement_query, verified_faculty_campuses,
-        )
         from .connectors.academic_portal import campus_root
 
         original = self.store.get_document_text(document.document_id) or ""
@@ -1450,7 +1456,6 @@ class ToolRegistry:
         return scope
 
     def _verified_funding_program(self, task, followup, original, opportunity, entity) -> str:
-        from ..runtime.academic_seeds import academic_funding_programs
 
         if not original:
             return ""
@@ -2057,8 +2062,8 @@ class ToolRegistry:
                 value = getter("budgets.requests_per_run", _DEFAULT_REQUESTS_PER_RUN)
                 if value is not None:
                     limits["run"] = int(value)
-            except Exception:  # pragma: no cover - defensive
-                pass
+            except Exception as exc:  # pragma: no cover - defensive
+                _logger.debug("budget limit override skipped: %s", exc)
         run = None
         if self.store is not None and run_id:
             try:
@@ -2446,8 +2451,8 @@ class ToolRegistry:
             return result, False, True
         try:
             self._sleep(_RETRY_DELAY_SECONDS)
-        except Exception:  # pragma: no cover - defensive: sleep 注入不应失败
-            pass
+        except Exception as exc:  # pragma: no cover - defensive: sleep 注入不应失败
+            _logger.debug("retry sleep hook failed: %s", exc)
         try:
             if search:
                 refund = unsent_request.get()

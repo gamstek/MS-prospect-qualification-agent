@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from mca_harness import app
 from mca_harness.runtime.context import first_round_issue_limit
 from mca_harness.runtime.query_guard import sanitize_search_query
-from mca_harness.runtime.stop_rules import (
+from mca_harness.runtime.policy import (
     made_progress, reached_no_new_fact, stale_rounds_after,
 )
 from mca_harness.tools.base import SearchRequest

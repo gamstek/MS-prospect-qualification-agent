@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
 from ..config import Config, DeviceRow, DeviceTable
-from ..domain import RC
+from ..domain import RC, enum_value as _value, record_attr as _attr
 
 _DEFAULT_NO_TABLE_MAX = 3
 _DEFAULT_LEVEL4 = ("device_table_version", "row_no", "both_interfaces", "documented_basis")
@@ -105,18 +105,6 @@ class GateResult:
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _value(value: Any) -> Any:
-    return getattr(value, "value", value)
-
-
 def no_table_max_level(config: Config | None) -> int:
     if config is None:
         return _DEFAULT_NO_TABLE_MAX

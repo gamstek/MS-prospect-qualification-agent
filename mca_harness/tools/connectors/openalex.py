@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import time
@@ -20,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from ... import util
 from ...domain import AccessLevel, DocType, ObsStatus
-from ..academic_funding import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
+from ...academic_papers import INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records
 from ..academic_identity import (
     author_metadata_lines,
     author_name_keys,
@@ -40,14 +41,17 @@ from .base import (
     classify_http_status,
     declared_access_level,
     html_headers,
+    normalize_doi as _doi_of,
     source_family_for,
     source_status,
     urllib_transport,
+    year_start as _year_start,
     HttpRequest,
     HttpResponse,
 )
 
 BASE_URL = "https://api.openalex.org/works"
+_logger = logging.getLogger(__name__)
 DEFAULT_PER_PAGE_LIMIT = 100
 _WORK_ID = r"(W\d{6,})"
 _AUTHOR_ID = r"https://openalex\.org/(A\d+)"
@@ -843,8 +847,8 @@ class OpenAlexConnector(BaseConnector):
                 per_source = int((source.supports or {}).get("per_source_limit") or 0)
                 if per_source > 0:
                     limit = min(limit, per_source)
-            except Exception:
-                pass
+            except Exception as exc:
+                _logger.debug("source %s per_source_limit skipped: %s", source_id, exc)
         return max(1, min(wanted, limit))
 
     @staticmethod
@@ -882,24 +886,9 @@ class OpenAlexConnector(BaseConnector):
     def _failure(self, request: SearchRequest, sources: tuple[str, ...], status: Any,
                  error: str, started: float, *, latency: int | None = None,
                  request_count: int = 1) -> ToolResult:
-        try:
-            mapped = ObsStatus(str(status))
-        except ValueError:
-            mapped = ObsStatus.DEGRADED
-        if latency is None:
-            latency = int((time.perf_counter() - started) * 1000)
-        per_source = {
-            sid: source_status(sid, mapped, error=error,
-                               limited=mapped is ObsStatus.BLOCKED, latency_ms=latency)
-            for sid in (sources or self.source_ids)
-        }
-        if mapped is ObsStatus.BLOCKED:
-            result = self.blocked(error, per_source=per_source, request=request.to_dict(),
-                                  stop_reason="ACCESS_DENIED")
-        else:
-            result = self.degraded(error, per_source=per_source, request=request.to_dict())
-        result.request_count = request_count
-        return result
+        return self._sources_failure(
+            request, sources, status, error, started, latency=latency, request_count=request_count,
+        )
 
     @staticmethod
     def _work_id(url: str) -> str:
@@ -920,28 +909,6 @@ class OpenAlexConnector(BaseConnector):
 # --------------------------------------------------------------------------- #
 # parsing helpers
 # --------------------------------------------------------------------------- #
-def _year_start(year: str) -> str:
-    date = util.parse_date(year)
-    if date:
-        return date.strftime("%Y-%m-%d")
-    digits = "".join(ch for ch in year if ch.isdigit())
-    if len(digits) >= 4:
-        return f"{digits[:4]}-01-01"
-    return year
-
-
-def _doi_of(value: str) -> str:
-    text = str(value or "").strip()
-    lowered = text.lower()
-    if "doi.org/" in lowered:
-        text = text[lowered.index("doi.org/") + len("doi.org/"):]
-    elif lowered.startswith("doi:"):
-        text = text[4:]
-    if text.startswith("10.") and len(text) > 6:
-        return text.strip()
-    return ""
-
-
 def _reconstruct_abstract(inverted: Any) -> str:
     """由 ``abstract_inverted_index`` 重建摘要文本（按词位排序）。"""
     if not isinstance(inverted, Mapping):
@@ -1014,6 +981,52 @@ def _work_info(work: Mapping[str, Any]) -> dict:
                 row["is_corresponding"] = True
             authorships.append(row)
     language = str(work.get("language") or "en")
+    work_ids = work.get("ids") if isinstance(work.get("ids"), Mapping) else {}
+    raw_pmcid = str(work_ids.get("pmcid") or "").strip()
+    pmcid = ""
+    if raw_pmcid:
+        tail = raw_pmcid.rstrip("/").rsplit("/", 1)[-1].upper()
+        if re.fullmatch(r"PMC[1-9]\d*", tail):
+            pmcid = tail
+    oa_locations: list[dict[str, str]] = []
+    seen_oa: set[str] = set()
+    best_loc = work.get("best_oa_location")
+    raw_locs = work.get("locations")
+    all_locs = [best_loc, *raw_locs] if isinstance(raw_locs, list) else [best_loc]
+    for loc in all_locs:
+        if not isinstance(loc, Mapping) or loc.get("is_oa") is not True:
+            continue
+        pdf_url = str(loc.get("pdf_url") or "").strip()
+        landing = str(loc.get("landing_page_url") or "").strip()
+        entry: dict[str, str] = {}
+        if pdf_url.startswith(("https://", "http://")):
+            entry["pdf_url"] = pdf_url
+        if landing.startswith(("https://", "http://")):
+            entry["landing_page_url"] = landing
+        key = entry.get("pdf_url") or entry.get("landing_page_url") or ""
+        if entry and key not in seen_oa:
+            seen_oa.add(key)
+            oa_locations.append(entry)
+            if not pmcid:
+                for cand_url in entry.values():
+                    hit = re.search(r"/(PMC[1-9]\d*)(?:/|$)", cand_url, re.I)
+                    if hit:
+                        pmcid = hit.group(1).upper()
+                        break
+            if len(oa_locations) >= 8:
+                break
+    identifiers: dict[str, Any] = {
+        "doi": doi,
+        "openalex_id": openalex_id,
+        "type": work_type,
+        "publication_year": work.get("publication_year"),
+        "cited_by_count": work.get("cited_by_count"),
+        "is_oa": (work.get("open_access") or {}).get("is_oa") is True,
+    }
+    if pmcid:
+        identifiers["pmcid"] = pmcid
+    if oa_locations:
+        identifiers["oa_locations"] = oa_locations
     return {
         "title": title,
         "url": url,
@@ -1022,14 +1035,7 @@ def _work_info(work: Mapping[str, Any]) -> dict:
         "doc_type": doc_type,
         "source_family": source_family_for(doi=doi, url=url, title=title),
         "language": language,
-        "identifiers": {
-            "doi": doi,
-            "openalex_id": openalex_id,
-            "type": work_type,
-            "publication_year": work.get("publication_year"),
-            "cited_by_count": work.get("cited_by_count"),
-            "is_oa": (work.get("open_access") or {}).get("is_oa") is True,
-        },
+        "identifiers": identifiers,
         "raw": {
             "openalex_id": openalex_id,
             "type": work_type,

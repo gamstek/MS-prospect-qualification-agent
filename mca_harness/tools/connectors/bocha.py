@@ -1143,6 +1143,16 @@ class BochaSearchConnector(BaseConnector):
                                                error=f"polluted_filtered={polluted_rejected}")
                             for sid in sources},
                 request=payload)
+        if len(items) > 1 and all(
+            item.doc_type not in {DocType.PROCUREMENT_NOTICE.value, DocType.PAPER.value}
+            for item in items
+        ):
+            from ...runtime.retrieval_relevance import cluster_near_duplicates
+
+            kept = cluster_near_duplicates([item.title for item in items], threshold=0.90)
+            if len(kept) < len(items):
+                payload["near_duplicate_filtered"] = len(items) - len(kept)
+                items = [items[idx] for idx in kept]
         per_source = {
             sid: source_status(sid, ObsStatus.OK, count=len(items), latency_ms=0)
             for sid in sources

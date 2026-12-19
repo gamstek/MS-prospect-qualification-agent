@@ -10,7 +10,7 @@ import httpx
 
 from mca_harness import domain as d
 from mca_harness.reporting.information_signals import extract_signals
-from mca_harness.runtime.lead_review import saved_leads
+from mca_harness.runtime.q_review import saved_leads
 from mca_harness.runtime.planner import LlmConfig
 from mca_harness.runtime.q_review import plan_q_review
 from mca_harness.runtime.react import ReActPlanner

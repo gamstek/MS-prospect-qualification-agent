@@ -7,12 +7,19 @@
 
 from __future__ import annotations
 
-from ..reader import DocumentReader, DocumentReaderConnector
+from ..reader import DocumentReader, DocumentReaderConnector, HttpHtmlConnector
 from .bocha import BochaSearchConnector
-from .base import BaseConnector, Connector, ConnectorContext, ReadRequest, SearchRequest, SourceStatus, ToolResult
+from .base import (
+    BaseConnector,
+    Connector,
+    ConnectorContext,
+    ManualConnector,
+    ReadRequest,
+    SearchRequest,
+    SourceStatus,
+    ToolResult,
+)
 from .crossref import CrossrefConnector
-from .http_html import HttpHtmlConnector
-from .manual import ManualConnector
 from .offline import OfflineConnector
 from .openalex import OpenAlexConnector
 from .paper_mcp import PaperMcpConnector, parse_mcp_command

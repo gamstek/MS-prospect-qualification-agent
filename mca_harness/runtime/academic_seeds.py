@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 from .. import util
 from ..config import Config
 from ..domain import AccessLevel, DocType, DocumentVersion, Entity, ObservationItem, Opportunity, Track
-from ..tools.academic_funding import (
+from ..academic_papers import (
     INDEX_FUNDING_RECORDS, index_funding_line, index_funding_records,
 )
 from ..tools.connectors.academic_portal import (

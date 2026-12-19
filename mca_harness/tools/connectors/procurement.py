@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from ... import util
@@ -12,8 +11,8 @@ from ...domain import AccessLevel, DocType, ObsStatus
 from ..reader import decode_body, looks_like_challenge
 from .base import (
     BaseConnector, ConnectorContext, HttpRequest, SearchRequest, ToolResult,
-    TransportError, build_item, classify_http_status, html_headers, make_result,
-    source_status, urllib_transport,
+    TransportError, build_item, classify_http_status, extract_anchor_links, html_headers,
+    make_result, source_status, urllib_transport,
 )
 
 SEARCH_URL = "https://gdzbcg.com.cn/list.php"
@@ -284,36 +283,6 @@ def institution_procurement_read_binding(document, text: str, scope: dict, polic
             "buyer_quote": buyer_quote, "lot_quote": lot_quote}
 
 
-class _NoticeLinks(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.links: list[tuple[str, str]] = []
-        self.href = ""
-        self.label: list[str] = []
-        self.title = ""
-
-    def handle_starttag(self, tag, attrs):
-        if tag != "a":
-            return
-        attributes = dict(attrs)
-        href = attributes.get("href") or ""
-        self.href = href if _NOTICE_LINK.fullmatch(href) else ""
-        self.title = attributes.get("title") or ""
-        self.label = []
-
-    def handle_data(self, data):
-        if self.href:
-            self.label.append(data)
-
-    def handle_endtag(self, tag):
-        if tag == "a" and self.href:
-            # “正在报名”是列表展示状态，不能证明公告仍有效。
-            title = util.norm_text(self.title or " ".join(self.label))
-            title = re.sub(r"\s*(?:正在报名|报名已截止)\s*$", "", title)
-            self.links.append((self.href, title))
-            self.href = ""
-
-
 class ProcurementPublisherConnector(BaseConnector):
     """A bounded GET to the publisher's own public search form."""
 
@@ -395,19 +364,24 @@ class ProcurementPublisherConnector(BaseConnector):
             html = decode_body(response.body, response.content_type)
             if looks_like_challenge(html):
                 return result(ObsStatus.BLOCKED, error="采购发布方返回访问验证")
-            parser = _NoticeLinks()
-            parser.feed(html)
-            parser.close()
+            links = []
+            for attrs, inner in extract_anchor_links(html):
+                href = attrs.get("href") or ""
+                if not _NOTICE_LINK.fullmatch(href):
+                    continue
+                # “正在报名”是列表展示状态，不能证明公告仍有效。
+                title = util.norm_text(attrs.get("title") or inner)
+                links.append((href, re.sub(r"\s*(?:正在报名|报名已截止)\s*$", "", title)))
         except (OSError, ValueError, TransportError) as exc:
             return result(ObsStatus.DEGRADED, error=f"采购发布方查询失败：{type(exc).__name__}")
-        if not parser.links and "list.php?search=" not in html:
+        if not links and "list.php?search=" not in html:
             return result(ObsStatus.DEGRADED, error="采购发布方搜索页缺少可识别的列表结构")
 
         def relevant(title: str) -> bool:
             return bool(_NOTICE_TERMS.search(title) and
                         any(util.norm_for_match(name) in util.norm_for_match(title) for name in names))
 
-        matches = {href: title for href, title in parser.links if relevant(title)}
+        matches = {href: title for href, title in links if relevant(title)}
         ordered = sorted(matches.items(), key=lambda item: (
             not bool(_RELEVANT_EQUIPMENT.search(item[1])),
             not bool(_NEW_PURCHASE.search(item[1])) if request.card_id == "Q14" else False,

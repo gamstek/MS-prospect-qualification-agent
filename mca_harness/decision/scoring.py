@@ -35,6 +35,9 @@ from ..domain import (
     RequiredModule,
     Support,
     Track,
+    enum_value as _value,
+    parse_dimension as _dimension,
+    record_attr as _attr,
 )
 from . import device as device_mod
 from .academic import evaluate_academic_workflow
@@ -47,31 +50,8 @@ _BAN_FACT_CLASS = "compliance.rebuttal_blocked"
 # --------------------------------------------------------------------------- #
 # tolerant accessors (domain records or plain mappings)
 # --------------------------------------------------------------------------- #
-def _attr(obj: Any, name: str, default: Any = None) -> Any:
-    if obj is None:
-        return default
-    if isinstance(obj, Mapping):
-        return obj.get(name, default)
-    return getattr(obj, name, default)
-
-
-def _value(value: Any) -> Any:
-    return getattr(value, "value", value)
-
-
 def _track(value: Any) -> str:
     return str(_value(value) or "")
-
-
-def _dimension(value: Any) -> Dimension | None:
-    if value is None:
-        return None
-    if isinstance(value, Dimension):
-        return value
-    try:
-        return Dimension(str(value))
-    except ValueError:
-        return None
 
 
 def _dim(claim: Any) -> Dimension | None:

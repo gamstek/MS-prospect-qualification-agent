@@ -16,7 +16,7 @@ if HAS_CHAINLIT:
     from chainlit.user import User
 
     from mca_harness.chainlit_history_store import LocalHistoryDataLayer
-    from mca_harness.chainlit_history_titles import ResearchSubject
+    from mca_harness.chainlit_history_import import ResearchSubject
 
 
 def step(thread, identifier, output, kind="assistant_message", date="2026-12-02T12:00:00+08:00"):

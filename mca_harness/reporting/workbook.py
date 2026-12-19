@@ -30,17 +30,19 @@ from ..decision.workflow import workflow_enabled
 from ..domain import (
     DIMENSIONS,
     Dimension,
-    Track,
 )
 from ..errors import ConfigError
 from .information_types import InformationProfile
 from .presales import COMPLIANCE_LABELS, PresalesAssessment
 from .report import (
     _active_gaps,
+    _as_items,
     _closed_window_action,
+    _enum_cn as _report_enum_cn,
     _next_question,
     _pilot_plan,
     _risk_text,
+    _track_value,
     business_workflow_wait_reason,
 )
 from .review_queue import ReviewSources, level_label, review_id, review_text, scoring_status
@@ -69,33 +71,8 @@ _PRESALES_COLUMNS = (
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
-def _as_items(value: Any) -> list[Any]:
-    if value is None:
-        return []
-    if isinstance(value, Mapping):
-        return [value[key] for key in sorted(value, key=str)]
-    if isinstance(value, (str, bytes)):
-        return []
-    return list(value)
-
-
-def _track_value(value: Any) -> str:
-    if isinstance(value, Track):
-        return value.value
-    text = getattr(value, "value", None)
-    return str(text if text is not None else value)
-
-
 def _enum_cn(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(getattr(value, "value_cn", value))
-
-
-def _track_cn(value: Any) -> str:
-    if value is None:
-        return ""
-    return str(getattr(value, "value_cn", value))
+    return _report_enum_cn(value, "")
 
 
 def _join(items: Iterable[Any]) -> str:
@@ -268,7 +245,7 @@ def _rows_entities_opportunities(entities: Any, opportunities: Any) -> list[list
         entity = entity_map.get(str(getattr(opportunity, "entity_id", "")))
         rows.append([
             str(getattr(entity, "entity_id", "") or getattr(opportunity, "entity_id", "")),
-            _track_cn(getattr(opportunity, "track", None)),
+            _enum_cn(getattr(opportunity, "track", None)),
             str(getattr(entity, "canonical_name", "") or ""),
             _join(getattr(entity, "aliases", ()) or ()),
             str(getattr(entity, "primary_unit", "") or getattr(entity, "group_name", "") or ""),
@@ -394,7 +371,7 @@ def _rows_scores(scores: Any, config: Any, claims: Any = None) -> list[list[Any]
             claim_ids = [str(cid) for cid in (getattr(dim_score, "claim_ids", ()) or ())] if dim_score is not None else []
             rows.append([
                 opp_id,
-                _track_cn(getattr(score, "track", None)),
+                _enum_cn(getattr(score, "track", None)),
                 _dimension_cn(config, dimension.value),
                 _num(anchor),
                 _num(weight),
@@ -503,7 +480,7 @@ def _rows_tiered(scores: Any, entities: Any, opportunities: Any,
         if pilot is not None:
             plan_text = f"{pilot.stage}｜{pilot.action}（内部研判，现场另行授权）"
         rows.append([
-            _track_cn(getattr(score, "track", None)),
+            _enum_cn(getattr(score, "track", None)),
             _enum_cn(getattr(score, "tier", None)),
             _num(getattr(score, "rank", None)),
             str(getattr(entity, "canonical_name", "") or ""),
